@@ -1,0 +1,53 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+#
+# agentgateway config for the end-to-end tests. The test replaces each
+# {PLACEHOLDER} with a free port.
+config:
+  # The tests run several gateways at the same time, so turn off the
+  # listeners that use fixed ports.
+  adminAddr: "off"
+  statsAddr: "off"
+  readinessAddr: "off"
+  mcp:
+    # Must be longer than the tool-permit maximum wait.
+    sessionTtl: 2h
+
+mcp:
+  port: {GATEWAY_PORT}
+  policies:
+    # Each agent has its own API key. The key metadata names the agent.
+    apiKey:
+      mode: strict
+      location:
+        header:
+          name: authorization
+          prefix: 'Bearer '
+      keys:
+      - key: key-inbox-triage
+        metadata:
+          agent: inbox-triage
+      - key: key-research-bot
+        metadata:
+          agent: research-bot
+    # Each tool call and resource read goes to tool-permit, before the call
+    # and after the result.
+    mcpGuardrails:
+      processors:
+      - kind: remote
+        host: 127.0.0.1:{HOOK_PORT}
+        failureMode: failClosed
+        methods:
+          "tools/call": full
+          "resources/read": full
+        metadata:
+          agent: 'apiKey.agent'
+          session: 'request.headers["mcp-session-id"]'
+          started: 'string(request.startTime)'
+        policies:
+          http:
+            # Must be a little longer than the tool-permit maximum wait.
+            requestTimeout: 2h
+  targets:
+  - name: gmail
+    mcp:
+      host: http://127.0.0.1:{UPSTREAM_PORT}/mcp

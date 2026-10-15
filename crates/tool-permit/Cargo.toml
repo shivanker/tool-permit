@@ -29,4 +29,7 @@ protoc-bin-vendored = "3.3.0"
 tonic-prost-build = "0.14.6"
 
 [dev-dependencies]
-tokio = { version = "1.53.3", features = ["test-util", "macros", "rt-multi-thread"] }
+axum = "0.8.9"
+rmcp = { version = "3.5.1", features = ["client", "server", "macros", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "reqwest"] }
+schemars = "1.2.3"
+tokio = { version = "1.53.3", features = ["test-util", "macros", "rt-multi-thread", "process"] }
