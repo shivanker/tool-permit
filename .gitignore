@@ -1,0 +1,15 @@
+# Rust
+/target/
+
+# Web
+node_modules/
+/web/dist/
+
+# Downloaded tools (for example the pinned agentgateway binary)
+/.tools/
+
+# Local data and secrets
+*.db
+*.db-shm
+*.db-wal
+.env
