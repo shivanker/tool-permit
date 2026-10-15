@@ -6,6 +6,8 @@ tool-permit holds each tool call that an agent makes through [agentgateway](http
 
 > **Status:** early development. Nothing works end to end yet.
 
+The design is in [docs/architecture.md](docs/architecture.md).
+
 ## License
 
 [MIT](LICENSE)
