@@ -26,7 +26,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - uses: actions/cache@v6
+        with:
+          path: .tools
+          key: agentgateway-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-agentgateway.sh') }}
+      - run: scripts/fetch-agentgateway.sh
+      # --include-ignored also runs the end-to-end tests against agentgateway.
+      - run: cargo test --locked -- --include-ignored
 
   web:
     runs-on: ubuntu-latest
