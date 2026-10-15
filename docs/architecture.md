@@ -50,7 +50,7 @@ tool-permit does not implement MCP itself. [agentgateway](https://github.com/age
    - **Deny:** tool-permit returns `PERMISSION_DENIED` with the owner's reason. The agent gets a normal tool error that contains the reason and the instruction "do not retry; ask the user".
    - **No decision in the maximum wait (12 hours by default):** tool-permit denies the call with "not approved in time".
 5. The tool runs. agentgateway calls `CheckResponse` with the tool result, and tool-permit stores the result.
-6. tool-permit finds the request for each result by its session ID and request start time.
+6. tool-permit finds the request for each result by the start time of its HTTP request, plus the MCP session ID when the client has one. (Clients that use MCP 2026-07-28 or later have no session.)
 
 Nothing can change between the approval and the tool call: agentgateway forwards the exact request that it held.
 

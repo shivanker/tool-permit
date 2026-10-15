@@ -155,7 +155,7 @@ fn parse_call(request: &McpRequest) -> Result<Option<Call>, String> {
 
 fn correlation(metadata: Option<&Struct>) -> Option<Correlation> {
     Some(Correlation {
-        session: string_field(metadata, metadata::SESSION)?,
+        session: string_field(metadata, metadata::SESSION),
         started: string_field(metadata, metadata::STARTED)?,
     })
 }
@@ -291,7 +291,7 @@ mod tests {
                 arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
             },
             correlation: Some(Correlation {
-                session: "session-1".into(),
+                session: Some("session-1".into()),
                 started: "2026-10-15T17:00:00Z".into(),
             }),
         };
@@ -384,7 +384,21 @@ mod tests {
 
         let call = hook.queue.get(id).unwrap().call;
         assert_eq!(call.agent, None);
-        assert_eq!(call.correlation, None);
+        assert_eq!(call.correlation, None, "the start time is required");
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_session_still_has_a_correlation() {
+        let hook = Hook::new(Queue::new(HOUR));
+        let mut request = send_email();
+        request.metadata_context = metadata(&[("agent", "inbox-triage"), ("started", "t1")]);
+        let (_task, id) = hold(&hook, request).await;
+
+        let expected = Correlation {
+            session: None,
+            started: "t1".into(),
+        };
+        assert_eq!(hook.queue.get(id).unwrap().call.correlation, Some(expected));
     }
 
     #[tokio::test]

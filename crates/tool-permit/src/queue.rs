@@ -43,13 +43,14 @@ pub enum Action {
     ReadResource { uri: String },
 }
 
-/// The MCP session ID and the request start time.
-///
-/// agentgateway sends both values in the request phase and in the response
-/// phase, so together they connect a tool result to its call.
+/// The values that connect a tool result to its call. agentgateway sends
+/// them in the request phase and in the response phase.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Correlation {
-    pub session: String,
+    /// The MCP session ID. Clients that use MCP 2026-07-28 or later have no
+    /// session, so this can be `None`.
+    pub session: Option<String>,
+    /// The start time of the HTTP request that carries the call.
     pub started: String,
 }
 
@@ -297,7 +298,7 @@ mod tests {
                 arguments: json!({"to": "billing@example.com"}),
             },
             correlation: Some(Correlation {
-                session: "session-1".into(),
+                session: Some("session-1".into()),
                 started: format!("start-{tool}"),
             }),
         }
@@ -478,7 +479,7 @@ mod tests {
         // Each call has one result.
         assert_eq!(queue.record_result(&correlation, "{}".into()), None);
         let unknown = Correlation {
-            session: "other".into(),
+            session: Some("other".into()),
             started: "other".into(),
         };
         assert_eq!(queue.record_result(&unknown, "{}".into()), None);
