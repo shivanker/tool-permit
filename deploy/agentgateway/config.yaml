@@ -15,6 +15,13 @@ gateways:
     port: 3917
 
 mcp:
+  # What agents read about this server when they connect.
+  server:
+    instructions: >-
+      Every tool call through this server waits for the owner's approval in
+      tool-permit, which can take minutes or hours. If the owner denies a
+      call, the error gives the reason: do not retry the call; ask the user
+      how to continue.
   policies:
     # Each agent has its own API key. The config keeps only a SHA-256 hash
     # of each key. The key metadata names the agent in the approval app.
