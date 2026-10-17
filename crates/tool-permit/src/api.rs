@@ -2,9 +2,12 @@
 //! denies them, and follows changes with server-sent events. The same server
 //! serves the web app (see [`crate::web`]).
 //!
+//! The queue has the live requests, and the store has the history.
+//!
 //! Every route except `/api/health` and `/api/login` needs the owner: either
 //! the session cookie from `/api/login`, or `Authorization: Bearer <token>`.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -23,10 +26,11 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{Stream, StreamExt};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::auth::{OwnerToken, SESSION_COOKIE, find_cookie};
 use crate::queue::{Action, DecideError, Decision, Event, Queue, Request, RequestId};
+use crate::store::Store;
 use crate::web;
 
 /// How long a session cookie lasts.
@@ -38,13 +42,15 @@ const MAX_LIMIT: usize = 1000;
 #[derive(Clone)]
 struct App {
     queue: Queue,
+    store: Store,
     owner: Arc<OwnerToken>,
 }
 
 /// The routes of the API and the web app.
-pub fn router(queue: Queue, owner: OwnerToken) -> Router {
+pub fn router(queue: Queue, store: Store, owner: OwnerToken) -> Router {
     let app = App {
         queue,
+        store,
         owner: Arc::new(owner),
     };
     let owner_only = Router::new()
@@ -143,9 +149,10 @@ async fn list_requests(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<RequestView>>, ApiError> {
     let requests = match query.status.as_deref() {
-        None | Some("all") => app
-            .queue
-            .recent(query.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT)),
+        None | Some("all") => {
+            let limit = query.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+            history(&app, limit).await?
+        }
         Some("pending") => app.queue.pending(),
         Some(other) => {
             let message = format!("Unknown status filter {other:?}. Use \"pending\" or \"all\".");
@@ -155,12 +162,30 @@ async fn list_requests(
     Ok(Json(requests.iter().map(RequestView::from).collect()))
 }
 
+/// The newest requests, newest first. The store has all of them, but the
+/// queue has the newest version of a live request: the journal saves each
+/// change a moment later.
+async fn history(app: &App, limit: usize) -> Result<Vec<Request>, ApiError> {
+    let saved = app.store.recent(limit).await.map_err(no_history)?;
+    let mut by_id: BTreeMap<RequestId, Request> = saved.into_iter().map(|r| (r.id, r)).collect();
+    by_id.extend(app.queue.recent(limit).into_iter().map(|r| (r.id, r)));
+    Ok(by_id.into_values().rev().take(limit).collect())
+}
+
+/// Finds a request in the queue, or else in the store.
+async fn find(app: &App, id: u64) -> Result<Request, ApiError> {
+    if let Some(request) = app.queue.get(RequestId(id)) {
+        return Ok(request);
+    }
+    let saved = app.store.get(RequestId(id)).await.map_err(no_history)?;
+    saved.ok_or_else(|| not_found(id))
+}
+
 async fn get_request(
     State(app): State<App>,
     Path(id): Path<u64>,
 ) -> Result<Json<RequestView>, ApiError> {
-    let request = app.queue.get(RequestId(id)).ok_or_else(|| not_found(id))?;
-    Ok(Json(RequestView::from(&request)))
+    Ok(Json(RequestView::from(&find(&app, id).await?)))
 }
 
 /// The body of an approval. It is empty, but it must be JSON: browsers do not
@@ -174,7 +199,7 @@ async fn approve(
     Path(id): Path<u64>,
     Json(Approval {}): Json<Approval>,
 ) -> Result<Json<RequestView>, ApiError> {
-    decide(&app, id, Decision::Approve)
+    decide(&app, id, Decision::Approve).await
 }
 
 #[derive(Deserialize)]
@@ -189,24 +214,32 @@ async fn deny(
     Json(denial): Json<Denial>,
 ) -> Result<Json<RequestView>, ApiError> {
     let reason = denial.reason.trim().to_owned();
-    decide(&app, id, Decision::Deny { reason })
+    decide(&app, id, Decision::Deny { reason }).await
 }
 
-fn decide(app: &App, id: u64, decision: Decision) -> Result<Json<RequestView>, ApiError> {
-    app.queue
-        .decide(RequestId(id), decision)
-        .map_err(|error| match error {
-            DecideError::NotFound(_) => not_found(id),
-            DecideError::AlreadyFinal { .. } => {
-                ApiError::new(StatusCode::CONFLICT, "This request already has a decision.")
-            }
-        })?;
-    let request = app.queue.get(RequestId(id)).ok_or_else(|| not_found(id))?;
-    Ok(Json(RequestView::from(&request)))
+async fn decide(app: &App, id: u64, decision: Decision) -> Result<Json<RequestView>, ApiError> {
+    let already_final =
+        || ApiError::new(StatusCode::CONFLICT, "This request already has a decision.");
+    match app.queue.decide(RequestId(id), decision) {
+        Ok(()) => {}
+        Err(DecideError::AlreadyFinal { .. }) => return Err(already_final()),
+        // Only the store has old requests, and their status is final.
+        Err(DecideError::NotFound(_)) => {
+            find(app, id).await?;
+            return Err(already_final());
+        }
+    }
+    Ok(Json(RequestView::from(&find(app, id).await?)))
 }
 
 fn not_found(id: u64) -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, format!("No request with ID {id}."))
+}
+
+fn no_history(e: anyhow::Error) -> ApiError {
+    error!("cannot read the request history: {e:#}");
+    let message = "Cannot read the request history. See the tool-permit log.";
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
 // ---- Events ------------------------------------------------------------

@@ -6,7 +6,8 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tool_permit::auth::OwnerToken;
-use tool_permit::{api, hook, queue::Queue};
+use tool_permit::store::Store;
+use tool_permit::{api, hook};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -40,6 +41,10 @@ struct Args {
     /// A file that contains the owner token, for example a Docker secret.
     #[arg(long, env = "TOOL_PERMIT_OWNER_TOKEN_FILE")]
     owner_token_file: Option<PathBuf>,
+
+    /// The folder for the request history (tool-permit.db).
+    #[arg(long, env = "TOOL_PERMIT_DATA_DIR", default_value = "data")]
+    data_dir: PathBuf,
 }
 
 impl Args {
@@ -65,7 +70,10 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let owner = args.owner_token()?;
 
-    let queue = Queue::new(args.max_wait);
+    std::fs::create_dir_all(&args.data_dir)
+        .with_context(|| format!("cannot create the data folder {}", args.data_dir.display()))?;
+    let store = Store::open(&args.data_dir.join("tool-permit.db")).await?;
+    let queue = store.start_queue(args.max_wait).await?;
     let hook_listener = bind(args.hook_addr, "hook").await?;
     let http_listener = bind(args.http_addr, "HTTP").await?;
     info!(
@@ -80,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
     // calls, because its processor fails closed.
     tokio::select! {
         served = hook::serve(hook_listener, queue.clone()) => served?,
-        served = api::serve(http_listener, api::router(queue, owner)) => served?,
+        served = api::serve(http_listener, api::router(queue, store, owner)) => served?,
         signal = stop_signal() => info!("stopped by {}", signal?),
     }
     Ok(())

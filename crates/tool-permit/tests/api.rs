@@ -13,6 +13,7 @@ use tokio::time::timeout;
 use tool_permit::api;
 use tool_permit::auth::OwnerToken;
 use tool_permit::queue::{Action, Call, Correlation, Event, Queue, RequestId, Status};
+use tool_permit::store::Store;
 
 const TOKEN: &str = "test-owner-token-0123456789";
 const HOUR: Duration = Duration::from_secs(3600);
@@ -27,10 +28,16 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        let queue = Queue::new(HOUR);
+        Self::with_store(Store::in_memory().await.unwrap()).await
+    }
+
+    /// Starts a server with an existing store, as tool-permit does when it
+    /// restarts.
+    async fn with_store(store: Store) -> Self {
+        let queue = store.start_queue(HOUR).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let router = api::router(queue.clone(), OwnerToken::new(TOKEN).unwrap());
+        let router = api::router(queue.clone(), store, OwnerToken::new(TOKEN).unwrap());
         tokio::spawn(api::serve(listener, router));
         Self {
             queue,
@@ -320,4 +327,51 @@ async fn responses_have_security_headers() {
             "{path}: {policy}"
         );
     }
+}
+
+/// Waits until the store has the request with this status.
+async fn saved_as(store: &Store, id: RequestId, status: Status) {
+    timeout(SOON, async {
+        while store.get(id).await.unwrap().map(|r| r.status) != Some(status.clone()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("request {id} was not saved as {status:?}"));
+}
+
+#[tokio::test]
+async fn the_history_survives_a_restart() {
+    let store = Store::in_memory().await.unwrap();
+    let before = Server::with_store(store.clone()).await;
+    let (approved, held) = before.hold("send_email").await;
+    let path = format!("/api/requests/{}/approve", approved.0);
+    before.post(&path, json!({})).send().await.unwrap();
+    held.await.unwrap();
+    let (unanswered, _held) = before.hold("delete_email").await;
+    saved_as(&store, approved, Status::Approved).await;
+    saved_as(&store, unanswered, Status::Pending).await;
+
+    let after = Server::with_store(store).await;
+    let history = json(after.get("/api/requests").send().await.unwrap()).await;
+    let statuses: Vec<_> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["id"].clone(), r["status"].clone()))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            (json!(unanswered.0), json!("abandoned")),
+            (json!(approved.0), json!("approved")),
+        ]
+    );
+    let old = after
+        .get(&format!("/api/requests/{}", approved.0))
+        .send()
+        .await;
+    assert_eq!(json(old.unwrap()).await["action"]["tool"], "send_email");
+    let again = after.post(&path, json!({})).send().await.unwrap();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
 }
