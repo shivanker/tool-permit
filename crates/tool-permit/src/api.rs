@@ -28,7 +28,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{Stream, StreamExt};
 use tracing::{error, info, warn};
 
-use crate::auth::{OwnerToken, SESSION_COOKIE, find_cookie};
+use crate::auth::{CODE_LIFETIME, OwnerToken, SESSION_COOKIE, SignInCodes, find_cookie};
 use crate::push::{self, Message, Push};
 use crate::queue::{Action, DecideError, Decision, Event, Queue, Request, RequestId};
 use crate::store::{Store, Subscription};
@@ -46,6 +46,7 @@ struct App {
     store: Store,
     push: Push,
     owner: Arc<OwnerToken>,
+    codes: Arc<SignInCodes>,
 }
 
 /// The routes of the API and the web app.
@@ -55,9 +56,11 @@ pub fn router(queue: Queue, store: Store, push: Push, owner: OwnerToken) -> Rout
         store,
         push,
         owner: Arc::new(owner),
+        codes: Arc::new(SignInCodes::new(CODE_LIFETIME)),
     };
     let owner_only = Router::new()
         .route("/api/session", get(session))
+        .route("/api/sign-in-codes", post(create_sign_in_code))
         .route("/api/requests", get(list_requests))
         .route("/api/requests/{id}", get(get_request))
         .route("/api/requests/{id}/approve", post(approve))
@@ -89,17 +92,23 @@ pub async fn serve(listener: TcpListener, router: Router) -> std::io::Result<()>
 
 #[derive(Deserialize)]
 struct Login {
+    /// The owner token, or a one-time sign-in code.
     token: String,
 }
 
 async fn login(State(app): State<App>, Json(login): Json<Login>) -> Response {
-    if !app.owner.matches_token(&login.token) {
-        warn!("a sign-in used a wrong owner token");
+    let how = if app.owner.matches_token(&login.token) {
+        "the owner token"
+    } else if app.codes.redeem(&login.token) {
+        "a sign-in code"
+    } else {
+        warn!("a sign-in used a wrong token or code");
         // Slow down guessing. Each wrong guess costs the caller a second.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        return ApiError::new(StatusCode::UNAUTHORIZED, "Wrong token.").into_response();
-    }
-    info!("the owner signed in");
+        let message = "Wrong token or code.";
+        return ApiError::new(StatusCode::UNAUTHORIZED, message).into_response();
+    };
+    info!("the owner signed in with {how}");
     let cookie = format!(
         "{SESSION_COOKIE}={}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}",
         app.owner.session(),
@@ -111,6 +120,27 @@ async fn login(State(app): State<App>, Json(login): Json<Login>) -> Response {
 async fn logout() -> Response {
     let cookie = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0");
     (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
+}
+
+#[derive(Serialize)]
+struct SignInCode {
+    code: String,
+    expires_in_seconds: u64,
+}
+
+/// Creates a one-time code to sign in on another device.
+async fn create_sign_in_code(
+    State(app): State<App>,
+    Json(Empty {}): Json<Empty>,
+) -> Result<Json<SignInCode>, ApiError> {
+    let code = app
+        .codes
+        .create()
+        .map_err(|e| internal("cannot create a sign-in code")(e.into()))?;
+    Ok(Json(SignInCode {
+        code,
+        expires_in_seconds: CODE_LIFETIME.as_secs(),
+    }))
 }
 
 /// Lets the web app check whether it is signed in.

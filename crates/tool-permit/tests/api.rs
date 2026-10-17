@@ -441,3 +441,32 @@ async fn devices_turn_notifications_on_and_off() {
     .await;
     assert_eq!(test, json!({"sent": 0}));
 }
+
+#[tokio::test]
+async fn a_sign_in_code_signs_in_another_device_once() {
+    let server = Server::start().await;
+    let created = server.post("/api/sign-in-codes", json!({})).send().await;
+    let created = json(created.unwrap()).await;
+    assert_eq!(created["expires_in_seconds"], 600);
+    let code = created["code"].as_str().unwrap().to_owned();
+
+    let login = |token: String| {
+        server
+            .http
+            .post(server.url("/api/login"))
+            .json(&json!({ "token": token }))
+            .send()
+    };
+    let phone = login(code.to_lowercase()).await.unwrap();
+    assert_eq!(phone.status(), StatusCode::NO_CONTENT);
+    assert!(phone.headers().get(SET_COOKIE).is_some());
+    let again = login(code).await.unwrap();
+    assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+
+    let anonymous = server
+        .http
+        .post(server.url("/api/sign-in-codes"))
+        .json(&json!({}));
+    let anonymous = anonymous.send().await.unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
