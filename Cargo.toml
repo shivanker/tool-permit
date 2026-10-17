@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Plain `cargo test` skips crates/e2e, which needs the docker compose stack.
+# Run those tests with scripts/e2e.sh.
+default-members = ["crates/tool-permit", "crates/demo-mail"]
 
 [workspace.package]
 version = "0.1.0"
