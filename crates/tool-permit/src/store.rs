@@ -9,6 +9,7 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
@@ -17,6 +18,21 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use crate::queue::{Call, Correlation, Queue, Request, RequestId, Status};
+
+/// A device that gets push notifications, as the browser describes it in
+/// `PushManager.subscribe`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub endpoint: String,
+    pub keys: SubscriptionKeys,
+}
+
+/// The keys of a push subscription, in base64url.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionKeys {
+    pub p256dh: String,
+    pub auth: String,
+}
 
 /// The request history in SQLite. Clones share the same connections.
 #[derive(Clone)]
@@ -135,6 +151,52 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
         row.as_ref().map(from_row).transpose()
+    }
+
+    /// Adds a device for push notifications, or updates its keys.
+    pub async fn add_subscription(&self, subscription: &Subscription) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_ms)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth",
+        )
+        .bind(&subscription.endpoint)
+        .bind(&subscription.keys.p256dh)
+        .bind(&subscription.keys.auth)
+        .bind(millis(SystemTime::now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a device. Returns whether the device was there.
+    pub async fn remove_subscription(&self, endpoint: &str) -> anyhow::Result<bool> {
+        let removed = sqlx::query("DELETE FROM push_subscriptions WHERE endpoint = ?")
+            .bind(endpoint)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(removed > 0)
+    }
+
+    /// The devices that get push notifications, oldest first.
+    pub async fn subscriptions(&self) -> anyhow::Result<Vec<Subscription>> {
+        let rows = sqlx::query(
+            "SELECT endpoint, p256dh, auth FROM push_subscriptions ORDER BY created_ms, endpoint",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Subscription {
+                    endpoint: row.try_get("endpoint")?,
+                    keys: SubscriptionKeys {
+                        p256dh: row.try_get("p256dh")?,
+                        auth: row.try_get("auth")?,
+                    },
+                })
+            })
+            .collect()
     }
 
     /// The newest requests, newest first. Returns at most `limit` requests.
@@ -299,6 +361,36 @@ mod tests {
         // New requests continue after the saved IDs.
         let next = hold(&restarted, "search_emails").await;
         assert_eq!(next, RequestId(id.0 + 1));
+    }
+
+    fn subscription(endpoint: &str, auth: &str) -> Subscription {
+        Subscription {
+            endpoint: endpoint.into(),
+            keys: SubscriptionKeys {
+                p256dh: "BPublicKey".into(),
+                auth: auth.into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn subscriptions_are_added_updated_and_removed() {
+        let store = Store::in_memory().await.unwrap();
+        let phone = subscription("https://push.example/phone", "auth-1");
+        let laptop = subscription("https://push.example/laptop", "auth-2");
+        store.add_subscription(&phone).await.unwrap();
+        store.add_subscription(&laptop).await.unwrap();
+
+        // The same device again, with new keys: update, do not add.
+        let renewed = subscription("https://push.example/phone", "auth-3");
+        store.add_subscription(&renewed).await.unwrap();
+        let mut saved = store.subscriptions().await.unwrap();
+        saved.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
+        assert_eq!(saved, [laptop.clone(), renewed]);
+
+        assert!(store.remove_subscription(&phone.endpoint).await.unwrap());
+        assert!(!store.remove_subscription(&phone.endpoint).await.unwrap());
+        assert_eq!(store.subscriptions().await.unwrap(), [laptop]);
     }
 
     #[tokio::test]
