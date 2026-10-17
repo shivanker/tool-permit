@@ -31,7 +31,7 @@ export function Login({ onSignedIn }: { onSignedIn: () => void }) {
           void submit()
         }}
       >
-        <label htmlFor="token">Owner token</label>
+        <label htmlFor="token">Owner token or sign-in code</label>
         <input
           id="token"
           type="password"
@@ -47,7 +47,9 @@ export function Login({ onSignedIn }: { onSignedIn: () => void }) {
         {error ? <p className="error">{error}</p> : null}
       </form>
       <p className="note">
-        The token is the value of <code>TOOL_PERMIT_OWNER_TOKEN</code> on the server.
+        The token is the value of <code>TOOL_PERMIT_OWNER_TOKEN</code> on the server. A sign-in
+        code comes from <b>Sign in another device</b> on a device that is signed in, or from{' '}
+        <code>tool-permit sign-in-code</code> on the server. A code works once, for 10 minutes.
       </p>
     </main>
   )

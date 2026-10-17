@@ -68,6 +68,8 @@ export const api = {
     call<void>('POST', '/api/push/subscriptions', subscription),
   unsubscribe: (endpoint: string) => call<void>('DELETE', '/api/push/subscriptions', { endpoint }),
   pushTest: () => call<{ sent: number }>('POST', '/api/push/test', {}),
+  signInCode: () =>
+    call<{ code: string; expires_in_seconds: number }>('POST', '/api/sign-in-codes', {}),
 }
 
 const RECONNECT_MS = 5_000

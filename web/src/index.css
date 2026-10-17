@@ -433,3 +433,11 @@ input {
     width: 100%;
   }
 }
+
+.code {
+  font-size: 22px;
+  letter-spacing: 0.08em;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--soft);
+}

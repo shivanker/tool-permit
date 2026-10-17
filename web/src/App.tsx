@@ -3,6 +3,7 @@ import { api, ApiError, followChanges, type ToolRequest } from './api'
 import { History } from './History'
 import { Login } from './Login'
 import { NotificationsBanner, NotificationsSettings } from './Notifications'
+import { SignInAnotherDevice } from './SignInAnotherDevice'
 import { usePush } from './push'
 import { RequestCard } from './RequestCard'
 import { RequestPage } from './RequestPage'
@@ -156,6 +157,7 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
       {page}
       <footer className="foot">
         <NotificationsSettings push={push} />
+        <SignInAnotherDevice />
         <button className="btn quiet" onClick={() => void signOut()}>
           Sign out
         </button>
