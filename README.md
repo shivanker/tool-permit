@@ -2,9 +2,9 @@
 
 Approve your AI agents' tool calls from your phone.
 
-tool-permit holds each tool call that an agent makes through [agentgateway](https://github.com/agentgateway/agentgateway). You approve or deny the call in a web app that works on your phone, and the agent gets the result or your reason. tool-permit records each request, each decision and each tool result.
+tool-permit holds each tool call that an agent makes through [agentgateway](https://github.com/agentgateway/agentgateway). Your phone gets a push notification, you approve or deny the call in a web app, and the agent gets the result or your reason. tool-permit records each request, each decision and each tool result.
 
-> **Status:** early development (v0.1 in progress). It works end to end: agents connect to agentgateway, tool-permit holds their calls, and you decide in the web app. The history is kept in SQLite, in the `data` volume. Push notifications and passkey login come next.
+> **Status:** early development (v0.1 in progress). It works end to end: agents connect to agentgateway, tool-permit holds their calls, your phone gets a notification, and you decide in the web app. The history is kept in SQLite, in the `data` volume. Passkey login comes next; until then you sign in with a long random token.
 
 ## Quick start
 
@@ -31,6 +31,8 @@ You need Docker. The image is `ghcr.io/shivanker/tool-permit`. While the repo is
    ```sh
    tailscale serve --bg --https=8445 7300
    ```
+
+   Open `https://<host>.<tailnet>.ts.net:8445` on the phone, sign in, and tap **Turn on notifications**. On iPhone, first add the app to the Home Screen (Share, then Add to Home Screen) and open it from there; iOS sends notifications only to installed web apps.
 
 4. Connect your agents to `http://127.0.0.1:3917/mcp`, each with its own key.
 
