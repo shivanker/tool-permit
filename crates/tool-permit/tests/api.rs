@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tool_permit::api;
 use tool_permit::auth::OwnerToken;
+use tool_permit::push::Push;
 use tool_permit::queue::{Action, Call, Correlation, Event, Queue, RequestId, Status};
 use tool_permit::store::Store;
 
@@ -24,6 +25,8 @@ struct Server {
     queue: Queue,
     base: String,
     http: reqwest::Client,
+    /// The data folder, with the VAPID key. Deleted at the end of the test.
+    _data: tempfile::TempDir,
 }
 
 impl Server {
@@ -35,14 +38,19 @@ impl Server {
     /// restarts.
     async fn with_store(store: Store) -> Self {
         let queue = store.start_queue(HOUR).await.unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let contact = "mailto:owner@example.com".to_owned();
+        let push = Push::new(data.path(), contact, store.clone()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let router = api::router(queue.clone(), store, OwnerToken::new(TOKEN).unwrap());
+        let owner = OwnerToken::new(TOKEN).unwrap();
+        let router = api::router(queue.clone(), store, push, owner);
         tokio::spawn(api::serve(listener, router));
         Self {
             queue,
             base,
             http: reqwest::Client::new(),
+            _data: data,
         }
     }
 
@@ -374,4 +382,62 @@ async fn the_history_survives_a_restart() {
     assert_eq!(json(old.unwrap()).await["action"]["tool"], "send_email");
     let again = after.post(&path, json!({})).send().await.unwrap();
     assert_eq!(again.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn devices_turn_notifications_on_and_off() {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    use web_push_native::p256::SecretKey;
+    use web_push_native::p256::elliptic_curve::sec1::ToEncodedPoint;
+
+    let server = Server::start().await;
+    let status = json(server.get("/api/push").send().await.unwrap()).await;
+    let key = Base64UrlUnpadded::decode_vec(status["key"].as_str().unwrap()).unwrap();
+    assert_eq!(key.len(), 65, "an uncompressed P-256 public key");
+    assert_eq!(status["devices"], 0);
+
+    let device_key = SecretKey::from_slice(&[4; 32]).unwrap().public_key();
+    let subscription = json!({
+        "endpoint": "https://push.example/device-1",
+        "expirationTime": null,
+        "keys": {
+            "p256dh": Base64UrlUnpadded::encode_string(device_key.to_encoded_point(false).as_bytes()),
+            "auth": Base64UrlUnpadded::encode_string(&[5; 16]),
+        },
+    });
+    let added = server.post("/api/push/subscriptions", subscription.clone());
+    assert_eq!(added.send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    let status = json(server.get("/api/push").send().await.unwrap()).await;
+    assert_eq!(status["devices"], 1);
+
+    let mut broken = subscription.clone();
+    broken["endpoint"] = json!("http://push.example/not-https");
+    let refused = server
+        .post("/api/push/subscriptions", broken)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+    let removed = server
+        .http
+        .delete(server.url("/api/push/subscriptions"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"endpoint": "https://push.example/device-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    let status = json(server.get("/api/push").send().await.unwrap()).await;
+    assert_eq!(status["devices"], 0);
+
+    let test = json(
+        server
+            .post("/api/push/test", json!({}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(test, json!({"sent": 0}));
 }

@@ -86,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::open(&args.data_dir.join("tool-permit.db")).await?;
     let queue = store.start_queue(args.max_wait).await?;
     let push = Push::new(&args.data_dir, args.push_contact.clone(), store.clone())?;
-    tokio::spawn(push.notify_new_requests(queue.clone()));
+    tokio::spawn(push.clone().notify_new_requests(queue.clone()));
     let hook_listener = bind(args.hook_addr, "hook").await?;
     let http_listener = bind(args.http_addr, "HTTP").await?;
     info!(
@@ -101,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
     // calls, because its processor fails closed.
     tokio::select! {
         served = hook::serve(hook_listener, queue.clone()) => served?,
-        served = api::serve(http_listener, api::router(queue, store, owner)) => served?,
+        served = api::serve(http_listener, api::router(queue, store, push, owner)) => served?,
         signal = stop_signal() => info!("stopped by {}", signal?),
     }
     Ok(())

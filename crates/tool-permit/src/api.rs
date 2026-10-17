@@ -29,8 +29,9 @@ use tokio_stream::{Stream, StreamExt};
 use tracing::{error, info, warn};
 
 use crate::auth::{OwnerToken, SESSION_COOKIE, find_cookie};
+use crate::push::{self, Message, Push};
 use crate::queue::{Action, DecideError, Decision, Event, Queue, Request, RequestId};
-use crate::store::Store;
+use crate::store::{Store, Subscription};
 use crate::web;
 
 /// How long a session cookie lasts.
@@ -43,14 +44,16 @@ const MAX_LIMIT: usize = 1000;
 struct App {
     queue: Queue,
     store: Store,
+    push: Push,
     owner: Arc<OwnerToken>,
 }
 
 /// The routes of the API and the web app.
-pub fn router(queue: Queue, store: Store, owner: OwnerToken) -> Router {
+pub fn router(queue: Queue, store: Store, push: Push, owner: OwnerToken) -> Router {
     let app = App {
         queue,
         store,
+        push,
         owner: Arc::new(owner),
     };
     let owner_only = Router::new()
@@ -60,6 +63,12 @@ pub fn router(queue: Queue, store: Store, owner: OwnerToken) -> Router {
         .route("/api/requests/{id}/approve", post(approve))
         .route("/api/requests/{id}/deny", post(deny))
         .route("/api/events", get(events))
+        .route("/api/push", get(push_status))
+        .route(
+            "/api/push/subscriptions",
+            post(subscribe).delete(unsubscribe),
+        )
+        .route("/api/push/test", post(push_test))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_owner));
     Router::new()
         .route("/api/health", get(|| async { "ok" }))
@@ -166,7 +175,11 @@ async fn list_requests(
 /// queue has the newest version of a live request: the journal saves each
 /// change a moment later.
 async fn history(app: &App, limit: usize) -> Result<Vec<Request>, ApiError> {
-    let saved = app.store.recent(limit).await.map_err(no_history)?;
+    let saved = app
+        .store
+        .recent(limit)
+        .await
+        .map_err(internal("cannot read the request history"))?;
     let mut by_id: BTreeMap<RequestId, Request> = saved.into_iter().map(|r| (r.id, r)).collect();
     by_id.extend(app.queue.recent(limit).into_iter().map(|r| (r.id, r)));
     Ok(by_id.into_values().rev().take(limit).collect())
@@ -177,7 +190,11 @@ async fn find(app: &App, id: u64) -> Result<Request, ApiError> {
     if let Some(request) = app.queue.get(RequestId(id)) {
         return Ok(request);
     }
-    let saved = app.store.get(RequestId(id)).await.map_err(no_history)?;
+    let saved = app
+        .store
+        .get(RequestId(id))
+        .await
+        .map_err(internal("cannot read the request history"))?;
     saved.ok_or_else(|| not_found(id))
 }
 
@@ -236,10 +253,95 @@ fn not_found(id: u64) -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, format!("No request with ID {id}."))
 }
 
-fn no_history(e: anyhow::Error) -> ApiError {
-    error!("cannot read the request history: {e:#}");
-    let message = "Cannot read the request history. See the tool-permit log.";
-    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+/// Maps an internal error to a 500 response, and logs it. `what` says what
+/// failed, for example "cannot read the request history".
+fn internal(what: &'static str) -> impl Fn(anyhow::Error) -> ApiError {
+    move |e| {
+        error!("{what}: {e:#}");
+        let message = format!("tool-permit {what}. See its log.");
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+// ---- Push notifications ------------------------------------------------
+
+#[derive(Serialize)]
+struct PushStatus {
+    /// The public VAPID key, for `PushManager.subscribe`.
+    key: String,
+    /// How many devices get notifications.
+    devices: usize,
+}
+
+async fn push_status(State(app): State<App>) -> Result<Json<PushStatus>, ApiError> {
+    let devices = app
+        .store
+        .subscriptions()
+        .await
+        .map_err(internal("cannot read the devices"))?
+        .len();
+    Ok(Json(PushStatus {
+        key: app.push.public_key().to_owned(),
+        devices,
+    }))
+}
+
+/// Adds the device of a browser subscription (`PushSubscription.toJSON()`).
+async fn subscribe(
+    State(app): State<App>,
+    Json(subscription): Json<Subscription>,
+) -> Result<StatusCode, ApiError> {
+    push::check(&subscription).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    app.store
+        .add_subscription(&subscription)
+        .await
+        .map_err(internal("cannot save the device"))?;
+    info!(endpoint = %subscription.endpoint, "a device turned on notifications");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Unsubscribe {
+    endpoint: String,
+}
+
+async fn unsubscribe(
+    State(app): State<App>,
+    Json(device): Json<Unsubscribe>,
+) -> Result<StatusCode, ApiError> {
+    app.store
+        .remove_subscription(&device.endpoint)
+        .await
+        .map_err(internal("cannot remove the device"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct PushTest {
+    /// How many devices got the test notification.
+    sent: usize,
+}
+
+#[derive(Deserialize)]
+struct Empty {}
+
+/// Sends a test notification to each device.
+async fn push_test(
+    State(app): State<App>,
+    Json(Empty {}): Json<Empty>,
+) -> Result<Json<PushTest>, ApiError> {
+    let message = Message {
+        title: "tool-permit test".into(),
+        body: "Notifications work on this device.".into(),
+        url: "/".into(),
+        tag: "test".into(),
+    };
+    let sent = app
+        .push
+        .send_to_all(&message)
+        .await
+        .map_err(internal("cannot send notifications"))?;
+    Ok(Json(PushTest { sent }))
 }
 
 // ---- Events ------------------------------------------------------------
