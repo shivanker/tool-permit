@@ -7,11 +7,18 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
 - `crates/tool-permit/`: the Rust core (one binary).
   - `src/queue.rs`: the approval queue (pending requests, decisions, results).
   - `src/hook.rs`: the agentgateway ExtMcp hook (gRPC).
+  - `src/api.rs`, `src/auth.rs`: the HTTP API of the approval app, and the owner token.
+  - `src/web.rs`: serves the web app from `web/dist` (embedded in release builds).
   - `proto/agentgateway/`: an unchanged copy of the agentgateway hook protocol.
+  - `tests/api.rs`: integration tests of the HTTP API.
   - `tests/agentgateway.rs`: end-to-end tests against the pinned agentgateway.
-- `web/`: the PWA (React, TypeScript, Vite).
+- `crates/demo-mail/`: an MCP server with a fake mailbox, for demos and tests.
+- `crates/e2e/`: end-to-end tests of the docker compose stack (run with `scripts/e2e.sh`).
+- `web/`: the approval app (React, TypeScript, Vite).
+- `deploy/`: the docker compose stack and its agentgateway config.
+- `Dockerfile`: one image with `tool-permit` and `demo-mail`.
 - `docs/architecture.md`: the design.
-- `scripts/`: development scripts.
+- `scripts/`: development and deployment scripts.
 
 ## Commands
 
@@ -19,17 +26,18 @@ Run these commands before each commit. CI runs the same commands.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 scripts/fetch-agentgateway.sh               # one time: download the pinned agentgateway
-cargo test --locked -- --include-ignored    # unit tests and end-to-end tests
+cargo test --locked -- --include-ignored    # unit, integration and agentgateway tests
 (cd web && npm ci && npm run lint && npm run build)
+scripts/e2e.sh                              # needs Docker: builds the image, tests the compose stack
 ```
 
-`cargo test` without `--include-ignored` skips the end-to-end tests, because they need the agentgateway binary.
+`cargo test` without `--include-ignored` skips the agentgateway tests, because they need the agentgateway binary. Plain `cargo test` never runs `crates/e2e`; `scripts/e2e.sh` runs it.
 
 ## Rules
 
 - Write tests with each component. Put unit tests next to the code. Put tests that need agentgateway in `crates/tool-permit/tests/`.
 - Fail closed. If tool-permit cannot read a call or cannot decide, it must deny the call.
-- Keep the agentgateway version pinned. To upgrade it, follow the steps at the top of `scripts/fetch-agentgateway.sh`, then run the end-to-end tests.
+- Keep the agentgateway version pinned, in `scripts/fetch-agentgateway.sh` and in `deploy/compose.yaml`. To upgrade it, follow the steps at the top of `scripts/fetch-agentgateway.sh`, then run the end-to-end tests.
 - Make small commits, each with one change.

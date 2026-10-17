@@ -94,7 +94,7 @@ A decision is final. The database clock controls expiry.
 The UI is a PWA: a web app that the owner installs on the phone's home screen. It needs no app store and no Firebase account. Web Push works on Android, and on iPhone (iOS 16.4 and later) after the owner adds the app to the Home Screen.
 
 - **HTTPS:** tool-permit uses Tailscale HTTPS, so the approval UI is not on the public internet. The phone must be on the tailnet to open the app. Notifications arrive without Tailscale.
-- **Login:** passkeys (Face ID or fingerprint), with a long session on the phone. Passkeys are bound to the hostname. A move to a different hostname means that the owner must register the passkeys again.
+- **Login:** passkeys (Face ID or fingerprint), with a long session on the phone. Passkeys are bound to the hostname. A move to a different hostname means that the owner must register the passkeys again. Until passkeys are built, the owner signs in with a long random token (`TOOL_PERMIT_OWNER_TOKEN`) and gets a session cookie.
 - **Web Push:** tool-permit sends each notification with a VAPID key pair and `urgency: high`. Payloads are end-to-end encrypted (RFC 8291). The payload is short ("inbox-triage wants to send an email"); the details load when the owner opens the app.
 - **Notifications:** a tap opens `/requests/<id>`. Notifications have no Approve button. An approval from the lock screen is too easy to do by mistake.
 - **Live updates:** server-sent events while the app is open.
