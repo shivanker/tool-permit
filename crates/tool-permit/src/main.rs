@@ -1,9 +1,10 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tool_permit::auth::OwnerToken;
 use tool_permit::push::Push;
@@ -12,10 +13,14 @@ use tool_permit::{api, hook};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-/// Human approval for AI agents' tool calls.
+/// Human approval for AI agents' tool calls. Without a command, runs the
+/// service.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// The address for the agentgateway ExtMcp hook (gRPC).
     #[arg(long, env = "TOOL_PERMIT_HOOK_ADDR", default_value = "127.0.0.1:7301")]
     hook_addr: SocketAddr,
@@ -58,8 +63,20 @@ struct Args {
     push_contact: String,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Print a one-time code to sign in to the approval app on another
+    /// device, such as a phone. Asks the tool-permit that runs at
+    /// --http-addr, with the owner token.
+    SignInCode,
+}
+
 impl Args {
     fn owner_token(&self) -> anyhow::Result<OwnerToken> {
+        Ok(OwnerToken::new(&self.owner_token_text()?)?)
+    }
+
+    fn owner_token_text(&self) -> anyhow::Result<String> {
         let token = match (&self.owner_token, &self.owner_token_file) {
             (Some(token), _) => token.clone(),
             (None, Some(path)) => std::fs::read_to_string(path)
@@ -69,7 +86,7 @@ impl Args {
                  (for example to the output of `openssl rand -hex 32`)"
             ),
         };
-        Ok(OwnerToken::new(&token)?)
+        Ok(token.trim().to_owned())
     }
 }
 
@@ -79,6 +96,9 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
+    if let Some(Command::SignInCode) = args.command {
+        return print_sign_in_code(&args).await;
+    }
     let owner = args.owner_token()?;
 
     std::fs::create_dir_all(&args.data_dir)
@@ -104,6 +124,30 @@ async fn main() -> anyhow::Result<()> {
         served = api::serve(http_listener, api::router(queue, store, push, owner)) => served?,
         signal = stop_signal() => info!("stopped by {}", signal?),
     }
+    Ok(())
+}
+
+async fn print_sign_in_code(args: &Args) -> anyhow::Result<()> {
+    let mut addr = args.http_addr;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(Ipv4Addr::LOCALHOST.into());
+    }
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/sign-in-codes"))
+        .bearer_auth(args.owner_token_text()?)
+        .json(&json!({}))
+        .send()
+        .await
+        .with_context(|| format!("cannot reach tool-permit at {addr}"))?;
+    if !response.status().is_success() {
+        bail!("tool-permit at {addr} answered {}", response.status());
+    }
+    let created: Value = response.json().await?;
+    let minutes = created["expires_in_seconds"].as_u64().unwrap_or(0) / 60;
+    println!(
+        "Sign-in code: {} (it works once, for {minutes} minutes)",
+        created["code"].as_str().unwrap_or("?")
+    );
     Ok(())
 }
 
