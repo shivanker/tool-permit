@@ -1,7 +1,7 @@
 // Push notifications on this device: the browser subscribes with the server's
 // VAPID key, and the server sends a notification for each new request.
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api'
 
 export type PushState =
@@ -44,12 +44,15 @@ async function currentState(): Promise<PushState> {
   return { kind: 'on' }
 }
 
-async function subscribe(): Promise<void> {
+/**
+ * Asks for permission and subscribes. Safari wants both right after the tap,
+ * so the caller loads the server key before.
+ */
+async function subscribe(key: string): Promise<void> {
   const permission = await Notification.requestPermission()
   if (permission !== 'granted') {
     throw new Error('Notifications are not allowed on this device.')
   }
-  const { key } = await api.pushStatus()
   const serverKey = base64UrlToBytes(key)
   const registration = await navigator.serviceWorker.ready
   let subscription = await registration.pushManager.getSubscription()
@@ -79,6 +82,17 @@ export function usePush() {
   const [state, setState] = useState<PushState>({ kind: 'checking' })
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
+  const serverKey = useRef<string | null>(null)
+
+  // Load the server key early, so a tap can subscribe at once.
+  useEffect(() => {
+    api
+      .pushStatus()
+      .then(({ key }) => {
+        serverKey.current = key
+      })
+      .catch(() => undefined)
+  }, [])
 
   const refresh = useCallback(async () => {
     setState(await currentState().catch(() => ({ kind: 'off' }) as const))
@@ -116,7 +130,12 @@ export function usePush() {
     state,
     busy,
     message,
-    turnOn: () => run(async () => (await subscribe(), null)),
+    turnOn: () =>
+      run(async () => {
+        const key = serverKey.current ?? (await api.pushStatus()).key
+        await subscribe(key)
+        return null
+      }),
     turnOff: () => run(async () => (await unsubscribe(), 'Notifications are off for this device.')),
     test: () =>
       run(async () => {
