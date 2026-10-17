@@ -35,8 +35,14 @@ services:
     ports:
       - "127.0.0.1:${TOOL_PERMIT_GATEWAY_PORT:-3917}:3917"
     depends_on:
-      - tool-permit
-      - demo-mail
+      # agentgateway keeps the old address of a service for some minutes, so
+      # restart it when compose replaces one of these services.
+      tool-permit:
+        condition: service_started
+        restart: true
+      demo-mail:
+        condition: service_started
+        restart: true
     restart: unless-stopped
 
   demo-mail:
