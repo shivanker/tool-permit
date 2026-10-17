@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, followChanges, type ToolRequest } from './api'
 import { History } from './History'
 import { Login } from './Login'
+import { NotificationsBanner, NotificationsSettings } from './Notifications'
+import { usePush } from './push'
 import { RequestCard } from './RequestCard'
 import { RequestPage } from './RequestPage'
 import { linkTo, navigate, parseRoute, usePath } from './router'
@@ -44,6 +46,7 @@ function useNow(): number {
 function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
   const route = parseRoute(usePath())
   const now = useNow()
+  const push = usePush()
   const [pending, setPending] = useState<ToolRequest[]>([])
   const [recent, setRecent] = useState<ToolRequest[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -84,6 +87,7 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
     case 'pending':
       page = (
         <>
+          <NotificationsBanner push={push} />
           <h2 className="sec">
             <span>Waiting for you</span>
             <span>oldest first</span>
@@ -151,6 +155,7 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
       {offline ? <p className="offline">Cannot reach tool-permit. Retrying…</p> : null}
       {page}
       <footer className="foot">
+        <NotificationsSettings push={push} />
         <button className="btn quiet" onClick={() => void signOut()}>
           Sign out
         </button>

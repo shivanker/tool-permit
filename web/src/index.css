@@ -68,8 +68,27 @@ dd {
 
 .foot {
   margin-top: 32px;
-  display: flex;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.settings .row {
   justify-content: center;
+}
+
+.banner {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: var(--r);
+  border: 1px solid color-mix(in oklab, var(--blue) 35%, transparent);
+  background: color-mix(in oklab, var(--blue) 8%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
 }
 
 .raw {

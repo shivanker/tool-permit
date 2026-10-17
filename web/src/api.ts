@@ -33,7 +33,7 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+async function call<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
   const response = await fetch(path, {
     method,
     // The API accepts decisions only as JSON, which blocks cross-site forms.
@@ -63,6 +63,11 @@ export const api = {
   approve: (id: number) => call<ToolRequest>('POST', `/api/requests/${id}/approve`, {}),
   deny: (id: number, reason: string) =>
     call<ToolRequest>('POST', `/api/requests/${id}/deny`, { reason }),
+  pushStatus: () => call<{ key: string; devices: number }>('GET', '/api/push'),
+  subscribe: (subscription: PushSubscriptionJSON) =>
+    call<void>('POST', '/api/push/subscriptions', subscription),
+  unsubscribe: (endpoint: string) => call<void>('DELETE', '/api/push/subscriptions', { endpoint }),
+  pushTest: () => call<{ sent: number }>('POST', '/api/push/test', {}),
 }
 
 const RECONNECT_MS = 5_000
