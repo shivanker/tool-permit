@@ -57,7 +57,7 @@ const RESEARCH_BOT_KEY: &str = "key-research-bot";
 async fn serve_demo_mail(executed: Executed) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(demo_mail::serve(listener, executed));
+    tokio::spawn(async move { demo_mail::serve(listener, executed, &[]).await });
     port
 }
 

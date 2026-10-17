@@ -165,11 +165,23 @@ impl DemoMail {
 impl ServerHandler for DemoMail {}
 
 /// Serves the demo mailbox over streamable HTTP at `/mcp`.
-pub async fn serve(listener: TcpListener, executed: Executed) -> std::io::Result<()> {
+///
+/// To stop DNS rebinding attacks, the server accepts only requests whose
+/// `Host` is localhost or one of `extra_hosts`. A gateway in another
+/// container uses the container name, for example `demo-mail`.
+pub async fn serve(
+    listener: TcpListener,
+    executed: Executed,
+    extra_hosts: &[String],
+) -> std::io::Result<()> {
+    let hosts = ["localhost", "127.0.0.1", "::1"]
+        .into_iter()
+        .map(String::from)
+        .chain(extra_hosts.iter().cloned());
     let service = StreamableHttpService::new(
         move || Ok(DemoMail::new(executed.clone())),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        StreamableHttpServerConfig::default().with_allowed_hosts(hosts),
     );
     let router = axum::Router::new().nest_service("/mcp", service);
     axum::serve(listener, router).await

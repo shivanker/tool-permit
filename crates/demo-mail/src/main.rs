@@ -14,6 +14,11 @@ struct Args {
     /// The address to serve on.
     #[arg(long, env = "DEMO_MAIL_ADDR", default_value = "127.0.0.1:7302")]
     addr: SocketAddr,
+
+    /// Host names that clients may use for this server, besides localhost.
+    /// Separate them with commas, for example `demo-mail`.
+    #[arg(long, env = "DEMO_MAIL_ALLOWED_HOSTS", value_delimiter = ',')]
+    allowed_hosts: Vec<String>,
 }
 
 #[tokio::main]
@@ -29,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        served = demo_mail::serve(listener, Default::default()) => served?,
+        served = demo_mail::serve(listener, Default::default(), &args.allowed_hosts) => served?,
         _ = tokio::signal::ctrl_c() => info!("stopped by Ctrl-C"),
         _ = terminate.recv() => info!("stopped by SIGTERM"),
     }
