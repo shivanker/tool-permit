@@ -1,0 +1,102 @@
+// The client for the tool-permit HTTP API (crates/tool-permit/src/api.rs).
+// The browser sends the session cookie with each request.
+
+export type Status = 'pending' | 'approved' | 'denied' | 'expired' | 'abandoned'
+
+export type Action =
+  | { kind: 'call_tool'; tool: string; arguments: unknown }
+  | { kind: 'read_resource'; uri: string }
+
+/** A tool call that an agent made, as the API shows it. */
+export interface ToolRequest {
+  id: number
+  agent: string | null
+  server: string | null
+  action: Action
+  /** The MCP session ID, if the client has a session. */
+  session: string | null
+  status: Status
+  /** The owner's reason for a denial. */
+  reason: string | null
+  created: string
+  finished: string | null
+  /** The tool result, after the tool ran. */
+  result: unknown
+}
+
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+async function call<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  const response = await fetch(path, {
+    method,
+    // The API accepts decisions only as JSON, which blocks cross-site forms.
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (!response.ok) {
+    const error = await response
+      .json()
+      .then((json: { error?: string }) => json.error)
+      .catch(() => undefined)
+    throw new ApiError(response.status, error ?? `${response.status} ${response.statusText}`)
+  }
+  if (response.status === 204) {
+    return undefined as T
+  }
+  return (await response.json()) as T
+}
+
+export const api = {
+  session: () => call<void>('GET', '/api/session'),
+  login: (token: string) => call<void>('POST', '/api/login', { token }),
+  logout: () => call<void>('POST', '/api/logout', {}),
+  pending: () => call<ToolRequest[]>('GET', '/api/requests?status=pending'),
+  recent: (limit = 100) => call<ToolRequest[]>('GET', `/api/requests?limit=${limit}`),
+  request: (id: number) => call<ToolRequest>('GET', `/api/requests/${id}`),
+  approve: (id: number) => call<ToolRequest>('POST', `/api/requests/${id}/approve`, {}),
+  deny: (id: number, reason: string) =>
+    call<ToolRequest>('POST', `/api/requests/${id}/deny`, { reason }),
+}
+
+const RECONNECT_MS = 5_000
+
+/**
+ * Calls `onChange` when a request changes, and each time the stream opens
+ * (events can be lost while the stream is down). Returns a function that
+ * closes the stream.
+ */
+export function followChanges(onChange: () => void, onError: () => void): () => void {
+  let source: EventSource | undefined
+  let retry: number | undefined
+  let stopped = false
+
+  function connect() {
+    const current = new EventSource('/api/events')
+    source = current
+    for (const name of ['open', 'created', 'finished', 'result', 'resync']) {
+      current.addEventListener(name, onChange)
+    }
+    current.addEventListener('error', () => {
+      onError()
+      // The browser reconnects by itself after a network error, but not
+      // after an HTTP error such as a restart behind a proxy.
+      if (current.readyState === EventSource.CLOSED && !stopped) {
+        retry = window.setTimeout(connect, RECONNECT_MS)
+      }
+    })
+  }
+
+  connect()
+  return () => {
+    stopped = true
+    window.clearTimeout(retry)
+    source?.close()
+  }
+}
