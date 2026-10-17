@@ -23,7 +23,7 @@ COPY --from=web /src/web/dist web/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --bin tool-permit --bin demo-mail \
-    && mkdir -p /out \
+    && mkdir -p /out/data \
     && cp target/release/tool-permit target/release/demo-mail /out/
 
 # glibc and libgcc only, and no shell. The default user is nonroot (65532).
@@ -32,8 +32,11 @@ LABEL org.opencontainers.image.source="https://github.com/shivanker/tool-permit"
       org.opencontainers.image.description="Approve your AI agents' tool calls from your phone" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=core /out/tool-permit /out/demo-mail /usr/local/bin/
+# The request history. Mount a volume here; a new volume copies the owner.
+COPY --from=core --chown=65532:65532 /out/data /data
 ENV TOOL_PERMIT_HTTP_ADDR=0.0.0.0:7300 \
     TOOL_PERMIT_HOOK_ADDR=0.0.0.0:7301 \
+    TOOL_PERMIT_DATA_DIR=/data \
     DEMO_MAIL_ADDR=0.0.0.0:7302
 # 7300: the approval app and API. 7301: the agentgateway hook (gRPC).
 # 7302: demo-mail.

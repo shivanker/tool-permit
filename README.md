@@ -4,7 +4,7 @@ Approve your AI agents' tool calls from your phone.
 
 tool-permit holds each tool call that an agent makes through [agentgateway](https://github.com/agentgateway/agentgateway). You approve or deny the call in a web app that works on your phone, and the agent gets the result or your reason. tool-permit records each request, each decision and each tool result.
 
-> **Status:** early development (v0.1 in progress). It works end to end: agents connect to agentgateway, tool-permit holds their calls, and you decide in the web app. The history is kept in memory, so a restart clears it. Push notifications and passkey login come next.
+> **Status:** early development (v0.1 in progress). It works end to end: agents connect to agentgateway, tool-permit holds their calls, and you decide in the web app. The history is kept in SQLite, in the `data` volume. Push notifications and passkey login come next.
 
 ## Quick start
 
