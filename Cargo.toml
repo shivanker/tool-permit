@@ -16,3 +16,8 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Build dependencies without debug info. It keeps target/ several GB smaller
+# and links faster; our own crates keep full debug info.
+[profile.dev.package."*"]
+debug = false
