@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod hook;
 pub mod proto;
+pub mod push;
 pub mod queue;
 pub mod store;
 pub mod web;

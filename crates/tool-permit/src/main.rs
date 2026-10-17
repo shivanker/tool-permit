@@ -6,6 +6,7 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tool_permit::auth::OwnerToken;
+use tool_permit::push::Push;
 use tool_permit::store::Store;
 use tool_permit::{api, hook};
 use tracing::info;
@@ -42,9 +43,19 @@ struct Args {
     #[arg(long, env = "TOOL_PERMIT_OWNER_TOKEN_FILE")]
     owner_token_file: Option<PathBuf>,
 
-    /// The folder for the request history (tool-permit.db).
+    /// The folder for the request history (tool-permit.db) and the key for
+    /// push notifications.
     #[arg(long, env = "TOOL_PERMIT_DATA_DIR", default_value = "data")]
     data_dir: PathBuf,
+
+    /// How push services can contact the operator of this server: a mailto:
+    /// or https: URL. It goes in each push notification request.
+    #[arg(
+        long,
+        env = "TOOL_PERMIT_PUSH_CONTACT",
+        default_value = "https://github.com/shivanker/tool-permit"
+    )]
+    push_contact: String,
 }
 
 impl Args {
@@ -74,6 +85,8 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("cannot create the data folder {}", args.data_dir.display()))?;
     let store = Store::open(&args.data_dir.join("tool-permit.db")).await?;
     let queue = store.start_queue(args.max_wait).await?;
+    let push = Push::new(&args.data_dir, args.push_contact.clone(), store.clone())?;
+    tokio::spawn(push.notify_new_requests(queue.clone()));
     let hook_listener = bind(args.hook_addr, "hook").await?;
     let http_listener = bind(args.http_addr, "HTTP").await?;
     info!(
