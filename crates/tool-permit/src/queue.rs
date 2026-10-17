@@ -1,16 +1,25 @@
 //! The approval queue: pending requests, the owner's decisions, and tool results.
 //!
-//! For now the queue keeps everything in memory, and loses it on restart.
-//! SQLite storage comes next.
+//! The queue keeps its state in memory. With a journal, it also sends a copy
+//! of each changed request to [`crate::store`], which saves it in SQLite.
+//! Then the queue keeps finished requests in memory for an hour only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{info, warn};
+
+/// How long a queue with a journal keeps a finished request in memory. A
+/// tool result that arrives later is not recorded.
+const KEEP_FINISHED: Duration = Duration::from_secs(3600);
+
+/// Receives a copy of each request when it changes, in order.
+pub type Journal = mpsc::UnboundedSender<Request>;
 
 /// Identifies one request in the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -35,7 +44,8 @@ pub struct Call {
 }
 
 /// What the call does.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     /// An MCP `tools/call`.
     CallTool { name: String, arguments: Value },
@@ -147,6 +157,7 @@ struct Inner {
     max_wait: Duration,
     state: Mutex<State>,
     events: broadcast::Sender<Event>,
+    journal: Option<Journal>,
 }
 
 #[derive(Default)]
@@ -160,13 +171,29 @@ struct State {
 }
 
 impl Queue {
+    /// A queue that keeps everything in memory.
     pub fn new(max_wait: Duration) -> Self {
+        Self::build(max_wait, 0, None)
+    }
+
+    /// A queue that sends a copy of each changed request to `journal`. The
+    /// first new request gets the ID after `last_id`.
+    pub fn with_journal(max_wait: Duration, last_id: u64, journal: Journal) -> Self {
+        Self::build(max_wait, last_id, Some(journal))
+    }
+
+    fn build(max_wait: Duration, last_id: u64, journal: Option<Journal>) -> Self {
         let (events, _) = broadcast::channel(256);
+        let state = State {
+            next_id: last_id,
+            ..State::default()
+        };
         Self {
             inner: Arc::new(Inner {
                 max_wait,
-                state: Mutex::default(),
+                state: Mutex::new(state),
                 events,
+                journal,
             }),
         }
     }
@@ -218,7 +245,8 @@ impl Queue {
         match self.finish(id, Status::Expired) {
             Ok(()) => Status::Expired,
             Err(DecideError::AlreadyFinal { status, .. }) => status,
-            // Not possible: the queue never removes a request. Fail closed.
+            // Not possible: the queue keeps a finished request for an hour.
+            // Fail closed.
             Err(DecideError::NotFound(_)) => Status::Expired,
         }
     }
@@ -239,6 +267,7 @@ impl Queue {
             warn!(%id, status = ?request.status, "a tool result arrived for a call that is not approved");
         }
         request.result = Some(result);
+        self.save(request);
         let _ = self.inner.events.send(Event::ResultRecorded(id));
         Some(id)
     }
@@ -246,23 +275,25 @@ impl Queue {
     fn create(&self, call: Call) -> (RequestId, oneshot::Receiver<()>) {
         let (wake, decided) = oneshot::channel();
         let mut state = self.state();
+        if self.inner.journal.is_some() {
+            forget_old_requests(&mut state);
+        }
         state.next_id += 1;
         let id = RequestId(state.next_id);
         info!(%id, agent = ?call.agent, action = ?call.action, "call is waiting for approval");
         if let Some(correlation) = &call.correlation {
             state.by_correlation.insert(correlation.clone(), id);
         }
-        state.requests.insert(
+        let request = Request {
             id,
-            Request {
-                id,
-                call,
-                status: Status::Pending,
-                created: SystemTime::now(),
-                finished: None,
-                result: None,
-            },
-        );
+            call,
+            status: Status::Pending,
+            created: SystemTime::now(),
+            finished: None,
+            result: None,
+        };
+        self.save(&request);
+        state.requests.insert(id, request);
         state.waiters.insert(id, wake);
         // Send while the lock is held, so subscribers see events in the same
         // order as the changes. A send fails only when nobody subscribes.
@@ -286,11 +317,22 @@ impl Queue {
         info!(%id, ?status, "request is final");
         request.status = status;
         request.finished = Some(SystemTime::now());
+        self.save(request);
         if let Some(wake) = state.waiters.remove(&id) {
             let _ = wake.send(()); // The `ask` call is gone if the request was abandoned.
         }
         let _ = self.inner.events.send(Event::Finished(id));
         Ok(())
+    }
+
+    /// Sends a copy of the request to the journal. The caller holds the lock,
+    /// so the journal gets the changes in order.
+    fn save(&self, request: &Request) {
+        if let Some(journal) = &self.inner.journal
+            && journal.send(request.clone()).is_err()
+        {
+            warn!(id = %request.id, "the journal is closed, so the request is not saved");
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -301,6 +343,25 @@ impl Queue {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Removes requests that finished more than [`KEEP_FINISHED`] ago. The
+/// journal has saved them.
+fn forget_old_requests(state: &mut State) {
+    let Some(cutoff) = SystemTime::now().checked_sub(KEEP_FINISHED) else {
+        return;
+    };
+    let old: HashSet<RequestId> = state
+        .requests
+        .values()
+        .filter(|request| request.finished.is_some_and(|finished| finished < cutoff))
+        .map(|request| request.id)
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    state.requests.retain(|id, _| !old.contains(id));
+    state.by_correlation.retain(|_, id| !old.contains(id));
 }
 
 /// Marks the request as abandoned if `ask` stops before the request is final.
@@ -516,6 +577,32 @@ mod tests {
 
         queue.decide(first_id, Decision::Approve).unwrap();
         assert_eq!(first.await.unwrap(), Status::Approved);
+    }
+
+    #[tokio::test]
+    async fn the_journal_gets_each_change_in_order() {
+        let (journal, mut saved) = mpsc::unbounded_channel();
+        let queue = Queue::with_journal(HOUR, 41, journal);
+        let mut events = queue.subscribe();
+        let asked = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.ask(call("send_email")).await }
+        });
+        let id = next_created(&mut events).await;
+        assert_eq!(id, RequestId(42), "IDs continue after the last saved ID");
+        queue.decide(id, Decision::Approve).unwrap();
+        asked.await.unwrap();
+        let correlation = call("send_email").correlation.unwrap();
+        queue.record_result(&correlation, "{}".into()).unwrap();
+
+        let created = saved.recv().await.unwrap();
+        assert_eq!((created.id, created.status), (id, Status::Pending));
+        let decided = saved.recv().await.unwrap();
+        assert_eq!(decided.status, Status::Approved);
+        assert!(decided.finished.is_some() && decided.result.is_none());
+        let with_result = saved.recv().await.unwrap();
+        assert_eq!(with_result.result.as_deref(), Some("{}"));
+        assert!(saved.try_recv().is_err(), "no other changes");
     }
 
     #[tokio::test]
