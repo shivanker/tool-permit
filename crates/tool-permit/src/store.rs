@@ -1,0 +1,323 @@
+//! Saves requests in SQLite, so the history survives a restart.
+//!
+//! The queue sends a copy of each changed request to a journal channel. One
+//! task reads the channel and saves the requests in order. A failed write is
+//! logged; it never changes a decision.
+
+use std::path::Path;
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, bail};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+};
+use sqlx::{Row, SqlitePool};
+use tokio::sync::mpsc;
+use tracing::{error, info};
+
+use crate::queue::{Call, Correlation, Queue, Request, RequestId, Status};
+
+/// The request history in SQLite. Clones share the same connections.
+#[derive(Clone)]
+pub struct Store {
+    pool: SqlitePool,
+}
+
+impl Store {
+    /// Opens the database at `path`. Creates it if it is missing, and
+    /// updates its tables.
+    pub async fn open(path: &Path) -> anyhow::Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .with_context(|| format!("cannot open the database {}", path.display()))?;
+        Self::migrate(pool).await
+    }
+
+    /// A database in memory, for tests.
+    pub async fn in_memory() -> anyhow::Result<Self> {
+        // Each connection to :memory: has its own database, so use one.
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Self::migrate(pool).await
+    }
+
+    async fn migrate(pool: SqlitePool) -> anyhow::Result<Self> {
+        sqlx::migrate!()
+            .run(&pool)
+            .await
+            .context("cannot update the database tables")?;
+        Ok(Self { pool })
+    }
+
+    /// Starts a queue that saves each change in this store.
+    ///
+    /// Calls that were pending when tool-permit last stopped ended with the
+    /// old process, so their requests become abandoned.
+    pub async fn start_queue(&self, max_wait: Duration) -> anyhow::Result<Queue> {
+        let abandoned = sqlx::query(
+            "UPDATE requests SET status = 'abandoned', finished_ms = ? WHERE status = 'pending'",
+        )
+        .bind(millis(SystemTime::now()))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if abandoned > 0 {
+            info!(
+                abandoned,
+                "requests that were pending at the last stop are abandoned"
+            );
+        }
+        let last_id: Option<i64> = sqlx::query_scalar("SELECT MAX(id) FROM requests")
+            .fetch_one(&self.pool)
+            .await?;
+        let last_id = u64::try_from(last_id.unwrap_or(0))?;
+
+        let (journal, changes) = mpsc::unbounded_channel();
+        tokio::spawn(self.clone().write(changes));
+        Ok(Queue::with_journal(max_wait, last_id, journal))
+    }
+
+    /// Saves each changed request, in order, until the queue is gone.
+    async fn write(self, mut changes: mpsc::UnboundedReceiver<Request>) {
+        while let Some(request) = changes.recv().await {
+            if let Err(e) = self.save(&request).await {
+                error!(id = %request.id, error = %e, "cannot save a request");
+            }
+        }
+    }
+
+    /// Inserts the request, or updates its status and result.
+    pub async fn save(&self, request: &Request) -> anyhow::Result<()> {
+        let call = &request.call;
+        let correlation = call.correlation.as_ref();
+        sqlx::query(
+            "INSERT INTO requests
+                 (id, created_ms, agent, server, action, session, started,
+                  status, reason, finished_ms, result)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
+                 status = excluded.status,
+                 reason = excluded.reason,
+                 finished_ms = excluded.finished_ms,
+                 result = excluded.result",
+        )
+        .bind(i64::try_from(request.id.0)?)
+        .bind(millis(request.created))
+        .bind(call.agent.as_deref())
+        .bind(call.server.as_deref())
+        .bind(serde_json::to_string(&call.action)?)
+        .bind(correlation.and_then(|c| c.session.as_deref()))
+        .bind(correlation.map(|c| c.started.as_str()))
+        .bind(request.status.name())
+        .bind(request.status.reason())
+        .bind(request.finished.map(millis))
+        .bind(request.result.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get(&self, id: RequestId) -> anyhow::Result<Option<Request>> {
+        let row = sqlx::query("SELECT * FROM requests WHERE id = ?")
+            .bind(i64::try_from(id.0)?)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(from_row).transpose()
+    }
+
+    /// The newest requests, newest first. Returns at most `limit` requests.
+    pub async fn recent(&self, limit: usize) -> anyhow::Result<Vec<Request>> {
+        let rows = sqlx::query("SELECT * FROM requests ORDER BY id DESC LIMIT ?")
+            .bind(i64::try_from(limit)?)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(from_row).collect()
+    }
+}
+
+fn from_row(row: &SqliteRow) -> anyhow::Result<Request> {
+    let id: i64 = row.try_get("id")?;
+    let reason: Option<String> = row.try_get("reason")?;
+    let status = match row.try_get::<String, _>("status")?.as_str() {
+        "pending" => Status::Pending,
+        "approved" => Status::Approved,
+        "denied" => Status::Denied {
+            reason: reason.unwrap_or_default(),
+        },
+        "expired" => Status::Expired,
+        "abandoned" => Status::Abandoned,
+        other => bail!("request {id} has an unknown status {other:?}"),
+    };
+    let action: String = row.try_get("action")?;
+    let session: Option<String> = row.try_get("session")?;
+    let started: Option<String> = row.try_get("started")?;
+    Ok(Request {
+        id: RequestId(u64::try_from(id)?),
+        call: Call {
+            agent: row.try_get("agent")?,
+            server: row.try_get("server")?,
+            action: serde_json::from_str(&action)
+                .with_context(|| format!("request {id} has an unreadable action"))?,
+            correlation: started.map(|started| Correlation { session, started }),
+        },
+        status,
+        created: from_millis(row.try_get("created_ms")?),
+        finished: row
+            .try_get::<Option<i64>, _>("finished_ms")?
+            .map(from_millis),
+        result: row.try_get("result")?,
+    })
+}
+
+fn millis(time: SystemTime) -> i64 {
+    let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn from_millis(millis: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(u64::try_from(millis).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+    use crate::queue::{Action, Decision, Event};
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn call(tool: &str) -> Call {
+        Call {
+            agent: Some("inbox-triage".into()),
+            server: Some("gmail".into()),
+            action: Action::CallTool {
+                name: tool.into(),
+                arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
+            },
+            correlation: Some(Correlation {
+                session: Some("session-1".into()),
+                started: format!("start-{tool}"),
+            }),
+        }
+    }
+
+    /// Holds a call in the queue, as the hook does. Returns its request ID.
+    async fn hold(queue: &Queue, tool: &str) -> RequestId {
+        let mut events = queue.subscribe();
+        tokio::spawn({
+            let queue = queue.clone();
+            let call = call(tool);
+            async move { queue.ask(call).await }
+        });
+        loop {
+            if let Event::Created(id) = events.recv().await.unwrap() {
+                return id;
+            }
+        }
+    }
+
+    /// Waits until the store has a version of the request that passes `check`.
+    async fn saved(store: &Store, id: RequestId, check: impl Fn(&Request) -> bool) -> Request {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(request) = store.get(id).await.unwrap()
+                    && check(&request)
+                {
+                    return request;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the request was not saved")
+    }
+
+    #[tokio::test]
+    async fn requests_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-permit.db");
+        let store = Store::open(&path).await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+
+        let id = hold(&queue, "send_email").await;
+        queue.decide(id, Decision::Approve).unwrap();
+        let correlation = call("send_email").correlation.unwrap();
+        queue.record_result(&correlation, r#"{"content":[]}"#.into());
+        let before = saved(&store, id, |request| request.result.is_some()).await;
+        drop((queue, store));
+
+        let reopened = Store::open(&path).await.unwrap();
+        let after = reopened.get(id).await.unwrap().unwrap();
+        assert_eq!(after.call, call("send_email"));
+        assert_eq!(after.status, Status::Approved);
+        assert_eq!(after.result.as_deref(), Some(r#"{"content":[]}"#));
+        assert_eq!(after.created, before.created);
+        assert!(after.finished.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_denial_keeps_its_reason() {
+        let store = Store::in_memory().await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+        let id = hold(&queue, "delete_email").await;
+        let reason = "never delete".to_owned();
+        queue.decide(id, Decision::Deny { reason }).unwrap();
+
+        let denied = saved(&store, id, |request| request.status != Status::Pending).await;
+        let expected = Status::Denied {
+            reason: "never delete".into(),
+        };
+        assert_eq!(denied.status, expected);
+    }
+
+    #[tokio::test]
+    async fn pending_requests_are_abandoned_at_the_next_start() {
+        let store = Store::in_memory().await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+        let id = hold(&queue, "send_email").await;
+        saved(&store, id, |request| request.status == Status::Pending).await;
+
+        let restarted = store.start_queue(HOUR).await.unwrap();
+        let abandoned = store.get(id).await.unwrap().unwrap();
+        assert_eq!(abandoned.status, Status::Abandoned);
+        assert!(abandoned.finished.is_some());
+
+        // New requests continue after the saved IDs.
+        let next = hold(&restarted, "search_emails").await;
+        assert_eq!(next, RequestId(id.0 + 1));
+    }
+
+    #[tokio::test]
+    async fn recent_lists_the_newest_first() {
+        let store = Store::in_memory().await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+        let mut ids = Vec::new();
+        for tool in ["search_emails", "send_email", "delete_email"] {
+            ids.push(hold(&queue, tool).await);
+        }
+        saved(&store, ids[2], |_| true).await;
+
+        let recent: Vec<_> = store
+            .recent(2)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(recent, [ids[2], ids[1]]);
+    }
+}
