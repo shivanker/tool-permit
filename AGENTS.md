@@ -21,6 +21,17 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
 - `docs/deploy.md`: how to deploy on a new machine. Keep it current when a change affects setup.
 - `scripts/`: development and deployment scripts (`new-deployment.sh` creates a deployment).
 
+## Setup
+
+To build and test, you need:
+
+- Rust, the stable toolchain with clippy and rustfmt (`rustup component add clippy rustfmt`). CI uses the latest stable; the Dockerfile uses 1.98. No system protoc is needed.
+- Node.js 24, with npm.
+- Docker, with Docker Compose 2.17 or later, for `scripts/e2e.sh`.
+- curl (for `scripts/fetch-agentgateway.sh`) and python3 (for `scripts/e2e.sh`).
+
+To deploy, follow `docs/deploy.md`.
+
 ## Commands
 
 Run these commands before each commit. CI runs the same commands.
