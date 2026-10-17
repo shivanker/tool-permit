@@ -416,6 +416,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "demo-mail"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "rmcp",
+ "schemars",
+ "serde",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2343,6 +2358,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "demo-mail",
  "getrandom 0.4.3",
  "hex",
  "humantime",
@@ -2352,7 +2368,6 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rust-embed",
- "schemars",
  "serde",
  "serde_json",
  "sha2",

@@ -1,7 +1,7 @@
 //! End-to-end tests with the pinned agentgateway release.
 //!
 //! Each test starts, on localhost:
-//! - a fake Gmail MCP server (the upstream tool server),
+//! - the demo mailbox MCP server (the upstream tool server),
 //! - the tool-permit hook,
 //! - an agentgateway process with `fixtures/agentgateway.yaml`,
 //! - an MCP client that acts as the agent.
@@ -14,21 +14,16 @@
 use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rmcp::handler::server::wrapper::Parameters;
+use demo_mail::Executed;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, ProtocolVersion,
 };
-use rmcp::schemars::JsonSchema;
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt, Peer, RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{ServiceError, ServiceExt, tool, tool_router};
-use serde::Deserialize;
+use rmcp::{ServiceError, ServiceExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
@@ -56,76 +51,13 @@ const SOON: Duration = Duration::from_secs(10);
 const INBOX_TRIAGE_KEY: &str = "key-inbox-triage";
 const RESEARCH_BOT_KEY: &str = "key-research-bot";
 
-// ---- The fake Gmail MCP server -------------------------------------------
+// ---- The upstream tool server ------------------------------------------
 
-/// Records the tools that ran, so a test can prove that a call did not run.
-type Executed = Arc<Mutex<Vec<String>>>;
-
-#[derive(Clone)]
-struct FakeGmail {
-    executed: Executed,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct SearchArgs {
-    query: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct SendArgs {
-    to: String,
-    subject: String,
-    #[allow(dead_code)]
-    body: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct DeleteArgs {
-    id: String,
-}
-
-#[tool_router(server_handler)]
-impl FakeGmail {
-    #[tool(description = "Search the mailbox")]
-    async fn search_emails(&self, Parameters(args): Parameters<SearchArgs>) -> String {
-        self.ran("search_emails");
-        format!("2 results for {:?}", args.query)
-    }
-
-    #[tool(description = "Send an email")]
-    async fn send_email(&self, Parameters(args): Parameters<SendArgs>) -> String {
-        self.ran("send_email");
-        format!("Sent {:?} to {}", args.subject, args.to)
-    }
-
-    #[tool(description = "Delete an email")]
-    async fn delete_email(&self, Parameters(args): Parameters<DeleteArgs>) -> String {
-        self.ran("delete_email");
-        format!("Deleted {}", args.id)
-    }
-}
-
-impl FakeGmail {
-    fn ran(&self, tool: &str) {
-        self.executed.lock().unwrap().push(tool.to_owned());
-    }
-}
-
-/// Serves the fake Gmail server over streamable HTTP. Returns its port.
-async fn serve_fake_gmail(executed: Executed) -> u16 {
-    let service = StreamableHttpService::new(
-        move || {
-            Ok(FakeGmail {
-                executed: executed.clone(),
-            })
-        },
-        LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
-    );
-    let router = axum::Router::new().nest_service("/mcp", service);
+/// Serves the demo mailbox over streamable HTTP. Returns its port.
+async fn serve_demo_mail(executed: Executed) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(demo_mail::serve(listener, executed));
     port
 }
 
@@ -142,7 +74,7 @@ struct Harness {
 impl Harness {
     async fn start(test: &str, max_wait: Duration) -> Self {
         let executed = Executed::default();
-        let upstream_port = serve_fake_gmail(executed.clone()).await;
+        let upstream_port = serve_demo_mail(executed.clone()).await;
 
         let queue = Queue::new(max_wait);
         let events = queue.subscribe();
