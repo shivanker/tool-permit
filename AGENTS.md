@@ -18,7 +18,8 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
 - `deploy/`: the docker compose stack and its agentgateway config.
 - `Dockerfile`: one image with `tool-permit` and `demo-mail`.
 - `docs/architecture.md`: the design.
-- `scripts/`: development and deployment scripts.
+- `docs/deploy.md`: how to deploy on a new machine. Keep it current when a change affects setup.
+- `scripts/`: development and deployment scripts (`new-deployment.sh` creates a deployment).
 
 ## Commands
 
