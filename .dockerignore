@@ -1,0 +1,11 @@
+# Keep the build context small. The image builds web/dist itself.
+.git
+.github
+.tools
+target
+web/node_modules
+web/dist
+**/*.db
+**/*.db-*
+.env
+plan.md

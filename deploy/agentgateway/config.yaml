@@ -1,0 +1,51 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+#
+# agentgateway config for the docker compose stack. agentgateway reloads
+# this file when it changes.
+#
+# scripts/new-deployment.sh fills in the agent keys. Until then, the key
+# list is empty, so the gateway refuses every agent.
+config:
+  mcp:
+    # Must be longer than the tool-permit maximum wait (TOOL_PERMIT_MAX_WAIT).
+    sessionTtl: 13h
+
+gateways:
+  default:
+    port: 3917
+
+mcp:
+  policies:
+    # Each agent has its own API key. The config keeps only a SHA-256 hash
+    # of each key. The key metadata names the agent in the approval app.
+    apiKey:
+      mode: strict
+      location:
+        header:
+          name: authorization
+          prefix: 'Bearer '
+      keys: [] # AGENT KEYS
+    # Each tool call and resource read goes to tool-permit, before the call
+    # and after the result. If tool-permit does not answer, the call fails.
+    mcpGuardrails:
+      processors:
+      - kind: remote
+        host: tool-permit:7301
+        failureMode: failClosed
+        methods:
+          "tools/call": full
+          "resources/read": full
+        metadata:
+          agent: 'apiKey.agent'
+          session: 'request.headers["mcp-session-id"]'
+          started: 'string(request.startTime)'
+        policies:
+          http:
+            # Must be a little longer than the tool-permit maximum wait.
+            requestTimeout: 12h5m
+  # The tool servers. With more than one, agentgateway puts the target name
+  # in front of each tool name.
+  targets:
+  - name: demo-mail
+    mcp:
+      host: http://demo-mail:7302/mcp
