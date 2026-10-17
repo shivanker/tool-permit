@@ -32,7 +32,13 @@ You need Docker. The image is `ghcr.io/shivanker/tool-permit`. While the repo is
    tailscale serve --bg --https=8445 7300
    ```
 
-   Open `https://<host>.<tailnet>.ts.net:8445` on the phone, sign in, and tap **Turn on notifications**. On iPhone, first add the app to the Home Screen (Share, then Add to Home Screen) and open it from there; iOS sends notifications only to installed web apps.
+   Open `https://<host>.<tailnet>.ts.net:8445` on the phone. To sign in without typing the long token, get a one-time code (it works once, for 10 minutes):
+
+   ```sh
+   docker compose exec tool-permit tool-permit sign-in-code
+   ```
+
+   A device that is signed in can also show a code: **Sign in another device**, at the bottom of the app. Then tap **Turn on notifications**. On iPhone, first add the app to the Home Screen (Share, then Add to Home Screen), open it from there, and sign in there: iOS sends notifications only to installed web apps.
 
 4. Connect your agents to `http://127.0.0.1:3917/mcp`, each with its own key.
 
