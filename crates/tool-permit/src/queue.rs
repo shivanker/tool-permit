@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
@@ -14,7 +14,7 @@ use tracing::{info, warn};
 
 /// Identifies one request in the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RequestId(u64);
+pub struct RequestId(pub u64);
 
 impl fmt::Display for RequestId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -90,6 +90,10 @@ pub struct Request {
     pub id: RequestId,
     pub call: Call,
     pub status: Status,
+    /// When the call reached tool-permit.
+    pub created: SystemTime,
+    /// When the request got its final status.
+    pub finished: Option<SystemTime>,
     /// The tool result as raw JSON, after the tool ran.
     pub result: Option<String>,
 }
@@ -156,6 +160,13 @@ impl Queue {
 
     pub fn get(&self, id: RequestId) -> Option<Request> {
         self.state().requests.get(&id).cloned()
+    }
+
+    /// The newest requests in any status, newest first. Returns at most
+    /// `limit` requests.
+    pub fn recent(&self, limit: usize) -> Vec<Request> {
+        let state = self.state();
+        state.requests.values().rev().take(limit).cloned().collect()
     }
 
     /// The pending requests, oldest first.
@@ -225,6 +236,8 @@ impl Queue {
                 id,
                 call,
                 status: Status::Pending,
+                created: SystemTime::now(),
+                finished: None,
                 result: None,
             },
         );
@@ -250,6 +263,7 @@ impl Queue {
         }
         info!(%id, ?status, "request is final");
         request.status = status;
+        request.finished = Some(SystemTime::now());
         if let Some(wake) = state.waiters.remove(&id) {
             let _ = wake.send(()); // The `ask` call is gone if the request was abandoned.
         }
@@ -324,11 +338,37 @@ mod tests {
         let id = next_created(&mut events).await;
         assert_eq!(queue.pending().len(), 1);
         assert_eq!(queue.get(id).unwrap().call, call("send_email"));
+        assert_eq!(queue.get(id).unwrap().finished, None);
         queue.decide(id, Decision::Approve).unwrap();
 
         assert_eq!(asked.await.unwrap(), Status::Approved);
-        assert_eq!(queue.get(id).unwrap().status, Status::Approved);
+        let request = queue.get(id).unwrap();
+        assert_eq!(request.status, Status::Approved);
+        assert!(request.finished.unwrap() >= request.created);
         assert!(queue.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recent_lists_the_newest_requests_first() {
+        let queue = Queue::new(HOUR);
+        let mut events = queue.subscribe();
+        for tool in ["search_emails", "send_email", "delete_email"] {
+            tokio::spawn({
+                let queue = queue.clone();
+                async move { queue.ask(call(tool)).await }
+            });
+            next_created(&mut events).await;
+        }
+
+        let tools: Vec<_> = queue
+            .recent(2)
+            .into_iter()
+            .map(|request| match request.call.action {
+                Action::CallTool { name, .. } => name,
+                other => panic!("expected a tool call, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(tools, ["delete_email", "send_email"]);
     }
 
     #[tokio::test]

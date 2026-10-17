@@ -1,10 +1,12 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::Parser;
 use tokio::net::TcpListener;
-use tool_permit::{hook, queue::Queue};
+use tool_permit::auth::OwnerToken;
+use tool_permit::{api, hook, queue::Queue};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -16,10 +18,43 @@ struct Args {
     #[arg(long, env = "TOOL_PERMIT_HOOK_ADDR", default_value = "127.0.0.1:7301")]
     hook_addr: SocketAddr,
 
+    /// The address for the approval app and its HTTP API.
+    #[arg(long, env = "TOOL_PERMIT_HTTP_ADDR", default_value = "127.0.0.1:7300")]
+    http_addr: SocketAddr,
+
     /// How long a call waits for a decision. After this time, tool-permit
     /// denies the call. Examples: 12h, 30m.
     #[arg(long, env = "TOOL_PERMIT_MAX_WAIT", default_value = "12h", value_parser = humantime::parse_duration)]
     max_wait: Duration,
+
+    /// The token that the owner signs in with. Use at least 16 random
+    /// characters, for example from `openssl rand -hex 32`.
+    #[arg(
+        long,
+        env = "TOOL_PERMIT_OWNER_TOKEN",
+        hide_env_values = true,
+        conflicts_with = "owner_token_file"
+    )]
+    owner_token: Option<String>,
+
+    /// A file that contains the owner token, for example a Docker secret.
+    #[arg(long, env = "TOOL_PERMIT_OWNER_TOKEN_FILE")]
+    owner_token_file: Option<PathBuf>,
+}
+
+impl Args {
+    fn owner_token(&self) -> anyhow::Result<OwnerToken> {
+        let token = match (&self.owner_token, &self.owner_token_file) {
+            (Some(token), _) => token.clone(),
+            (None, Some(path)) => std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read the owner token from {}", path.display()))?,
+            (None, None) => bail!(
+                "no owner token: set TOOL_PERMIT_OWNER_TOKEN or TOOL_PERMIT_OWNER_TOKEN_FILE \
+                 (for example to the output of `openssl rand -hex 32`)"
+            ),
+        };
+        Ok(OwnerToken::new(&token)?)
+    }
 }
 
 #[tokio::main]
@@ -28,23 +63,42 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
+    let owner = args.owner_token()?;
 
     let queue = Queue::new(args.max_wait);
-    let listener = TcpListener::bind(args.hook_addr)
-        .await
-        .with_context(|| format!("cannot bind the hook address {}", args.hook_addr))?;
+    let hook_listener = bind(args.hook_addr, "hook").await?;
+    let http_listener = bind(args.http_addr, "HTTP").await?;
     info!(
-        addr = %listener.local_addr()?,
+        hook = %hook_listener.local_addr()?,
+        http = %http_listener.local_addr()?,
         max_wait = %humantime::format_duration(args.max_wait),
-        "the hook is ready"
+        "tool-permit is ready"
     );
 
-    // On Ctrl-C, stop at once. A graceful shutdown would wait for held calls,
-    // for up to the maximum wait. agentgateway refuses the dropped calls,
-    // because its processor fails closed.
+    // On a stop signal, stop at once. A graceful shutdown would wait for held
+    // calls, for up to the maximum wait. agentgateway refuses the dropped
+    // calls, because its processor fails closed.
     tokio::select! {
-        served = hook::serve(listener, queue) => served?,
-        _ = tokio::signal::ctrl_c() => info!("stopped by Ctrl-C"),
+        served = hook::serve(hook_listener, queue.clone()) => served?,
+        served = api::serve(http_listener, api::router(queue, owner)) => served?,
+        signal = stop_signal() => info!("stopped by {}", signal?),
     }
     Ok(())
+}
+
+async fn bind(addr: SocketAddr, name: &str) -> anyhow::Result<TcpListener> {
+    TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot bind the {name} address {addr}"))
+}
+
+/// Waits for Ctrl-C or SIGTERM. `docker stop` sends SIGTERM, and a process
+/// with PID 1 ignores SIGTERM unless it handles the signal.
+async fn stop_signal() -> std::io::Result<&'static str> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map(|()| "Ctrl-C"),
+        _ = terminate.recv() => Ok("SIGTERM"),
+    }
 }

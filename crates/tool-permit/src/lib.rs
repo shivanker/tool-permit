@@ -1,5 +1,8 @@
 //! tool-permit: human approval for AI agents' tool calls.
 
+pub mod api;
+pub mod auth;
 pub mod hook;
 pub mod proto;
 pub mod queue;
+pub mod web;

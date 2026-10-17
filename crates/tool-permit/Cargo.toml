@@ -11,14 +11,21 @@ workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
+axum = "0.8.9"
 clap = { version = "4.6.7", features = ["derive", "env"] }
+getrandom = "0.4.3"
+hex = "0.4.3"
 humantime = "2.4.0"
 prost = "0.14.4"
 prost-types = "0.14.4"
+rust-embed = { version = "8.13.0", features = ["mime-guess"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.1"
+subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
 tonic = "0.14.6"
 tonic-prost = "0.14.6"
 tracing = "0.1.44"
@@ -29,7 +36,7 @@ protoc-bin-vendored = "3.3.0"
 tonic-prost-build = "0.14.6"
 
 [dev-dependencies]
-axum = "0.8.9"
+reqwest = { version = "0.13.5", features = ["json"] }
 rmcp = { version = "3.5.1", features = ["client", "server", "macros", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "reqwest"] }
 schemars = "1.2.3"
 tokio = { version = "1.53.3", features = ["test-util", "macros", "rt-multi-thread", "process"] }

@@ -1,0 +1,323 @@
+//! Integration tests of the HTTP API. Each test starts the API server on
+//! localhost, holds calls in the queue as the hook does, and acts as the
+//! owner's web app.
+
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use reqwest::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tool_permit::api;
+use tool_permit::auth::OwnerToken;
+use tool_permit::queue::{Action, Call, Correlation, Event, Queue, RequestId, Status};
+
+const TOKEN: &str = "test-owner-token-0123456789";
+const HOUR: Duration = Duration::from_secs(3600);
+/// How long a test waits for something that must occur soon.
+const SOON: Duration = Duration::from_secs(10);
+
+struct Server {
+    queue: Queue,
+    base: String,
+    http: reqwest::Client,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let queue = Queue::new(HOUR);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = api::router(queue.clone(), OwnerToken::new(TOKEN).unwrap());
+        tokio::spawn(api::serve(listener, router));
+        Self {
+            queue,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    /// A GET request as the owner.
+    fn get(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http.get(self.url(path)).bearer_auth(TOKEN)
+    }
+
+    /// A POST request with a JSON body, as the owner.
+    fn post(&self, path: &str, body: Value) -> reqwest::RequestBuilder {
+        self.http
+            .post(self.url(path))
+            .bearer_auth(TOKEN)
+            .json(&body)
+    }
+
+    /// Holds a call, as the hook does. Returns the request ID and the task
+    /// that waits for the decision.
+    async fn hold(&self, tool: &str) -> (RequestId, JoinHandle<Status>) {
+        let mut events = self.queue.subscribe();
+        let task = tokio::spawn({
+            let queue = self.queue.clone();
+            let call = call(tool);
+            async move { queue.ask(call).await }
+        });
+        loop {
+            if let Event::Created(id) = events.recv().await.unwrap() {
+                return (id, task);
+            }
+        }
+    }
+}
+
+fn call(tool: &str) -> Call {
+    Call {
+        agent: Some("inbox-triage".into()),
+        server: Some("gmail".into()),
+        action: Action::CallTool {
+            name: tool.into(),
+            arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
+        },
+        correlation: Some(Correlation {
+            session: Some("session-1".into()),
+            started: format!("start-{tool}"),
+        }),
+    }
+}
+
+async fn json(response: reqwest::Response) -> Value {
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn the_api_needs_the_owner() {
+    let server = Server::start().await;
+
+    let health = server.http.get(server.url("/api/health")).send().await;
+    assert_eq!(health.unwrap().status(), StatusCode::OK);
+
+    let anonymous = server.http.get(server.url("/api/requests")).send().await;
+    let anonymous = anonymous.unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json(anonymous).await, json!({"error": "Sign in first."}));
+
+    let wrong = server.http.get(server.url("/api/requests"));
+    let wrong = wrong.bearer_auth("not-the-owner-token-0123").send().await;
+    assert_eq!(wrong.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    let owner = server.get("/api/requests").send().await.unwrap();
+    assert_eq!(owner.status(), StatusCode::OK);
+    assert_eq!(json(owner).await, json!([]));
+}
+
+#[tokio::test]
+async fn signing_in_sets_a_session_cookie() {
+    let server = Server::start().await;
+    let login = |token: &str| {
+        server
+            .http
+            .post(server.url("/api/login"))
+            .json(&json!({ "token": token }))
+            .send()
+    };
+
+    let wrong = login("not-the-owner-token-0123").await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    assert!(wrong.headers().get(SET_COOKIE).is_none());
+
+    let signed_in = login(TOKEN).await.unwrap();
+    assert_eq!(signed_in.status(), StatusCode::NO_CONTENT);
+    let cookie = signed_in.headers()[SET_COOKIE].to_str().unwrap();
+    for attribute in ["HttpOnly", "Secure", "SameSite=Strict", "Path=/"] {
+        assert!(cookie.contains(attribute), "{cookie}");
+    }
+    assert!(
+        !cookie.contains(TOKEN),
+        "the cookie must not contain the token"
+    );
+
+    let pair = cookie.split(';').next().unwrap();
+    let session = server.http.get(server.url("/api/session"));
+    let session = session.header(COOKIE, pair).send().await.unwrap();
+    assert_eq!(session.status(), StatusCode::NO_CONTENT);
+
+    let logout = server.http.post(server.url("/api/logout")).send().await;
+    let cleared = logout.unwrap().headers()[SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+}
+
+#[tokio::test]
+async fn the_owner_approves_a_held_call() {
+    let server = Server::start().await;
+    let (id, held) = server.hold("send_email").await;
+
+    let pending = server.get("/api/requests?status=pending").send().await;
+    let pending = json(pending.unwrap()).await;
+    let request = &pending[0];
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    assert_eq!(request["id"], json!(id.0));
+    assert_eq!(request["agent"], "inbox-triage");
+    assert_eq!(request["server"], "gmail");
+    assert_eq!(request["status"], "pending");
+    assert_eq!(request["session"], "session-1");
+    assert_eq!(
+        request["action"],
+        json!({
+            "kind": "call_tool",
+            "tool": "send_email",
+            "arguments": {"to": "billing@example.com", "subject": "Re: Invoice"},
+        })
+    );
+    assert!(request["created"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(request["finished"], Value::Null);
+
+    let path = format!("/api/requests/{}/approve", id.0);
+    let approved = server.post(&path, json!({})).send().await.unwrap();
+    assert_eq!(approved.status(), StatusCode::OK);
+    let approved = json(approved).await;
+    assert_eq!(approved["status"], "approved");
+    assert!(approved["finished"].is_string());
+    assert_eq!(
+        timeout(SOON, held).await.unwrap().unwrap(),
+        Status::Approved
+    );
+
+    // A decision is final.
+    let again = server.post(&path, json!({})).send().await.unwrap();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    let pending = server.get("/api/requests?status=pending").send().await;
+    assert_eq!(json(pending.unwrap()).await, json!([]));
+}
+
+#[tokio::test]
+async fn the_owner_denies_a_held_call_with_a_reason() {
+    let server = Server::start().await;
+    let (id, held) = server.hold("delete_email").await;
+
+    let path = format!("/api/requests/{}/deny", id.0);
+    let body = json!({"reason": "  agents may never delete email  "});
+    let denied = server.post(&path, body).send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::OK);
+
+    let expected = Status::Denied {
+        reason: "agents may never delete email".into(),
+    };
+    assert_eq!(timeout(SOON, held).await.unwrap().unwrap(), expected);
+    let request = server.get(&format!("/api/requests/{}", id.0)).send().await;
+    let request = json(request.unwrap()).await;
+    assert_eq!(request["status"], "denied");
+    assert_eq!(request["reason"], "agents may never delete email");
+}
+
+#[tokio::test]
+async fn a_decision_needs_a_json_body() {
+    let server = Server::start().await;
+    let (id, held) = server.hold("send_email").await;
+
+    // A cross-site form can send this, so the API refuses it.
+    let form = server
+        .http
+        .post(server.url(&format!("/api/requests/{}/approve", id.0)))
+        .bearer_auth(TOKEN)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body("confirm=yes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(server.queue.get(id).unwrap().status, Status::Pending);
+    assert!(!held.is_finished());
+}
+
+#[tokio::test]
+async fn an_unknown_request_is_not_found() {
+    let server = Server::start().await;
+
+    let missing = server.get("/api/requests/999").send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        json(missing).await,
+        json!({"error": "No request with ID 999."})
+    );
+    let approve = server.post("/api/requests/999/approve", json!({}));
+    let approve = approve.send().await.unwrap();
+    assert_eq!(approve.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_history_lists_the_newest_request_first() {
+    let server = Server::start().await;
+    let (first, _) = server.hold("search_emails").await;
+    let (second, _) = server.hold("send_email").await;
+    let path = format!("/api/requests/{}/approve", first.0);
+    server.post(&path, json!({})).send().await.unwrap();
+
+    let all = json(server.get("/api/requests").send().await.unwrap()).await;
+    let ids: Vec<_> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(second.0), json!(first.0)]);
+    let limited = server.get("/api/requests?limit=1").send().await.unwrap();
+    assert_eq!(json(limited).await.as_array().unwrap().len(), 1);
+    let bad = server
+        .get("/api/requests?status=nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn events_report_each_change() {
+    let server = Server::start().await;
+    let mut events = server.get("/api/events").send().await.unwrap();
+    assert_eq!(events.status(), StatusCode::OK);
+    assert_eq!(events.headers()[CONTENT_TYPE], "text/event-stream");
+
+    let (id, _held) = server.hold("send_email").await;
+    let mut seen = String::new();
+    let created = format!("event: created\ndata: {{\"id\":{}}}", id.0);
+    read_until(&mut events, &mut seen, &created).await;
+
+    let path = format!("/api/requests/{}/approve", id.0);
+    server.post(&path, json!({})).send().await.unwrap();
+    let finished = format!("event: finished\ndata: {{\"id\":{}}}", id.0);
+    read_until(&mut events, &mut seen, &finished).await;
+}
+
+/// Reads the event stream until `seen` contains `wanted`.
+async fn read_until(events: &mut reqwest::Response, seen: &mut String, wanted: &str) {
+    timeout(SOON, async {
+        while !seen.contains(wanted) {
+            let chunk = events.chunk().await.unwrap().expect("the stream ended");
+            seen.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {wanted:?} in {seen:?}"));
+}
+
+#[tokio::test]
+async fn responses_have_security_headers() {
+    let server = Server::start().await;
+    for path in ["/api/health", "/api/requests", "/"] {
+        let response = server.http.get(server.url(path)).send().await.unwrap();
+        let headers = response.headers();
+        assert_eq!(headers["x-frame-options"], "DENY", "{path}");
+        assert_eq!(headers["x-content-type-options"], "nosniff", "{path}");
+        let policy = headers["content-security-policy"].to_str().unwrap();
+        assert!(
+            policy.contains("frame-ancestors 'none'"),
+            "{path}: {policy}"
+        );
+    }
+}
