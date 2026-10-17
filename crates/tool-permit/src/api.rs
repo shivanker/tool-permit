@@ -26,7 +26,7 @@ use tokio_stream::{Stream, StreamExt};
 use tracing::{info, warn};
 
 use crate::auth::{OwnerToken, SESSION_COOKIE, find_cookie};
-use crate::queue::{Action, DecideError, Decision, Event, Queue, Request, RequestId, Status};
+use crate::queue::{Action, DecideError, Decision, Event, Queue, Request, RequestId};
 use crate::web;
 
 /// How long a session cookie lasts.
@@ -266,13 +266,6 @@ enum ActionView {
 impl From<&Request> for RequestView {
     fn from(request: &Request) -> Self {
         let call = &request.call;
-        let (status, reason) = match &request.status {
-            Status::Pending => ("pending", None),
-            Status::Approved => ("approved", None),
-            Status::Denied { reason } => ("denied", Some(reason.clone())),
-            Status::Expired => ("expired", None),
-            Status::Abandoned => ("abandoned", None),
-        };
         let action = match &call.action {
             Action::CallTool { name, arguments } => ActionView::CallTool {
                 tool: name.clone(),
@@ -286,8 +279,8 @@ impl From<&Request> for RequestView {
             server: call.server.clone(),
             action,
             session: call.correlation.as_ref().and_then(|c| c.session.clone()),
-            status,
-            reason,
+            status: request.status.name(),
+            reason: request.status.reason().map(str::to_owned),
             created: timestamp(request.created),
             finished: request.finished.map(timestamp),
             // The gateway sends JSON. Keep anything else as a string.

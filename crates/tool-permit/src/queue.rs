@@ -76,6 +76,28 @@ pub enum Status {
     Abandoned,
 }
 
+impl Status {
+    /// The status as one word: `pending`, `approved`, `denied`, `expired` or
+    /// `abandoned`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Status::Pending => "pending",
+            Status::Approved => "approved",
+            Status::Denied { .. } => "denied",
+            Status::Expired => "expired",
+            Status::Abandoned => "abandoned",
+        }
+    }
+
+    /// The owner's reason, for a denial.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Status::Denied { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 impl From<Decision> for Status {
     fn from(decision: Decision) -> Self {
         match decision {
