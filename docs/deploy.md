@@ -7,10 +7,10 @@ This guide sets up tool-permit from a fresh checkout. At the end, each tool call
 Use two machines, so that the agents cannot reach what approves their calls:
 
 - **The gateway host** runs the docker compose stack: tool-permit, agentgateway and `demo-mail`, a demo mailbox with fake email. It keeps the owner token, the request history, and the credentials of your tool servers. Run no agents on it.
-- **The agent machine** runs your agents (Claude Code, Codex). It keeps only the agent keys. Each agent connects to agentgateway on the gateway host over your [tailnet](https://tailscale.com/kb/1136/tailnet), with its own key.
+- **Agent machines**, one or more, run your agents (Claude Code, Codex). They keep only agent keys. Each agent connects to agentgateway on the gateway host over your [tailnet](https://tailscale.com/kb/1136/tailnet), with its own key.
 - **Your phone** opens the approval app over HTTPS on your tailnet.
 
-An agent that can read the owner token can approve its own calls, and an agent that has a tool's credentials can use the tool without asking. Steps 1 to 5 happen on the gateway host, step 6 on both machines, and step 7 closes the paths from the agent machine to the gateway host.
+An agent that can read the owner token can approve its own calls, and an agent that has a tool's credentials can use the tool without asking. Steps 1 to 5 happen on the gateway host, step 6 on the gateway host and each agent machine, and step 7 closes the paths from the agent machines to the gateway host.
 
 To try tool-permit out, one machine is enough: run the agents on the gateway host, connect them to `http://127.0.0.1:3917/mcp`, and skip step 7.
 
@@ -52,6 +52,8 @@ Name each agent. The name shows in the app and in each notification, for example
 ```sh
 scripts/new-deployment.sh ~/tool-permit-deploy claude-code codex
 ```
+
+With agents on more than one machine, give each machine its own keys, and put the machine in the agent name, for example `builder-vm-claude builder-vm-codex laptop-claude`. Then the app shows which machine asked, an agent cannot use the keys of another machine, and you can remove one machine's keys alone. To add a machine later, see [Add or remove an agent](#add-or-remove-an-agent).
 
 The script creates the folder with:
 
@@ -100,7 +102,7 @@ On the phone, with Tailscale on:
 
 3. **Turn on notifications.** Tap **Turn on notifications** and allow them. Then tap **Send a test**, at the bottom of the app.
 
-On your computer, open the same URL. After step 7, the agent machine cannot open it.
+On your computer, open the same URL. After step 7, agent machines cannot open it.
 
 ## 6. Connect your agents
 
@@ -112,7 +114,7 @@ tailscale serve --bg --https=3918 3917
 
 Agents then use `https://<host>.<tailnet>.ts.net:3918/mcp`. The gateway refuses a request without a valid agent key (HTTP 401).
 
-On the agent machine, get the code too, and connect each agent:
+On each agent machine, get the code too, and connect each agent on it:
 
 ```sh
 git clone https://github.com/shivanker/tool-permit.git ~/tool-permit
@@ -121,7 +123,7 @@ scripts/connect-agent.sh claude https://<host>.<tailnet>.ts.net:3918/mcp
 scripts/connect-agent.sh codex https://<host>.<tailnet>.ts.net:3918/mcp
 ```
 
-The script asks for the agent's key: `AGENT_KEY_CLAUDE_CODE` or `AGENT_KEY_CODEX` in `secrets.env` on the gateway host. Show the key in a terminal on the gateway host, and paste it into the prompt; the prompt hides it and keeps it out of your shell history. The script checks the key with the gateway, then adds the MCP server `tool-permit` to Claude Code (for all projects of your user) or to `~/.codex/config.toml`. A call can wait for you for 12 hours (`TOOL_PERMIT_MAX_WAIT`), so the script gives the agent a tool timeout of 12 hours and 5 minutes; with a shorter timeout, the agent gives up first.
+The script asks for the agent's key, from `secrets.env` on the gateway host: `AGENT_KEY_` and the agent's name, such as `AGENT_KEY_CLAUDE_CODE`. Use the keys made for this machine. Show the key in a terminal on the gateway host, and paste it into the prompt; the prompt hides it and keeps it out of your shell history. The script checks the key with the gateway, then adds the MCP server `tool-permit` to Claude Code (for all projects of your user) or to `~/.codex/config.toml`. A call can wait for you for 12 hours (`TOOL_PERMIT_MAX_WAIT`), so the script gives the agent a tool timeout of 12 hours and 5 minutes; with a shorter timeout, the agent gives up first.
 
 To connect by hand instead:
 
@@ -149,11 +151,11 @@ To connect by hand instead:
 
 ## 7. Keep the agents out of the gateway host
 
-The agents run with your user's rights on the agent machine, so whatever the agent machine can read or reach, the agents can too. Check each point:
+Agents run with your user's rights on their machine, so whatever an agent machine can read or reach, its agents can too. Check each point for each agent machine:
 
-- **The agent machine has only the agent keys.** The owner token, sign-in codes, `secrets.env` and the tool credentials stay on the gateway host. Do not paste them into an agent's chat, and do not run `new-deployment.sh` on the agent machine. Each agent can read the other agents' keys there, so the agent name in the app says which key was used, not which agent asked.
+- **The agent machine has only its own agent keys.** The owner token, sign-in codes, `secrets.env` and the tool credentials stay on the gateway host. Do not paste them into an agent's chat, and do not run `new-deployment.sh` on the agent machine. Each agent can read the keys of the other agents on its machine, so the agent name in the app says which key was used, not which agent on that machine asked.
 - **The agent machine cannot log in to the gateway host.** It has no SSH key or Tailscale SSH access for the gateway host, and no Docker context for it (`docker context ls`).
-- **The agent machine reaches only the gateway port.** With the default tailnet policy, each device reaches each port of the others, including the approval app (8445) and SSH (22) on the gateway host. Tag the machines in the [admin console](https://login.tailscale.com/admin/machines) (the menu of each machine, then **Edit tags**), and grant the agent machine only port 3918 of the gateway host. For example, in the [tailnet policy file](https://login.tailscale.com/admin/acls/file):
+- **The agent machine reaches only the gateway port.** With the default tailnet policy, each device reaches each port of the others, including the approval app (8445) and SSH (22) on the gateway host. Tag the machines in the [admin console](https://login.tailscale.com/admin/machines) (the menu of each machine, then **Edit tags**), and grant the agent machines only port 3918 of the gateway host. For example, in the [tailnet policy file](https://login.tailscale.com/admin/acls/file):
 
   ```jsonc
   {
@@ -164,7 +166,7 @@ The agents run with your user's rights on the agent machine, so whatever the age
     "grants": [
       // Your own devices (phone, laptop) reach all devices.
       { "src": ["autogroup:member"], "dst": ["*"], "ip": ["*"] },
-      // The agent machine reaches only the gateway on the gateway host.
+      // Agent machines reach only the gateway on the gateway host.
       { "src": ["tag:agents"], "dst": ["tag:tool-permit"], "ip": ["tcp:3918"] },
     ],
     // The admin console refuses a policy whose tests fail.
@@ -178,10 +180,10 @@ The agents run with your user's rights on the agent machine, so whatever the age
   }
   ```
 
-  Grants only allow traffic, so remove the rule of the default policy that allows everything (its `src` and `dst` are both `*`), and keep the rules that your other devices need. A tagged device has no user, so `autogroup:member` does not include the agent machine.
-- **Tools go through the gateway.** tool-permit holds only the calls that go through the gateway. If the agent machine has its own access to a service (an API token, a CLI that is signed in), the agents can use the service without asking you.
+  Grants only allow traffic, so remove the rule of the default policy that allows everything (its `src` and `dst` are both `*`), and keep the rules that your other devices need. Tag each new agent machine `tag:agents` too. A tagged device has no user, so `autogroup:member` does not include the agent machines.
+- **Tools go through the gateway.** tool-permit holds only the calls that go through the gateway. If an agent machine has its own access to a service (an API token, a CLI that is signed in), the agents can use the service without asking you.
 
-To check, run this on the agent machine:
+To check, run this on each agent machine:
 
 ```sh
 host=<host>.<tailnet>.ts.net
@@ -196,7 +198,7 @@ agentgateway reloads its config when the file changes. In the deployment folder,
 
 ```sh
 key="tp_$(openssl rand -hex 32)"
-echo "AGENT_KEY_LAPTOP=$key" >> secrets.env
+echo "AGENT_KEY_LAPTOP_CLAUDE=$key" >> secrets.env
 printf '%s' "$key" | sha256sum
 ```
 
@@ -205,10 +207,10 @@ Then add the hash under `keys:` in `agentgateway/config.yaml`:
 ```yaml
       - keyHash: sha256:<the hash>
         metadata:
-          agent: laptop
+          agent: laptop-claude
 ```
 
-To remove an agent, delete its entry. If a change does not take effect, run `docker compose restart agentgateway`. Then connect the agent on the agent machine, as in step 6.
+To remove an agent, delete its entry. If a change does not take effect, run `docker compose restart agentgateway`. Then connect the agent on its machine, as in step 6. For a new agent machine, also do step 7 for it.
 
 ## Add tool servers
 
@@ -250,7 +252,7 @@ docker run --rm -v tool-permit_data:/data -v "$PWD":/backup:ro alpine \
 docker compose up -d
 ```
 
-Then, on the agent machine, run `scripts/connect-agent.sh` again with the new URL.
+Then, on each agent machine, run `scripts/connect-agent.sh` again with the new URL.
 
 ## Turn it off
 
@@ -267,7 +269,7 @@ On each agent machine, run `claude mcp remove --scope user tool-permit`, and del
 
 ## Troubleshooting
 
-- **The agent cannot connect, or gets HTTP 401.** Run `scripts/connect-agent.sh` again on the agent machine: it says whether the gateway cannot be reached or refuses the key. If the gateway cannot be reached, check `tailscale serve status` on the gateway host, and the tags and grants of step 7. To test a key on the gateway host itself:
+- **The agent cannot connect, or gets HTTP 401.** Run `scripts/connect-agent.sh` again on the agent's machine: it says whether the gateway cannot be reached or refuses the key. If the gateway cannot be reached, check `tailscale serve status` on the gateway host, and the tags and grants of step 7. To test a key on the gateway host itself:
 
   ```sh
   curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:3917/mcp \
