@@ -19,7 +19,7 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
 - `Dockerfile`: one image with `tool-permit` and `demo-mail`.
 - `docs/architecture.md`: the design.
 - `docs/deploy.md`: how to deploy on a new machine. Keep it current when a change affects setup.
-- `scripts/`: development and deployment scripts (`new-deployment.sh` creates a deployment).
+- `scripts/`: development and deployment scripts (`new-deployment.sh` creates a deployment on the gateway host; `connect-agent.sh` connects an agent on the agent machine).
 
 ## Setup
 
