@@ -1,16 +1,20 @@
 # Deploy tool-permit
 
-This guide sets up tool-permit on a new machine, from a fresh checkout. At the end, each tool call of your agents waits for your approval, and your phone gets a notification for it.
+This guide sets up tool-permit from a fresh checkout. At the end, each tool call of your agents waits for your approval, and your phone gets a notification for it.
 
 ## What runs where
 
-- **The host** runs the docker compose stack: tool-permit, agentgateway and `demo-mail`, a demo mailbox with fake email. The host keeps the owner token and the request history.
-- **Agents** (Claude Code, Codex) connect to agentgateway on the host, each with its own API key. They can run on the host, or on other machines on your [tailnet](https://tailscale.com/kb/1136/tailnet).
+Use two machines, so that the agents cannot reach what approves their calls:
+
+- **The gateway host** runs the docker compose stack: tool-permit, agentgateway and `demo-mail`, a demo mailbox with fake email. It keeps the owner token, the request history, and the credentials of your tool servers. Run no agents on it.
+- **The agent machine** runs your agents (Claude Code, Codex). It keeps only the agent keys. Each agent connects to agentgateway on the gateway host over your [tailnet](https://tailscale.com/kb/1136/tailnet), with its own key.
 - **Your phone** opens the approval app over HTTPS on your tailnet.
 
-Choose a host where your agents cannot read files. An agent that can read the deployment folder can read the owner token, and with it approve its own calls. (Passkeys will fix this.)
+An agent that can read the owner token can approve its own calls, and an agent that has a tool's credentials can use the tool without asking. Steps 1 to 5 happen on the gateway host, step 6 on both machines, and step 7 closes the paths from the agent machine to the gateway host.
 
-## 1. Prepare the host
+To try tool-permit out, one machine is enough: run the agents on the gateway host, connect them to `http://127.0.0.1:3917/mcp`, and skip step 7.
+
+## 1. Prepare the gateway host
 
 You need:
 
@@ -78,7 +82,7 @@ The services start again after a reboot, if Docker starts at boot. To read the l
 
 ## 5. Open the app on your phone
 
-On the host, serve the app with HTTPS on your tailnet. Any free port works. Run it with `sudo` unless your user is the Tailscale operator.
+On the gateway host, serve the app with HTTPS on your tailnet. Any free port works. Run it with `sudo` unless your user is the Tailscale operator.
 
 ```sh
 tailscale serve --bg --https=8445 7300
@@ -88,7 +92,7 @@ tailscale serve status   # shows the URL: https://<host>.<tailnet>.ts.net:8445
 On the phone, with Tailscale on:
 
 1. **Open the app.** On iPhone, open the URL in Safari, tap Share, then **Add to Home Screen**, and open tool-permit from the Home Screen. iOS sends notifications only to web apps on the Home Screen, and the Home Screen app has its own sign-in. On Android, open the URL in Chrome.
-2. **Sign in.** Instead of typing the long owner token, get a one-time code on the host. A code works once, for 10 minutes. A device that is signed in can also show a code: **Sign in another device**, at the bottom of the app.
+2. **Sign in.** Instead of typing the long owner token, get a one-time code on the gateway host. A code works once, for 10 minutes. A device that is signed in can also show a code: **Sign in another device**, at the bottom of the app.
 
    ```sh
    docker compose exec tool-permit tool-permit sign-in-code
@@ -96,45 +100,95 @@ On the phone, with Tailscale on:
 
 3. **Turn on notifications.** Tap **Turn on notifications** and allow them. Then tap **Send a test**, at the bottom of the app.
 
-On a computer, open the same URL, or http://127.0.0.1:7300 on the host.
+On your computer, open the same URL. After step 7, the agent machine cannot open it.
 
 ## 6. Connect your agents
 
-Each agent connects to agentgateway with its own key from `secrets.env`. The URL depends on where the agent runs:
-
-- **On the host:** `http://127.0.0.1:3917/mcp`
-- **On another machine on your tailnet:** serve the gateway with HTTPS too. On the host, run the command below, and then use `https://<host>.<tailnet>.ts.net:3918/mcp`. The gateway refuses a request without a valid agent key (HTTP 401). Do not use `tailscale funnel`: it publishes the port on the internet.
-
-  ```sh
-  tailscale serve --bg --https=3918 3917
-  ```
-
-Copy each key to the machine of its agent over a private channel, and keep it out of git.
-
-A call can wait for you for 12 hours (`TOOL_PERMIT_MAX_WAIT`). Give each agent a tool timeout a little longer than that, so that the agent does not give up first.
-
-**Claude Code.** For all projects of your user (`timeout` is in milliseconds: 12 hours and 5 minutes):
+On the gateway host, serve the gateway with HTTPS on your tailnet. Do not use `tailscale funnel`: it publishes the port on the internet.
 
 ```sh
-claude mcp add-json --scope user tool-permit '{
-  "type": "http",
-  "url": "http://127.0.0.1:3917/mcp",
-  "headers": { "Authorization": "Bearer <AGENT_KEY_CLAUDE_CODE>" },
-  "timeout": 43500000
-}'
-claude mcp list   # tool-permit: ... - ✓ Connected
+tailscale serve --bg --https=3918 3917
 ```
 
-**Codex.** Add to `~/.codex/config.toml`:
+Agents then use `https://<host>.<tailnet>.ts.net:3918/mcp`. The gateway refuses a request without a valid agent key (HTTP 401).
 
-```toml
-[mcp_servers.tool-permit]
-url = "http://127.0.0.1:3917/mcp"
-http_headers = { Authorization = "Bearer <AGENT_KEY_CODEX>" }
-tool_timeout_sec = 43500
+On the agent machine, get the code too, and connect each agent:
+
+```sh
+git clone https://github.com/shivanker/tool-permit.git ~/tool-permit
+cd ~/tool-permit
+scripts/connect-agent.sh claude https://<host>.<tailnet>.ts.net:3918/mcp
+scripts/connect-agent.sh codex https://<host>.<tailnet>.ts.net:3918/mcp
 ```
 
-**Check it.** Start a new agent session and ask: "Search the demo mailbox for invoice." The call shows in the app, and your phone gets a notification. Approve it, and the agent gets 2 emails.
+The script asks for the agent's key: `AGENT_KEY_CLAUDE_CODE` or `AGENT_KEY_CODEX` in `secrets.env` on the gateway host. Show the key in a terminal on the gateway host, and paste it into the prompt; the prompt hides it and keeps it out of your shell history. The script checks the key with the gateway, then adds the MCP server `tool-permit` to Claude Code (for all projects of your user) or to `~/.codex/config.toml`. A call can wait for you for 12 hours (`TOOL_PERMIT_MAX_WAIT`), so the script gives the agent a tool timeout of 12 hours and 5 minutes; with a shorter timeout, the agent gives up first.
+
+To connect by hand instead:
+
+- **Claude Code** (`timeout` is in milliseconds):
+
+  ```sh
+  claude mcp add-json --scope user tool-permit '{
+    "type": "http",
+    "url": "https://<host>.<tailnet>.ts.net:3918/mcp",
+    "headers": { "Authorization": "Bearer <AGENT_KEY_CLAUDE_CODE>" },
+    "timeout": 43500000
+  }'
+  ```
+
+- **Codex**, in `~/.codex/config.toml`:
+
+  ```toml
+  [mcp_servers.tool-permit]
+  url = "https://<host>.<tailnet>.ts.net:3918/mcp"
+  http_headers = { Authorization = "Bearer <AGENT_KEY_CODEX>" }
+  tool_timeout_sec = 43500
+  ```
+
+**Check it.** `claude mcp list` shows `tool-permit: ... - ✔ Connected`. Start a new agent session and ask: "Search the demo mailbox for invoice." The call shows in the app, and your phone gets a notification. Approve it, and the agent gets 2 emails.
+
+## 7. Keep the agents out of the gateway host
+
+The agents run with your user's rights on the agent machine, so whatever the agent machine can read or reach, the agents can too. Check each point:
+
+- **The agent machine has only the agent keys.** The owner token, sign-in codes, `secrets.env` and the tool credentials stay on the gateway host. Do not paste them into an agent's chat, and do not run `new-deployment.sh` on the agent machine. Each agent can read the other agents' keys there, so the agent name in the app says which key was used, not which agent asked.
+- **The agent machine cannot log in to the gateway host.** It has no SSH key or Tailscale SSH access for the gateway host, and no Docker context for it (`docker context ls`).
+- **The agent machine reaches only the gateway port.** With the default tailnet policy, each device reaches each port of the others, including the approval app (8445) and SSH (22) on the gateway host. Tag the machines in the [admin console](https://login.tailscale.com/admin/machines) (the menu of each machine, then **Edit tags**), and grant the agent machine only port 3918 of the gateway host. For example, in the [tailnet policy file](https://login.tailscale.com/admin/acls/file):
+
+  ```jsonc
+  {
+    "tagOwners": {
+      "tag:agents": ["autogroup:admin"],
+      "tag:tool-permit": ["autogroup:admin"],
+    },
+    "grants": [
+      // Your own devices (phone, laptop) reach all devices.
+      { "src": ["autogroup:member"], "dst": ["*"], "ip": ["*"] },
+      // The agent machine reaches only the gateway on the gateway host.
+      { "src": ["tag:agents"], "dst": ["tag:tool-permit"], "ip": ["tcp:3918"] },
+    ],
+    // The admin console refuses a policy whose tests fail.
+    "tests": [
+      {
+        "src": "tag:agents",
+        "accept": ["tag:tool-permit:3918"],
+        "deny": ["tag:tool-permit:8445", "tag:tool-permit:22"],
+      },
+    ],
+  }
+  ```
+
+  Grants only allow traffic, so remove the rule of the default policy that allows everything (its `src` and `dst` are both `*`), and keep the rules that your other devices need. A tagged device has no user, so `autogroup:member` does not include the agent machine.
+- **Tools go through the gateway.** tool-permit holds only the calls that go through the gateway. If the agent machine has its own access to a service (an API token, a CLI that is signed in), the agents can use the service without asking you.
+
+To check, run this on the agent machine:
+
+```sh
+host=<host>.<tailnet>.ts.net
+curl -s -m 5 -o /dev/null -w '%{http_code}\n' -X POST https://$host:3918/mcp  # 401: the gateway wants a key
+curl -s -m 5 -o /dev/null -w '%{http_code}\n' https://$host:8445/api/health    # 000: the app is blocked
+ssh -o ConnectTimeout=5 $host true                                            # times out: SSH is blocked
+```
 
 ## Add or remove an agent
 
@@ -154,7 +208,7 @@ Then add the hash under `keys:` in `agentgateway/config.yaml`:
           agent: laptop
 ```
 
-To remove an agent, delete its entry. If a change does not take effect, run `docker compose restart agentgateway`.
+To remove an agent, delete its entry. If a change does not take effect, run `docker compose restart agentgateway`. Then connect the agent on the agent machine, as in step 6.
 
 ## Add tool servers
 
@@ -196,9 +250,11 @@ docker run --rm -v tool-permit_data:/data -v "$PWD":/backup:ro alpine \
 docker compose up -d
 ```
 
-Then point the agents at the new host's URL.
+Then, on the agent machine, run `scripts/connect-agent.sh` again with the new URL.
 
 ## Turn it off
+
+On the gateway host:
 
 ```sh
 cd ~/tool-permit-deploy
@@ -211,7 +267,7 @@ On each agent machine, run `claude mcp remove --scope user tool-permit`, and del
 
 ## Troubleshooting
 
-- **The agent cannot connect, or gets HTTP 401.** Check the header: `Authorization: Bearer tp_...`, with the agent's key from `secrets.env`. To test a key without an agent:
+- **The agent cannot connect, or gets HTTP 401.** Run `scripts/connect-agent.sh` again on the agent machine: it says whether the gateway cannot be reached or refuses the key. If the gateway cannot be reached, check `tailscale serve status` on the gateway host, and the tags and grants of step 7. To test a key on the gateway host itself:
 
   ```sh
   curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:3917/mcp \
@@ -223,4 +279,4 @@ On each agent machine, run `claude mcp remove --scope user tool-permit`, and del
   It prints 200 for a valid key, and 401 for a wrong one.
 - **Every call fails at once.** tool-permit is down, so the gateway denies each call. Check `docker compose ps` and `docker compose logs tool-permit`.
 - **No notification arrives.** On iPhone, open the app from the Home Screen, and check Settings, Notifications, tool-permit. In the app, **Send a test** says how many devices got the test. If the app says notifications are blocked, allow them in the browser's settings for the site.
-- **The phone cannot open the app.** Turn on Tailscale on the phone, and check `tailscale serve status` on the host.
+- **The phone cannot open the app.** Turn on Tailscale on the phone, and check `tailscale serve status` on the gateway host.

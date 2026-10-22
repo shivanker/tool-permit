@@ -26,7 +26,7 @@ You need Docker. While the repo is private, the image `ghcr.io/shivanker/tool-pe
 
 4. Connect your agents to `http://127.0.0.1:3917/mcp`, each with its own key, and ask one to search the demo mailbox.
 
-[docs/deploy.md](docs/deploy.md) has the full setup on a new machine: the phone app and its notifications, agents on other machines, the agent commands with their timeouts, more agents and tool servers, upgrades, backups, and troubleshooting.
+This runs everything on one machine, to try it out. For real use, run the agents on another machine, which cannot read the owner token: [docs/deploy.md](docs/deploy.md) has that setup, with the phone app and its notifications, connecting agents (`scripts/connect-agent.sh`), the boundary between the two machines, more agents and tool servers, upgrades, backups, and troubleshooting.
 
 The design is in [docs/architecture.md](docs/architecture.md). To work on tool-permit, see [AGENTS.md](AGENTS.md).
 
