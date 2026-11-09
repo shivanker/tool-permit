@@ -46,10 +46,26 @@ export function RequestCard({
         </span>
       </header>
       <Arguments request={request} />
-      {request.reason ? <p className="reason">Your reason: {request.reason}</p> : null}
+      <Decided request={request} />
       {pending ? <Decision request={request} onChange={onChange} /> : null}
     </article>
   )
+}
+
+/**
+ * Who decided: a rule of the policy, or the owner (with the reason, if the
+ * owner gave one). A rule and the owner must look different, because a rule
+ * can approve a call that nobody looked at.
+ */
+function Decided({ request }: { request: ToolRequest }) {
+  if (request.rule) {
+    return (
+      <p className="reason">
+        Decided by rule <code>{request.rule}</code>
+      </p>
+    )
+  }
+  return request.reason ? <p className="reason">Your reason: {request.reason}</p> : null
 }
 
 /** The arguments as the agent wrote them. Shown as plain text, never as HTML. */

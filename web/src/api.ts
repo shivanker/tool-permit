@@ -28,6 +28,8 @@ export interface ToolRequest {
   status: Status
   /** The owner's reason for a denial. */
   reason: string | null
+  /** The rule of the policy that decided the request, if no owner did. */
+  rule: string | null
   created: string
   finished: string | null
   /** The tool result, after the tool ran. */

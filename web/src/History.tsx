@@ -29,7 +29,13 @@ export function History({
             <span>{request.agent ?? 'unknown agent'}</span>
             <span title={dateTime(request.created)}>{ago(request.created, now)}</span>
           </div>
-          {request.reason ? <div className="note">“{request.reason}”</div> : null}
+          {request.rule ? (
+            <div className="note">
+              Decided by rule <code>{request.rule}</code>
+            </div>
+          ) : request.reason ? (
+            <div className="note">“{request.reason}”</div>
+          ) : null}
         </li>
       ))}
     </ul>
