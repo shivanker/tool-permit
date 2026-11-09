@@ -45,6 +45,7 @@ export function RequestCard({
           asked {ago(request.created, now)}
         </span>
       </header>
+      {request.question !== null ? <Question text={request.question} /> : null}
       <Arguments request={request} />
       <Decided request={request} />
       {pending ? <Decision request={request} onChange={onChange} /> : null}
@@ -66,6 +67,20 @@ function Decided({ request }: { request: ToolRequest }) {
     )
   }
   return request.reason ? <p className="reason">Your reason: {request.reason}</p> : null
+}
+
+/**
+ * What the tool server asked, before the agent sent the answer below. The
+ * owner decides on the answer, so the owner reads the question too. It is
+ * shown only if tool-permit saw it. Plain text, never HTML.
+ */
+function Question({ text }: { text: string }) {
+  return (
+    <section className="question">
+      <h3>The tool server asked</h3>
+      <pre className="args-raw">{text}</pre>
+    </section>
+  )
 }
 
 /** What the agent asks for, as the agent wrote it. Shown as plain text, never as HTML. */

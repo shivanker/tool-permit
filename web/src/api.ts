@@ -69,6 +69,11 @@ export interface ToolRequest {
   reason: string | null
   /** The rule of the policy that decided the request, if no owner did. */
   rule: string | null
+  /**
+   * What the tool server asked before the agent sent this call: the JSON text
+   * of its `inputRequests`, if tool-permit saw it. Plain text.
+   */
+  question: string | null
   created: string
   finished: string | null
   /** The tool result, after the tool ran. */

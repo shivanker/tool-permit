@@ -57,6 +57,7 @@ function request(action: Action, server: string | null = 'gmail'): ToolRequest {
     status: 'pending',
     reason: null,
     rule: null,
+    question: null,
     created: '2026-11-09T10:00:00.000Z',
     finished: null,
     result: null,

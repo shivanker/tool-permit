@@ -276,6 +276,13 @@ dd {
   white-space: nowrap;
 }
 
+.question h3 {
+  margin: 12px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
 .args-raw {
   margin: 10px 0 0;
   padding: 10px 12px;
