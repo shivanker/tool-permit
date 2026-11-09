@@ -10,6 +10,7 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
   - `src/api.rs`, `src/auth.rs`: the HTTP API of the approval app, and the owner token.
   - `src/web.rs`: serves the web app from `web/dist` (embedded in release builds).
   - `proto/agentgateway/`: an unchanged copy of the agentgateway hook protocol.
+  - `src/policy.rs`: the method policy (which MCP messages are allowed, held or denied) and its TOML file.
   - `tests/api.rs`: integration tests of the HTTP API.
   - `tests/agentgateway.rs`: end-to-end tests against the pinned agentgateway.
 - `crates/demo-mail/`: an MCP server with a fake mailbox, for demos and tests.
