@@ -60,6 +60,7 @@ Run agents only on machines that you do not sign in to yourself. Step 7 keeps th
 The script creates the folder with:
 
 - `compose.yaml`: a copy of `deploy/compose.yaml`.
+- `policy.toml`: a copy of `deploy/policy.toml`, the [method policy](#the-method-policy). It starts with no rules, so the built-in rules apply.
 - `.env`: the owner token, for docker compose.
 - `agentgateway/config.yaml`: the gateway config, with a SHA-256 hash of each agent key.
 - `secrets.env`: the owner token (`TOOL_PERMIT_OWNER_TOKEN`) and the agent keys (`AGENT_KEY_CLAUDE_CODE`, `AGENT_KEY_CODEX`). Keep this file private.
@@ -229,6 +230,45 @@ To remove an agent, delete its entry. If a change does not take effect, run `doc
 Agents see only the tools behind the gateway. Add each MCP server as an entry under `targets` in `agentgateway/config.yaml`, like `demo-mail`. agentgateway runs in Docker, so `127.0.0.1` in its config is the container, not the host. With more than one target, agentgateway puts the target name in front of each tool name. For servers that need credentials, or that run as a command, see the [agentgateway docs](https://agentgateway.dev/docs/).
 
 To remove the demo mailbox, delete its target, and in `compose.yaml` delete the `demo-mail` service and the `demo-mail` entry under `depends_on`.
+
+## The method policy
+
+tool-permit reads every message that an agent sends through the gateway, and does one of three things with it: `allow` lets it through and records nothing, `ask` holds it until you decide in the app, and `deny` refuses it at once and records the refusal. Which one depends on the kind of message, and the built-in rules below decide for each kind. `policy.toml` in the deployment folder changes them. A change applies after `docker compose restart tool-permit`. A file that cannot be read, or that has a mistake in it, stops tool-permit from starting, so every call fails until you fix it.
+
+The key of a rule is an MCP method such as `"tasks/update"`, a group such as `"tasks/*"`, `"*"` for everything, or one of the keys that start with `:` in the table below, for messages that have no method. The value is `"allow"`, `"ask"` or `"deny"`. Rules under `[defaults]` apply to every agent. Rules under `[agents.<name>]` apply to one agent, by the name in `agentgateway/config.yaml`.
+
+```toml
+[defaults]
+"tasks/*" = "deny"
+
+[agents.builder-vm-claude]
+"tools/list" = "allow"
+"tasks/update" = "ask"
+```
+
+The first match wins, in this order: the agent's exact key, the agent's longest matching group, the agent's `"*"`, then the same three under `[defaults]`, then the built-in rules. A message can match more than one key, for example a `tools/call` with an unknown header matches `"tools/call"` and `":unknown-header"`. Then the strictest outcome wins: `deny`, then `ask`, then `allow`. The app and the history show which rule decided a request that you did not decide yourself.
+
+The built-in rules, from `BUILT_IN` in `crates/tool-permit/src/policy.rs`:
+
+| Key | Built-in | What it is |
+|---|---|---|
+| `tools/call`, `resources/read`, `prompts/get` | ask | A tool call, a resource read, a prompt request. The hook holds these, with the full arguments on the card. |
+| `tasks/update`, `tasks/cancel` | ask | The agent answers a task's question, or cancels a task. |
+| `completion/complete`, `resources/subscribe`, `resources/unsubscribe`, `logging/setLevel`, `subscriptions/listen` | ask | Requests that send data to the tool server or change its state. A `_meta` key `io.modelcontextprotocol/logLevel` counts as `logging/setLevel`. |
+| `notifications/progress` | ask | A progress notification from the agent. |
+| `tasks/get` | allow | The agent polls a task that started from a call you approved. |
+| `initialize`, `ping`, `server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` | allow | The handshake and the lists of what exists. |
+| `notifications/initialized`, `notifications/cancelled`, `notifications/roots/list_changed` | allow | Protocol notifications. |
+| `:stream` | allow | An HTTP GET: the agent opens the stream of messages from the tool server. |
+| `:close-session` | allow | An HTTP DELETE: the agent closes its session. |
+| `:reply` | ask | A JSON-RPC result or error with no method: the agent answers a question of the tool server. |
+| `:repeat-initialize` | ask | An `initialize` on a session that already exists. |
+| `:unknown-meta` | ask | A `_meta` key that tool-permit does not know. The known ones are listed in `crates/tool-permit/src/gate.rs`. |
+| `:unknown-header` | ask | An HTTP header that tool-permit does not know. The known ones are listed in `crates/tool-permit/src/gate.rs`. |
+| any other `notifications/...` | ask | A notification that tool-permit does not know. |
+| any other request method | deny | A method that tool-permit does not know. The gateway refuses these anyway. |
+
+A message that tool-permit cannot read is refused before any rule applies: a body that is not UTF-8, not one JSON object, has a repeated key at any depth, or has a key that no JSON-RPC message has.
 
 ## Upgrade
 
