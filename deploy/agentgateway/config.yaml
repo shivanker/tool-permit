@@ -51,8 +51,9 @@ mcp:
         http:
           # Must be a little longer than the tool-permit maximum wait.
           requestTimeout: 12h5m
-    # Each tool call and resource read goes to tool-permit, before the call
-    # and after the result. If tool-permit does not answer, the call fails.
+    # Each tool call, resource read and prompt request goes to tool-permit,
+    # before the call and after the result. If tool-permit does not answer,
+    # the call fails.
     mcpGuardrails:
       processors:
       - kind: remote
@@ -61,6 +62,9 @@ mcp:
         methods:
           "tools/call": full
           "resources/read": full
+          "prompts/get": full
+          # The hook sees these results, to show the tool server's questions.
+          "tasks/*": response
         metadata:
           agent: 'apiKey.agent'
           session: 'request.headers["mcp-session-id"]'

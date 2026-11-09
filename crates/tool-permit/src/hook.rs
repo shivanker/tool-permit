@@ -16,14 +16,14 @@ use tonic::{Request, Response};
 use tracing::{debug, warn};
 
 use crate::gate::Gate;
-use crate::policy::{HOOK_METHODS, Policy};
+use crate::policy::{HOOK_METHODS, Outcome, Policy};
 use crate::proto::authorization_error::Code;
 use crate::proto::ext_mcp_server::{ExtMcp, ExtMcpServer};
 use crate::proto::{
     AuthorizationError, McpRequest, McpRequestResult, McpResponse, McpResponseResult, Pass,
     mcp_request_result, mcp_response_result,
 };
-use crate::queue::{Action, Call, Correlation, Queue, Status};
+use crate::queue::{Action, Call, Correlation, Decision, Queue, Status};
 
 /// The metadata keys that tool-permit reads. The agentgateway config sets
 /// them on the processor with CEL expressions:
@@ -45,11 +45,12 @@ pub(crate) const DO_NOT_RETRY: &str = "Do not retry this call. Ask the user how 
 #[derive(Clone)]
 pub struct Hook {
     queue: Queue,
+    policy: Arc<Policy>,
 }
 
 impl Hook {
-    pub fn new(queue: Queue) -> Self {
-        Self { queue }
+    pub fn new(queue: Queue, policy: Arc<Policy>) -> Self {
+        Self { queue, policy }
     }
 }
 
@@ -61,7 +62,7 @@ pub async fn serve(
     policy: Arc<Policy>,
 ) -> Result<(), tonic::transport::Error> {
     tonic::transport::Server::builder()
-        .add_service(ExtMcpServer::new(Hook::new(queue.clone())))
+        .add_service(ExtMcpServer::new(Hook::new(queue.clone(), policy.clone())))
         .add_service(Gate::new(queue, policy).into_service())
         .serve_with_incoming(TcpIncoming::from(listener))
         .await
@@ -85,12 +86,32 @@ impl ExtMcp for Hook {
             }
         };
 
-        let result = match self.queue.ask(call).await {
-            Status::Approved => pass(),
-            status => refuse(
-                Code::PermissionDenied,
-                not_approved_message(&status, self.queue.max_wait()),
-            ),
+        // The policy decides for the agent and the method. The owner decides
+        // only when the outcome is `ask`.
+        let verdict = self.policy.decide(call.agent.as_deref(), &request.method);
+        let result = match verdict.outcome {
+            Outcome::Allow => {
+                // The request records the call, and its result when it comes.
+                self.queue
+                    .record_decided(call, Decision::Approve, verdict.rule);
+                pass()
+            }
+            Outcome::Deny => {
+                let message = denied_by_rule_message(&verdict.rule);
+                // The rule says why. The owner gave no reason.
+                let denied = Decision::Deny {
+                    reason: String::new(),
+                };
+                self.queue.record_decided(call, denied, verdict.rule);
+                refuse(Code::PermissionDenied, message)
+            }
+            Outcome::Ask => match self.queue.ask(call).await {
+                Status::Approved => pass(),
+                status => refuse(
+                    Code::PermissionDenied,
+                    not_approved_message(&status, self.queue.max_wait()),
+                ),
+            },
         };
         Ok(Response::new(result))
     }
@@ -364,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_call_waits_for_approval() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let (task, id) = hold(&hook, send_email()).await;
 
         let request = hook.queue.get(id).unwrap();
@@ -391,7 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_denial_gives_the_agent_the_reason() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let (task, id) = hold(&hook, send_email()).await;
 
         let deny = Decision::Deny {
@@ -409,7 +430,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn no_decision_denies_the_call_after_the_maximum_wait() {
-        let hook = Hook::new(Queue::new(12 * HOUR));
+        let hook = Hook::new(Queue::new(12 * HOUR), Arc::new(Policy::built_in()));
         let response = hook.check_request(Request::new(send_email())).await;
 
         let (code, reason) = refusal(response.unwrap().into_inner());
@@ -420,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_resource_read_waits_for_approval() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let mut read = send_email();
         read.method = "resources/read".into();
         read.mcp_request = Some(br#"{"uri": "gmail://inbox/101"}"#.to_vec());
@@ -441,7 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_method_that_the_hook_does_not_model_is_refused() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         // The gateway config sends the hook only the methods that it holds.
         // If it sends another, nothing may pass unseen.
         for method in ["tools/list", "tasks/get", "tasks/update", "ping", "foo/bar"] {
@@ -466,7 +487,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_request_waits_for_approval() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let params = r#"{"name": "summarize", "arguments": {"topic": "invoices"}}"#;
         let (task, id) = hold(&hook, with_params("prompts/get", params)).await;
 
@@ -488,7 +509,7 @@ mod tests {
     async fn a_retry_after_a_question_keeps_the_answers_and_the_state_as_sent() {
         // The text of `inputResponses` is kept exactly, even its spacing.
         let answers = r#"{ "q1": {"action": "accept", "content": {"n": 18446744073709551617}} }"#;
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let cases = [
             (
                 "tools/call",
@@ -534,7 +555,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_field_that_the_hook_does_not_know_is_refused() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let cases = [
             ("an extra field", "tools/call", r#"{"name":"x","extra":1}"#),
             (
@@ -616,7 +637,7 @@ mod tests {
 
     #[tokio::test]
     async fn meta_is_accepted_and_ignored() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let params = r#"{"name":"send","_meta":{"progressToken":"p1"},"arguments":{"a":1}}"#;
         let (_task, id) = hold(&hook, with_params("tools/call", params)).await;
         let action = hook.queue.get(id).unwrap().call.action;
@@ -631,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn numbers_in_arguments_are_read_exactly() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let params =
             r#"{"name":"set","arguments":{"id":9007199254740993,"ratio":0.9235703739085933}}"#;
         let (_task, id) = hold(&hook, with_params("tools/call", params)).await;
@@ -646,7 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_params_are_refused() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let mut broken = send_email();
         broken.mcp_request = Some(b"not json".to_vec());
 
@@ -659,7 +680,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_metadata_values_count_as_missing() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let mut request = send_email();
         request.metadata_context = metadata(&[("agent", ""), ("session", "session-1")]);
         let (_task, id) = hold(&hook, request).await;
@@ -671,7 +692,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_without_a_session_still_has_a_correlation() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let mut request = send_email();
         request.metadata_context = metadata(&[("agent", "inbox-triage"), ("started", "t1")]);
         let (_task, id) = hold(&hook, request).await;
@@ -685,7 +706,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_result_of_another_method_is_not_matched_with_a_call() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let (task, id) = hold(&hook, send_email()).await;
         hook.queue.decide(id, Decision::Approve).unwrap();
         task.await.unwrap();
@@ -713,9 +734,158 @@ mod tests {
         assert!(hook.queue.get(id).unwrap().result.is_some());
     }
 
+    // ---- The policy -----------------------------------------------------------
+
+    fn hook_with(policy: &str) -> Hook {
+        let policy = Arc::new(Policy::parse(policy).unwrap());
+        Hook::new(Queue::new(HOUR), policy)
+    }
+
+    fn result_for(method: &str, started: &str) -> McpResponse {
+        McpResponse {
+            service_names: vec!["gmail".into()],
+            method: method.into(),
+            metadata_context: metadata(&[
+                ("agent", "inbox-triage"),
+                ("session", "session-1"),
+                ("started", started),
+            ]),
+            mcp_response: br#"{"content":[]}"#.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rule_can_allow_a_call_and_its_result_is_still_recorded() {
+        let rule = r#"agents.inbox-triage."tools/call" = "allow""#;
+        let hook = hook_with("[agents.inbox-triage]\n\"tools/call\" = \"allow\"");
+
+        // Nobody waits: the answer comes at once.
+        let response = hook.check_request(Request::new(send_email())).await;
+        assert!(is_pass(response.unwrap().get_ref()));
+
+        // The call is on record: approved, with the rule, and no owner.
+        let recorded = hook.queue.recent(10);
+        assert_eq!(recorded.len(), 1);
+        let request = &recorded[0];
+        assert_eq!(request.status, Status::Approved);
+        assert_eq!(request.rule.as_deref(), Some(rule));
+        assert!(matches!(request.call.action, Action::CallTool { .. }));
+        assert!(hook.queue.pending().is_empty());
+
+        // The result is recorded with the call.
+        let reply = result_for("tools/call", "2026-10-15T17:00:00Z");
+        hook.check_response(Request::new(reply)).await.unwrap();
+        let stored = hook.queue.get(request.id).unwrap().result;
+        assert_eq!(stored.as_deref(), Some(r#"{"content":[]}"#));
+    }
+
+    #[tokio::test]
+    async fn a_rule_can_deny_a_call() {
+        let rule = r#"defaults."resources/read" = "deny""#;
+        let hook = hook_with("[defaults]\n\"resources/read\" = \"deny\"");
+        let read = with_params("resources/read", r#"{"uri":"mem://a"}"#);
+
+        let response = hook.check_request(Request::new(read)).await.unwrap();
+        let (code, reason) = refusal(response.into_inner());
+        assert_eq!(code, Code::PermissionDenied);
+        assert_eq!(
+            reason,
+            format!(
+                "Denied by the owner's policy ({rule}). Do not retry this call. Ask the user how to continue."
+            )
+        );
+
+        // The denial is on record, final, with the rule and no owner's reason.
+        let recorded = hook.queue.recent(10);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].status,
+            Status::Denied {
+                reason: String::new()
+            }
+        );
+        assert_eq!(recorded[0].rule.as_deref(), Some(rule));
+        assert!(hook.queue.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_asks_leaves_the_decision_to_the_owner() {
+        let hook = hook_with("[defaults]\n\"tools/call\" = \"ask\"");
+        let (task, id) = hold(&hook, send_email()).await;
+        let request = hook.queue.get(id).unwrap();
+        assert_eq!(request.status, Status::Pending);
+        assert_eq!(request.rule, None, "no rule decided: the owner will");
+        hook.queue.decide(id, Decision::Approve).unwrap();
+        assert!(is_pass(&task.await.unwrap()));
+        assert_eq!(hook.queue.get(id).unwrap().rule, None);
+    }
+
+    #[tokio::test]
+    async fn the_policy_is_per_agent_and_per_method() {
+        let hook = hook_with(
+            r#"
+            [agents.inbox-triage]
+            "tools/call" = "allow"
+            "prompts/get" = "deny"
+
+            [agents.research-bot]
+            "tools/call" = "deny"
+            "#,
+        );
+        let call_by = |agent: &str, method: &str, params: &str| {
+            let mut request = with_params(method, params);
+            request.metadata_context =
+                metadata(&[("agent", agent), ("session", "s"), ("started", "t")]);
+            request
+        };
+        let tool = r#"{"name":"send"}"#;
+        let prompt = r#"{"name":"p"}"#;
+        let read = r#"{"uri":"mem://a"}"#;
+
+        let outcome = |response: Result<Response<McpRequestResult>, tonic::Status>| {
+            let result = response.unwrap().into_inner();
+            (!is_pass(&result)).then(|| refusal(result).0)
+        };
+        let run = |request: McpRequest| {
+            let hook = hook.clone();
+            async move { outcome(hook.check_request(Request::new(request)).await) }
+        };
+        // inbox-triage: the tool call is allowed, the prompt is denied.
+        assert_eq!(run(call_by("inbox-triage", "tools/call", tool)).await, None);
+        let denied = Some(Code::PermissionDenied);
+        assert_eq!(
+            run(call_by("inbox-triage", "prompts/get", prompt)).await,
+            denied
+        );
+        // research-bot: the same tool call is denied.
+        assert_eq!(
+            run(call_by("research-bot", "tools/call", tool)).await,
+            denied
+        );
+        // A method with no rule asks, and so does an agent with no name.
+        let held = [
+            call_by("inbox-triage", "resources/read", read),
+            call_by("research-bot", "prompts/get", prompt),
+            call_by("", "tools/call", tool),
+            call_by("someone-else", "tools/call", tool),
+        ];
+        for request in held {
+            let mut events = hook.queue.subscribe();
+            let pending_before = hook.queue.pending().len();
+            let asking = hook.clone();
+            tokio::spawn(async move { asking.check_request(Request::new(request)).await });
+            loop {
+                if let Event::Created(_) = events.recv().await.unwrap() {
+                    break;
+                }
+            }
+            assert_eq!(hook.queue.pending().len(), pending_before + 1);
+        }
+    }
+
     #[tokio::test]
     async fn the_result_is_stored_with_its_call() {
-        let hook = Hook::new(Queue::new(HOUR));
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
         let (task, id) = hold(&hook, send_email()).await;
         hook.queue.decide(id, Decision::Approve).unwrap();
         task.await.unwrap();

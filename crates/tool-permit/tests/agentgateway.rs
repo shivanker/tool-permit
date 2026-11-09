@@ -1321,3 +1321,199 @@ async fn when_tool_permit_stops_nothing_more_reaches_the_tool_server() {
         "something reached the tool server"
     );
 }
+
+// ---- The policy and the hook methods -----------------------------------------
+
+/// What the policy does with a request that the hook holds.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// A request that the hook holds, as the agent sends it.
+fn hook_request(id: u64, method: &str) -> Value {
+    let params = match method {
+        "tools/call" => json!({"name": "send", "arguments": {"to": "a@example.com"}}),
+        "resources/read" => json!({"uri": "mem://inbox/1"}),
+        "prompts/get" => json!({"name": "summarize", "arguments": {"topic": "invoices"}}),
+        other => panic!("the hook does not hold {other}"),
+    };
+    rpc(id, method, params)
+}
+
+/// What the agent reads when a call is refused. The gateway answers a refused
+/// `tools/call` with a tool error, and any other refusal with a JSON-RPC
+/// error. It can send either as JSON or as a server-sent event.
+fn refusal_text(body: &str) -> String {
+    let json = body
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .unwrap_or(body);
+    let message: Value = serde_json::from_str(json.trim())
+        .unwrap_or_else(|_| panic!("the refusal is not JSON: {body}"));
+    let error = message["error"]["message"].as_str();
+    let tool_error = message["result"]["content"][0]["text"].as_str();
+    error.or(tool_error).expect(body).to_owned()
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_policy_file_allows_asks_or_denies_each_hook_method_per_agent() {
+    // `prompts/get` for inbox-triage and `resources/read` for research-bot have
+    // no rule, so they ask.
+    let policy = r#"
+        [agents.inbox-triage]
+        "tools/call" = "allow"
+        "resources/read" = "deny"
+
+        [agents.research-bot]
+        "tools/call" = "deny"
+        "prompts/get" = "allow"
+    "#;
+    let mut h = Harness::start_recording("hook-policy", policy).await;
+    let mut inbox = h.raw(INBOX_TRIAGE_KEY);
+    inbox.handshake().await;
+    let mut research = h.raw(RESEARCH_BOT_KEY);
+    research.handshake().await;
+    for agent in [&inbox, &research] {
+        let list = rpc(2, "tools/list", json!({})).to_string();
+        let (status, body) = agent.post(list, &[]).await;
+        assert!(status.is_success(), "{status} {body}");
+    }
+
+    let table = [
+        ("inbox-triage", "tools/call", Expect::Allow),
+        ("inbox-triage", "resources/read", Expect::Deny),
+        ("inbox-triage", "prompts/get", Expect::Ask),
+        ("research-bot", "tools/call", Expect::Deny),
+        ("research-bot", "resources/read", Expect::Ask),
+        ("research-bot", "prompts/get", Expect::Allow),
+    ];
+    // What the fake tool server answers, so the test can find the result.
+    let answer_has = |method: &str| match method {
+        "tools/call" => "content",
+        "resources/read" => "contents",
+        _ => "messages",
+    };
+    for (name, method, expect) in table {
+        let agent = if name == "inbox-triage" {
+            &inbox
+        } else {
+            &research
+        };
+        let rule_text = |outcome: &str| format!(r#"agents.{name}."{method}" = "{outcome}""#);
+        let before = reached(&h.recorder, method);
+        let message = hook_request(60, method).to_string();
+        let what = format!("{name} {method} {expect:?}");
+
+        match expect {
+            Expect::Allow => {
+                let (status, body) = agent.post(message, &[]).await;
+                assert!(status.is_success(), "{what}: {status} {body}");
+                assert_eq!(reached(&h.recorder, method), before + 1, "{what}");
+                // The request is on record, approved by the rule, and the
+                // tool server's result is recorded with it.
+                let request = h.queue.recent(1).remove(0);
+                assert_eq!(request.status, Status::Approved, "{what}");
+                assert_eq!(request.rule, Some(rule_text("allow")), "{what}");
+                assert_eq!(request.call.agent.as_deref(), Some(name), "{what}");
+                let stored = h.result_of(request.id).await;
+                assert!(stored.contains(answer_has(method)), "{what}: {stored}");
+            }
+            Expect::Deny => {
+                let (_, body) = agent.post(message, &[]).await;
+                let error = refusal_text(&body);
+                assert!(error.contains(&rule_text("deny")), "{what}: {error}");
+                assert!(error.contains("Do not retry this call"), "{what}: {error}");
+                assert_eq!(reached(&h.recorder, method), before, "{what}");
+                let request = h.queue.recent(1).remove(0);
+                assert!(matches!(request.status, Status::Denied { .. }), "{what}");
+                assert_eq!(request.rule, Some(rule_text("deny")), "{what}");
+                assert_eq!(request.call.agent.as_deref(), Some(name), "{what}");
+            }
+            Expect::Ask => {
+                let call = agent.spawn_post(message, &[]);
+                // One request: the hook holds the call itself, and the gate
+                // does not hold it a second time.
+                let request = h.next_pending().await;
+                assert_eq!(request.rule, None, "{what}");
+                assert_eq!(request.call.agent.as_deref(), Some(name), "{what}");
+                assert!(
+                    !matches!(request.call.action, Action::Message { .. }),
+                    "{what}: {:?}",
+                    request.call.action
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(reached(&h.recorder, method), before, "{what}");
+
+                h.queue.decide(request.id, Decision::Approve).unwrap();
+                let (status, body) = answered(call).await;
+                assert!(status.is_success(), "{what}: {status} {body}");
+                assert_eq!(reached(&h.recorder, method), before + 1, "{what}");
+                let stored = h.result_of(request.id).await;
+                assert!(stored.contains(answer_has(method)), "{what}: {stored}");
+                assert_eq!(h.queue.get(request.id).unwrap().rule, None, "{what}");
+            }
+        }
+    }
+    assert!(h.queue.pending().is_empty());
+    assert_eq!(
+        h.queue.recent(100).len(),
+        table.len(),
+        "one request per call"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_rule_decides_a_call_from_a_real_mcp_client() {
+    let policy = r#"
+        [agents.inbox-triage]
+        "tools/call" = "allow"
+
+        [agents.research-bot]
+        "tools/call" = "deny"
+    "#;
+    let setup = Setup {
+        policy,
+        ..Setup::default()
+    };
+    let mut h = Harness::start_with("hook-rule-client", setup).await;
+
+    // The tool call is allowed: no one waits, the tool runs, and the request
+    // records the call and its result. Without a session too.
+    for handshake in [Handshake::Session, Handshake::Sessionless] {
+        let before = h.executed().len();
+        let client = h.connect_with(INBOX_TRIAGE_KEY, handshake).await.unwrap();
+        let result = finished(call_tool(&client, "send_email", send_email_args())).await;
+        assert!(text(&result).contains("Sent"), "{result:?}");
+        assert_eq!(h.executed().len(), before + 1);
+
+        let request = h.queue.recent(1).remove(0);
+        assert_eq!(request.status, Status::Approved);
+        let rule = r#"agents.inbox-triage."tools/call" = "allow""#;
+        assert_eq!(request.rule.as_deref(), Some(rule));
+        let stored = h.result_of(request.id).await;
+        assert!(stored.contains("Sent"), "{stored}");
+        client.cancel().await.unwrap();
+    }
+    assert!(h.queue.pending().is_empty());
+
+    // The same call is denied for the other agent: an ordinary tool error
+    // with the rule, and the tool does not run.
+    let before = h.executed().len();
+    let client = h.connect(RESEARCH_BOT_KEY).await.unwrap();
+    let result = finished(call_tool(&client, "search_emails", json!({"query": "x"}))).await;
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let message = text(&result);
+    assert!(
+        message.contains(r#"agents.research-bot.\"tools/call\" = \"deny\""#),
+        "{message}"
+    );
+    assert!(message.contains("Do not retry this call"), "{message}");
+    assert_eq!(h.executed().len(), before);
+    let request = h.queue.recent(1).remove(0);
+    assert!(matches!(request.status, Status::Denied { .. }));
+}

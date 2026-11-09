@@ -928,23 +928,13 @@ mod tests {
         let calls = [
             request("tools/call", r#"{"name":"send","arguments":{"a":1}}"#),
             request("resources/read", r#"{"uri":"mem://a"}"#),
+            request("prompts/get", r#"{"name":"p"}"#),
         ];
         for call in calls {
             assert!(is_ok(&run(&gate, post(&call)).await), "{call}");
         }
         // The gate recorded nothing: the hook holds them.
         assert!(gate.queue.recent(10).is_empty());
-    }
-
-    #[tokio::test]
-    async fn prompts_get_waits_until_the_hook_holds_it() {
-        let gate = gate_with("");
-        let get = request("prompts/get", r#"{"name":"p"}"#);
-        let (_task, id) = hold(&gate, post(&get)).await;
-        let Action::Message { method, .. } = gate.queue.get(id).unwrap().call.action else {
-            panic!("expected a message");
-        };
-        assert_eq!(method, "prompts/get");
     }
 
     // ---- What waits for the owner -------------------------------------------
