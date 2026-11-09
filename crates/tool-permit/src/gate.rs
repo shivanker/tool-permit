@@ -78,6 +78,12 @@ pub mod metadata {
     pub const AGENT: &str = "agent";
 }
 
+/// The one path where agents reach the gateway. agentgateway also serves the
+/// old SSE transport at `/sse`, which finds the session from the URL and not
+/// from the `mcp-session-id` header, so the gate could not see that a message
+/// belongs to an existing session. No current client uses it.
+const MCP_PATH: &str = "/mcp";
+
 /// The biggest request body that agentgateway accepts for an MCP message
 /// (its own limit, 2 MiB). The config sets `maxRequestBytes` to this, so
 /// agentgateway answers 413 to a bigger body. The gate checks it again.
@@ -417,6 +423,7 @@ fn read(check: CheckRequest) -> Result<Incoming, Refusal> {
         .ok_or_else(|| Refusal::new("the check has no HTTP request"))?;
     let attribute_context::HttpRequest {
         method,
+        path,
         headers,
         size,
         body,
@@ -427,6 +434,10 @@ fn read(check: CheckRequest) -> Result<Incoming, Refusal> {
     // Lower-case the names, and drop the API key before anything else.
     let mut headers = lower_case(headers);
     headers.remove("authorization");
+
+    if path != MCP_PATH {
+        return Err(Refusal::new("MCP is served only at /mcp, with no query"));
+    }
 
     if raw_body.is_empty() && !body.is_empty() {
         // The gateway config lacks `packAsBytes`.
@@ -824,6 +835,7 @@ mod tests {
                 request: Some(attribute_context::Request {
                     http: Some(attribute_context::HttpRequest {
                         method: verb.to_owned(),
+                        path: MCP_PATH.to_owned(),
                         headers,
                         size: i64::try_from(body.len()).unwrap(),
                         raw_body: body.to_vec(),
@@ -1275,6 +1287,26 @@ mod tests {
             assert!(!is_ok(&run(&gate, post_with(&[], &body)).await));
         }
         assert_eq!(gate.queue.recent(1000).len(), 120);
+    }
+
+    #[tokio::test]
+    async fn only_the_mcp_path_is_served() {
+        let gate = gate_with("");
+        let body = request("tools/list", "{}");
+        for path in [
+            "/sse",
+            "/sse?sessionId=abc",
+            "/mcp?sessionId=abc",
+            "/mcp/",
+            "/",
+            "",
+        ] {
+            let mut check = post(&body);
+            let http = check.attributes.as_mut().unwrap().request.as_mut().unwrap();
+            http.http.as_mut().unwrap().path = path.to_owned();
+            assert!(!is_ok(&run(&gate, check).await), "{path}");
+        }
+        assert!(is_ok(&run(&gate, post(&body)).await));
     }
 
     #[tokio::test]

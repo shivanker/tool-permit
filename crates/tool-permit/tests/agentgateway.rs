@@ -1742,3 +1742,33 @@ async fn an_agent_over_its_rate_limit_is_refused_and_others_are_not() {
     let (_, body) = other.post(ping, &[]).await;
     assert!(!body.contains("rate limit"), "{body}");
 }
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn the_old_sse_path_is_refused() {
+    let h = Harness::start_recording("gate-sse-path", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let session = agent.session.clone().unwrap();
+    let before = h.recorder.total();
+
+    // The old transport finds the session from the URL, so the gate would
+    // not see that this `initialize` repeats one.
+    let url = h
+        .mcp_url
+        .replace("/mcp", &format!("/sse?sessionId={session}"));
+    let initialize = rpc(
+        9,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "other", "version": "1"},
+        }),
+    );
+    let (status, body) = Raw::new(&url, INBOX_TRIAGE_KEY)
+        .post(initialize.to_string(), &[])
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(h.recorder.total(), before);
+}
