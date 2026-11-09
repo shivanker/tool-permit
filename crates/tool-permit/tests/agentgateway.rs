@@ -253,6 +253,8 @@ struct Setup {
     /// Whether tool-permit runs. If not, the gateway's address for it is a
     /// port that nothing listens on.
     tool_permit_up: bool,
+    /// The `localRateLimit` policy for the gateway config, if any.
+    rate_limit: &'static str,
 }
 
 impl Default for Setup {
@@ -262,6 +264,7 @@ impl Default for Setup {
             backend: Backend::DemoMail,
             policy: "",
             tool_permit_up: true,
+            rate_limit: "",
         }
     }
 }
@@ -313,7 +316,8 @@ impl Harness {
             drop(hook_listener); // Nothing listens on the port now.
         }
 
-        let (gateway, gateway_port) = start_gateway(test, hook_port, upstream_port).await;
+        let (gateway, gateway_port) =
+            start_gateway(test, hook_port, upstream_port, setup.rate_limit).await;
         Self {
             queue,
             events,
@@ -398,12 +402,18 @@ impl Harness {
 
 /// Starts an agentgateway process with the test config. Returns it and the
 /// port of its MCP listener.
-async fn start_gateway(test: &str, hook_port: u16, upstream_port: u16) -> (Child, u16) {
+async fn start_gateway(
+    test: &str,
+    hook_port: u16,
+    upstream_port: u16,
+    rate_limit: &str,
+) -> (Child, u16) {
     let gateway_port = free_port();
     let config = include_str!("fixtures/agentgateway.yaml")
         .replace("{GATEWAY_PORT}", &gateway_port.to_string())
         .replace("{HOOK_PORT}", &hook_port.to_string())
-        .replace("{UPSTREAM_PORT}", &upstream_port.to_string());
+        .replace("{UPSTREAM_PORT}", &upstream_port.to_string())
+        .replace("    # {RATE_LIMIT}", rate_limit);
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let config_path = dir.join(format!("agentgateway-{test}.yaml"));
     std::fs::write(&config_path, config).unwrap();
@@ -1320,7 +1330,7 @@ async fn when_tool_permit_stops_nothing_more_reaches_the_tool_server() {
         .spawn()
         .expect("cannot start tool-permit");
     wait_for_port(hook_port).await;
-    let (_gateway, gateway_port) = start_gateway("gate-stops", hook_port, upstream_port).await;
+    let (_gateway, gateway_port) = start_gateway("gate-stops", hook_port, upstream_port, "").await;
 
     let mut agent = Raw::new(
         &format!("http://127.0.0.1:{gateway_port}/mcp"),
@@ -1702,4 +1712,33 @@ async fn the_tool_servers_question_is_kept_for_the_agents_answer() {
     assert_eq!(request.call.question, None);
     h.queue.decide(request.id, Decision::Approve).unwrap();
     answered(held).await;
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn an_agent_over_its_rate_limit_is_refused_and_others_are_not() {
+    let setup = Setup {
+        // Two requests, and no more for an hour.
+        rate_limit: "    localRateLimit:
+    - maxTokens: 2
+      tokensPerFill: 1
+      fillInterval: 1h
+      key: apiKey.agent",
+        ..Setup::default()
+    };
+    let h = Harness::start_with("rate-limit", setup).await;
+    let busy = Raw::new(&h.mcp_url, INBOX_TRIAGE_KEY);
+    let other = Raw::new(&h.mcp_url, RESEARCH_BOT_KEY);
+    let ping = rpc(1, "ping", json!({})).to_string();
+
+    // On an MCP route the gateway answers with an MCP error, not HTTP 429.
+    for _ in 0..2 {
+        let (_, body) = busy.post(ping.clone(), &[]).await;
+        assert!(!body.contains("rate limit"), "{body}");
+    }
+    let (_, body) = busy.post(ping.clone(), &[]).await;
+    assert!(body.contains("rate limit"), "{body}");
+
+    let (_, body) = other.post(ping, &[]).await;
+    assert!(!body.contains("rate limit"), "{body}");
 }

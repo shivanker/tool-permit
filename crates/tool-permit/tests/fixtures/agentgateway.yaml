@@ -29,6 +29,7 @@ mcp:
       - key: key-research-bot
         metadata:
           agent: research-bot
+    # {RATE_LIMIT}
     # Every HTTP request goes to the gate in tool-permit, after the key
     # check. The gate reads the message, and holds it until the owner
     # approves it, if its policy says so. If tool-permit does not answer, the

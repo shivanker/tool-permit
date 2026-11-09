@@ -32,6 +32,15 @@ mcp:
           name: authorization
           prefix: 'Bearer '
       keys: [] # AGENT KEYS
+    # Each agent can send about 2 requests a second, in bursts of up to 120.
+    # A request over the limit gets an MCP error. The gateway applies this
+    # after the gate, so it does not limit what the gate holds; tool-permit
+    # has its own limit for that.
+    localRateLimit:
+    - maxTokens: 120
+      tokensPerFill: 2
+      fillInterval: 1s
+      key: apiKey.agent
     # Every HTTP request goes to the gate in tool-permit, after the key
     # check. The gate reads the message, and holds it until the owner
     # approves it, if its policy says so. If tool-permit does not answer, the
