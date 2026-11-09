@@ -177,6 +177,10 @@ pub struct Request {
     pub finished: Option<SystemTime>,
     /// The tool result as raw JSON, after the tool ran.
     pub result: Option<String>,
+    /// The rule of the policy that decided this request, when no owner did,
+    /// for example `agents.builder-vm-claude."tools/call" = "allow"`. `None`
+    /// for a request that the owner decided.
+    pub rule: Option<String>,
 }
 
 /// A change in the queue. Later, server-sent events and Web Push will
@@ -300,12 +304,22 @@ impl Queue {
         }
     }
 
-    /// Records a call that was decided without the owner, by a rule of the
-    /// policy. The request is final when it appears, and nobody waits for it.
-    /// Returns its ID.
-    pub fn record_decided(&self, call: Call, decision: Decision) -> RequestId {
+    /// Records a call that a rule of the policy decided, without the owner.
+    /// `rule` is the rule as text (see [`crate::policy::Verdict`]). The
+    /// request is final when it appears, and nobody waits for it. Returns its
+    /// ID.
+    ///
+    /// If the decision is `Approve` and the call has a correlation, the
+    /// tool result is recorded with the request, as for a call that the owner
+    /// approved.
+    pub fn record_decided(
+        &self,
+        call: Call,
+        decision: Decision,
+        rule: impl Into<String>,
+    ) -> RequestId {
         let mut state = self.state();
-        let id = self.insert(&mut state, call, decision.into());
+        let id = self.insert(&mut state, call, decision.into(), Some(rule.into()));
         let _ = self.inner.events.send(Event::Finished(id));
         id
     }
@@ -334,21 +348,30 @@ impl Queue {
     fn create(&self, call: Call) -> (RequestId, oneshot::Receiver<()>) {
         let (wake, decided) = oneshot::channel();
         let mut state = self.state();
-        let id = self.insert(&mut state, call, Status::Pending);
+        let id = self.insert(&mut state, call, Status::Pending, None);
         state.waiters.insert(id, wake);
         (id, decided)
     }
 
     /// Adds a request with this status, saves it, and sends `Created`. The
     /// caller holds the lock.
-    fn insert(&self, state: &mut State, call: Call, status: Status) -> RequestId {
+    fn insert(
+        &self,
+        state: &mut State,
+        call: Call,
+        status: Status,
+        rule: Option<String>,
+    ) -> RequestId {
         if self.inner.journal.is_some() {
             forget_old_requests(state);
         }
         state.next_id += 1;
         let id = RequestId(state.next_id);
-        info!(%id, agent = ?call.agent, action = %call.action.summary(), ?status, "new request");
-        if let Some(correlation) = &call.correlation {
+        info!(%id, agent = ?call.agent, action = %call.action.summary(), ?status, ?rule, "new request");
+        // A tool result can arrive only for a call that runs.
+        if let Some(correlation) = &call.correlation
+            && matches!(status, Status::Pending | Status::Approved)
+        {
             state.by_correlation.insert(correlation.clone(), id);
         }
         let now = SystemTime::now();
@@ -359,6 +382,7 @@ impl Queue {
             status,
             created: now,
             result: None,
+            rule,
         };
         self.save(&request);
         state.requests.insert(id, request);
@@ -725,17 +749,19 @@ mod tests {
         let mut events = queue.subscribe();
 
         let deny = Decision::Deny {
-            reason: "by a rule".into(),
+            reason: String::new(),
         };
-        let id = queue.record_decided(message("tasks/update"), deny);
+        let rule = r#"defaults."tasks/*" = "deny""#;
+        let id = queue.record_decided(message("tasks/update"), deny, rule);
 
         let request = queue.get(id).unwrap();
         assert_eq!(
             request.status,
             Status::Denied {
-                reason: "by a rule".into()
+                reason: String::new()
             }
         );
+        assert_eq!(request.rule.as_deref(), Some(rule));
         assert!(request.finished.is_some());
         assert!(queue.pending().is_empty());
         assert_eq!(events.recv().await.unwrap(), Event::Created(id));
@@ -748,6 +774,46 @@ mod tests {
             queue.decide(id, Decision::Approve),
             Err(DecideError::AlreadyFinal { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_the_owner_decided_has_no_rule() {
+        let queue = Queue::new(HOUR);
+        let mut events = queue.subscribe();
+        tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.ask(call("send_email")).await }
+        });
+        let id = next_created(&mut events).await;
+        assert_eq!(queue.get(id).unwrap().rule, None);
+        queue.decide(id, Decision::Approve).unwrap();
+        assert_eq!(queue.get(id).unwrap().rule, None);
+    }
+
+    #[test]
+    fn a_call_that_a_rule_approved_gets_its_result_and_one_that_a_rule_denied_does_not() {
+        let queue = Queue::new(HOUR);
+        let rule = r#"agents.inbox-triage."tools/call" = "allow""#;
+        let approved = queue.record_decided(call("send_email"), Decision::Approve, rule);
+        let denied = Decision::Deny {
+            reason: String::new(),
+        };
+        let refused = queue.record_decided(call("delete_email"), denied, "built-in");
+
+        let request = queue.get(approved).unwrap();
+        assert_eq!(request.status, Status::Approved);
+        assert_eq!(request.rule.as_deref(), Some(rule));
+        let correlation = call("send_email").correlation.unwrap();
+        assert_eq!(
+            queue.record_result(&correlation, "{}".into()),
+            Some(approved)
+        );
+        assert_eq!(queue.get(approved).unwrap().result.as_deref(), Some("{}"));
+
+        // A denied call never runs, so no result can match it.
+        let correlation = call("delete_email").correlation.unwrap();
+        assert_eq!(queue.record_result(&correlation, "{}".into()), None);
+        assert_eq!(queue.get(refused).unwrap().result, None);
     }
 
     #[test]

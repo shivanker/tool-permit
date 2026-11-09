@@ -230,6 +230,11 @@ async fn the_owner_denies_a_held_call_with_a_reason() {
     let request = json(request.unwrap()).await;
     assert_eq!(request["status"], "denied");
     assert_eq!(request["reason"], "agents may never delete email");
+    assert_eq!(
+        request["rule"],
+        Value::Null,
+        "the owner decided, not a rule"
+    );
 }
 
 #[tokio::test]
@@ -297,7 +302,7 @@ async fn the_history_lists_the_newest_request_first() {
 async fn a_message_request_shows_its_method_params_and_extras() {
     let server = Server::start().await;
     let deny = Decision::Deny {
-        reason: "by a rule".into(),
+        reason: String::new(),
     };
     let call = Call {
         agent: Some("inbox-triage".into()),
@@ -313,7 +318,8 @@ async fn a_message_request_shows_its_method_params_and_extras() {
         },
         correlation: None,
     };
-    let id = server.queue.record_decided(call, deny);
+    let rule = r#"agents.inbox-triage."tasks/update" = "deny""#;
+    let id = server.queue.record_decided(call, deny, rule);
 
     let shown = server.get(&format!("/api/requests/{id}")).send().await;
     let shown = json(shown.unwrap()).await;
@@ -327,7 +333,9 @@ async fn a_message_request_shows_its_method_params_and_extras() {
         })
     );
     assert_eq!(shown["status"], "denied");
-    assert_eq!(shown["reason"], "by a rule");
+    // A rule decided it, so the owner gave no reason.
+    assert_eq!(shown["reason"], "");
+    assert_eq!(shown["rule"], rule);
 }
 
 #[tokio::test]

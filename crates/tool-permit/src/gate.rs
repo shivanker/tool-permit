@@ -55,7 +55,7 @@ use serde_json::{Map, Number, Value, json};
 use tonic::{Request, Response};
 use tracing::warn;
 
-use crate::hook::{DO_NOT_RETRY, not_approved_message};
+use crate::hook::{DO_NOT_RETRY, denied_by_rule_message, not_approved_message};
 use crate::policy::{HOOK_METHODS, Outcome, Policy, Verdict, key};
 use crate::proto::envoy::service::auth::v3::authorization_server::{
     Authorization, AuthorizationServer,
@@ -202,13 +202,13 @@ impl Gate {
         match decisive.outcome {
             Outcome::Allow => Reply::Allow,
             Outcome::Deny => {
-                let reason = format!("denied by the policy rule {}", decisive.rule);
-                let message = format!(
-                    "Denied by the owner's policy ({}). {DO_NOT_RETRY}",
-                    decisive.rule
-                );
+                let message = denied_by_rule_message(&decisive.rule);
+                // The rule says why. The owner gave no reason.
+                let denied = Decision::Deny {
+                    reason: String::new(),
+                };
                 self.queue
-                    .record_decided(incoming.into_call(), Decision::Deny { reason });
+                    .record_decided(incoming.into_call(), denied, decisive.rule);
                 Reply::Deny { id, message }
             }
             Outcome::Ask => match self.queue.ask(incoming.into_call()).await {
@@ -1310,12 +1310,16 @@ mod tests {
         // The denial is recorded as a finished request, and nobody waits.
         let recorded = gate.queue.recent(10);
         assert_eq!(recorded.len(), 1);
+        // The rule is in its own field. The owner gave no reason.
         assert_eq!(
             recorded[0].status,
             Status::Denied {
-                reason: r#"denied by the policy rule agents.inbox-triage."tools/list" = "deny""#
-                    .into()
+                reason: String::new()
             }
+        );
+        assert_eq!(
+            recorded[0].rule.as_deref(),
+            Some(r#"agents.inbox-triage."tools/list" = "deny""#)
         );
         assert!(matches!(recorded[0].call.action, Action::Message { .. }));
         assert_eq!(recorded[0].call.agent.as_deref(), Some("inbox-triage"));

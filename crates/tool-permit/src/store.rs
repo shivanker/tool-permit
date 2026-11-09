@@ -121,8 +121,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO requests
                  (id, created_ms, agent, server, action, session, started,
-                  status, reason, finished_ms, result)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  status, reason, finished_ms, result, rule)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET
                  status = excluded.status,
                  reason = excluded.reason,
@@ -140,6 +140,8 @@ impl Store {
         .bind(request.status.reason())
         .bind(request.finished.map(millis))
         .bind(request.result.as_deref())
+        // The rule is set when the request is created, and never changes.
+        .bind(request.rule.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -240,6 +242,7 @@ fn from_row(row: &SqliteRow) -> anyhow::Result<Request> {
             .try_get::<Option<i64>, _>("finished_ms")?
             .map(from_millis),
         result: row.try_get("result")?,
+        rule: row.try_get("rule")?,
     })
 }
 
@@ -344,6 +347,22 @@ mod tests {
             reason: "never delete".into(),
         };
         assert_eq!(denied.status, expected);
+    }
+
+    #[tokio::test]
+    async fn a_decision_by_a_rule_keeps_its_rule() {
+        let store = Store::in_memory().await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+        let rule = r#"agents.inbox-triage."tools/call" = "allow""#;
+        let allowed = queue.record_decided(call("send_email"), Decision::Approve, rule);
+        let asked = hold(&queue, "delete_email").await;
+        queue.decide(asked, Decision::Approve).unwrap();
+
+        let by_rule = saved(&store, allowed, |_| true).await;
+        assert_eq!(by_rule.status, Status::Approved);
+        assert_eq!(by_rule.rule.as_deref(), Some(rule));
+        let by_owner = saved(&store, asked, |r| r.status == Status::Approved).await;
+        assert_eq!(by_owner.rule, None);
     }
 
     #[tokio::test]

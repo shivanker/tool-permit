@@ -387,6 +387,7 @@ mod tests {
             created: std::time::SystemTime::now(),
             finished: None,
             result: None,
+            rule: None,
         }
     }
 
@@ -535,8 +536,10 @@ mod tests {
         let queue = store.start_queue(Duration::from_secs(3600)).await.unwrap();
         tokio::spawn(push.notify_new_requests(queue.clone()));
 
-        let reason = "denied by a rule".to_owned();
-        queue.record_decided(request(0).call, Decision::Deny { reason });
+        let denied = Decision::Deny {
+            reason: String::new(),
+        };
+        queue.record_decided(request(0).call, denied, "built-in.\"*\" = \"deny\"");
         let call = request(0).call;
         tokio::spawn(async move { queue.ask(call).await });
 

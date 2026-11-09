@@ -1189,6 +1189,10 @@ async fn a_policy_file_changes_a_row_for_one_agent() {
     let recorded = h.queue.recent(10);
     assert_eq!(recorded.len(), 1);
     assert!(matches!(recorded[0].status, Status::Denied { .. }));
+    assert_eq!(
+        recorded[0].rule.as_deref(),
+        Some(r#"agents.inbox-triage."tasks/cancel" = "deny""#)
+    );
     assert_eq!(recorded[0].call.agent.as_deref(), Some("inbox-triage"));
 
     // The other agent has its own rule for the same row.

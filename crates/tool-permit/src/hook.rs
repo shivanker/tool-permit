@@ -186,6 +186,11 @@ pub(crate) fn not_approved_message(status: &Status, max_wait: Duration) -> Strin
     }
 }
 
+/// What the agent reads when a rule of the policy refuses its call.
+pub(crate) fn denied_by_rule_message(rule: &str) -> String {
+    format!("Denied by the owner's policy ({rule}). {DO_NOT_RETRY}")
+}
+
 fn denied_message(reason: &str) -> String {
     let reason = reason.trim().trim_end_matches('.');
     if reason.is_empty() {
