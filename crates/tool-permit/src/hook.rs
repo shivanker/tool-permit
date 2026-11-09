@@ -23,6 +23,7 @@ use crate::proto::{
     AuthorizationError, McpRequest, McpRequestResult, McpResponse, McpResponseResult, Pass,
     mcp_request_result, mcp_response_result,
 };
+use crate::questions::Questions;
 use crate::queue::{Action, Call, Correlation, Decision, Queue, Status};
 
 /// The metadata keys that tool-permit reads. The agentgateway config sets
@@ -46,11 +47,35 @@ pub(crate) const DO_NOT_RETRY: &str = "Do not retry this call. Ask the user how 
 pub struct Hook {
     queue: Queue,
     policy: Arc<Policy>,
+    questions: Questions,
 }
 
 impl Hook {
     pub fn new(queue: Queue, policy: Arc<Policy>) -> Self {
-        Self { queue, policy }
+        Self {
+            queue,
+            policy,
+            questions: Questions::new(),
+        }
+    }
+
+    /// The tool servers' questions that this hook has seen. The gate uses them
+    /// too.
+    pub fn questions(&self) -> Questions {
+        self.questions.clone()
+    }
+
+    /// The question that the tool server asked before this call, if the call
+    /// retries with a `requestState` that tool-permit saw.
+    fn question_for(&self, call: &Call) -> Option<String> {
+        let (Action::CallTool { request_state, .. }
+        | Action::ReadResource { request_state, .. }
+        | Action::GetPrompt { request_state, .. }) = &call.action
+        else {
+            return None;
+        };
+        self.questions
+            .for_state(call.agent.as_deref(), request_state.as_deref()?)
     }
 }
 
@@ -61,9 +86,11 @@ pub async fn serve(
     queue: Queue,
     policy: Arc<Policy>,
 ) -> Result<(), tonic::transport::Error> {
+    let hook = Hook::new(queue.clone(), policy.clone());
+    let gate = Gate::new(queue, policy, hook.questions());
     tonic::transport::Server::builder()
-        .add_service(ExtMcpServer::new(Hook::new(queue.clone(), policy.clone())))
-        .add_service(Gate::new(queue, policy).into_service())
+        .add_service(ExtMcpServer::new(hook))
+        .add_service(gate.into_service())
         .serve_with_incoming(TcpIncoming::from(listener))
         .await
 }
@@ -76,7 +103,11 @@ impl ExtMcp for Hook {
     ) -> Result<Response<McpRequestResult>, tonic::Status> {
         let request = request.into_inner();
         let call = match parse_call(&request) {
-            Ok(call) => call,
+            Ok(mut call) => {
+                // Best effort: it never changes the decision.
+                call.question = self.question_for(&call);
+                call
+            }
             Err(reason) => {
                 // The reason can repeat what the agent sent, so only the
                 // debug log has it.
@@ -121,6 +152,11 @@ impl ExtMcp for Hook {
         response: Request<McpResponse>,
     ) -> Result<Response<McpResponseResult>, tonic::Status> {
         let response = response.into_inner();
+        // Remember a question that the tool server asks, to show it next to
+        // the agent's answer. Best effort: it never changes the answer.
+        let agent = string_field(response.metadata_context.as_ref(), metadata::AGENT);
+        self.questions
+            .note_result(agent.as_deref(), &response.method, &response.mcp_response);
         // Only a call that tool-permit holds has a request to add the result
         // to. The gateway also sends the results of other methods, for
         // example `tasks/get`.
@@ -224,6 +260,7 @@ fn parse_call(request: &McpRequest) -> Result<Call, String> {
         server: request.service_names.first().cloned(),
         action,
         correlation: correlation(metadata),
+        question: None,
     })
 }
 
@@ -392,6 +429,7 @@ mod tests {
         let expected = Call {
             agent: Some("inbox-triage".into()),
             server: Some("gmail".into()),
+            question: None,
             action: Action::CallTool {
                 name: "send_email".into(),
                 arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
@@ -880,6 +918,105 @@ mod tests {
                 }
             }
             assert_eq!(hook.queue.pending().len(), pending_before + 1);
+        }
+    }
+
+    // ---- The tool server's questions -----------------------------------------
+
+    const QUESTIONS: &str =
+        r#"{"q1":{"method":"elicitation/create","params":{"message":"Which account?"}}}"#;
+
+    /// The result of a tool server that asks for input before it can answer.
+    fn input_required(state: &str) -> McpResponse {
+        let body = format!(
+            r#"{{"resultType":"input_required","inputRequests":{QUESTIONS},"requestState":"{state}"}}"#
+        );
+        McpResponse {
+            service_names: vec!["gmail".into()],
+            method: "tools/call".into(),
+            metadata_context: gateway_metadata(),
+            mcp_response: body.into_bytes(),
+        }
+    }
+
+    fn retry(state: &str) -> McpRequest {
+        let params = format!(
+            r#"{{"name":"send_email","inputResponses":{{"q1":{{"action":"accept"}}}},"requestState":"{state}"}}"#
+        );
+        with_params("tools/call", &params)
+    }
+
+    #[tokio::test]
+    async fn a_retry_carries_the_question_that_the_tool_server_asked() {
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
+        let reply = hook
+            .check_response(Request::new(input_required("state-1")))
+            .await;
+        // The answer to the gateway is the same as for any result.
+        assert!(matches!(
+            reply.unwrap().into_inner().result,
+            Some(mcp_response_result::Result::Pass(_))
+        ));
+
+        let (task, id) = hold(&hook, retry("state-1")).await;
+        let held = hook.queue.get(id).unwrap();
+        assert_eq!(held.call.question.as_deref(), Some(QUESTIONS));
+        assert!(matches!(
+            held.call.action,
+            Action::CallTool {
+                request_state: Some(_),
+                input_responses: Some(_),
+                ..
+            }
+        ));
+        // The question changes nothing about the decision.
+        hook.queue.decide(id, Decision::Approve).unwrap();
+        assert!(is_pass(&task.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn without_a_match_the_call_has_no_question() {
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
+        hook.check_response(Request::new(input_required("state-1")))
+            .await
+            .unwrap();
+
+        // Another state, no state at all, and another agent.
+        let (_task, id) = hold(&hook, retry("another-state")).await;
+        assert_eq!(hook.queue.get(id).unwrap().call.question, None);
+        let (_task, id) = hold(&hook, send_email()).await;
+        assert_eq!(hook.queue.get(id).unwrap().call.question, None);
+        let mut other = retry("state-1");
+        other.metadata_context = metadata(&[("agent", "research-bot"), ("started", "t")]);
+        let (_task, id) = hold(&hook, other).await;
+        assert_eq!(hook.queue.get(id).unwrap().call.question, None);
+    }
+
+    #[tokio::test]
+    async fn a_rule_decided_retry_has_the_question_too() {
+        let hook = hook_with("[defaults]\n\"tools/call\" = \"allow\"");
+        hook.check_response(Request::new(input_required("state-1")))
+            .await
+            .unwrap();
+        hook.check_request(Request::new(retry("state-1")))
+            .await
+            .unwrap();
+        let recorded = hook.queue.recent(1).remove(0);
+        assert_eq!(recorded.status, Status::Approved);
+        assert_eq!(recorded.call.question.as_deref(), Some(QUESTIONS));
+    }
+
+    #[tokio::test]
+    async fn a_result_that_cannot_be_read_still_passes() {
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
+        for body in [&b"not json"[..], b"", b"null", b"[1]", b"\xff\xfe"] {
+            let mut reply = input_required("s");
+            reply.mcp_response = body.to_vec();
+            let reply = hook.check_response(Request::new(reply)).await.unwrap();
+            assert!(matches!(
+                reply.into_inner().result,
+                Some(mcp_response_result::Result::Pass(_))
+            ));
         }
     }
 

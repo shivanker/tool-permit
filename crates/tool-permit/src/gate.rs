@@ -67,6 +67,7 @@ use crate::proto::envoy::service::auth::v3::{
 use crate::proto::envoy::service::common::v3::{
     HeaderValue, HeaderValueOption, HttpStatus, Metadata, Status as RpcStatus, StatusCode,
 };
+use crate::questions::Questions;
 use crate::queue::{Action, Call, Decision, Extra, Place, Queue, Status};
 
 /// Where the gateway config puts the values that tool-permit reads. The
@@ -162,11 +163,16 @@ const HIDDEN: &str = "(value not shown)";
 pub struct Gate {
     queue: Queue,
     policy: Arc<Policy>,
+    questions: Questions,
 }
 
 impl Gate {
-    pub fn new(queue: Queue, policy: Arc<Policy>) -> Self {
-        Self { queue, policy }
+    pub fn new(queue: Queue, policy: Arc<Policy>, questions: Questions) -> Self {
+        Self {
+            queue,
+            policy,
+            questions,
+        }
     }
 
     /// The gRPC service, to add to a tonic server.
@@ -199,6 +205,12 @@ impl Gate {
         };
 
         let id = incoming.id.clone();
+        // The question that the tool server asked before this answer, if
+        // tool-permit saw it. Best effort: it never changes the outcome.
+        let question = incoming
+            .task_id
+            .as_deref()
+            .and_then(|task| self.questions.for_task(agent, task));
         match decisive.outcome {
             Outcome::Allow => Reply::Allow,
             Outcome::Deny => {
@@ -208,10 +220,10 @@ impl Gate {
                     reason: String::new(),
                 };
                 self.queue
-                    .record_decided(incoming.into_call(), denied, decisive.rule);
+                    .record_decided(incoming.into_call(question), denied, decisive.rule);
                 Reply::Deny { id, message }
             }
-            Outcome::Ask => match self.queue.ask(incoming.into_call()).await {
+            Outcome::Ask => match self.queue.ask(incoming.into_call(question)).await {
                 Status::Approved => Reply::Allow,
                 status => Reply::Deny {
                     id,
@@ -326,6 +338,8 @@ struct Incoming {
     id: Value,
     /// The raw JSON text of `params`, `result` or `error`.
     params: Option<String>,
+    /// The task that a `tasks/update` answers, for its question.
+    task_id: Option<String>,
     /// The unknown `_meta` entries, the log-level entry, and the unknown
     /// headers.
     extras: Vec<Extra>,
@@ -339,7 +353,7 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn into_call(self) -> Call {
+    fn into_call(self, question: Option<String>) -> Call {
         Call {
             agent: self.agent,
             server: None,
@@ -349,6 +363,7 @@ impl Incoming {
                 extras: self.extras,
             },
             correlation: None,
+            question,
         }
     }
 }
@@ -409,6 +424,7 @@ fn read(check: CheckRequest) -> Result<Incoming, Refusal> {
         key: String::new(),
         id: Value::Null,
         params: None,
+        task_id: None,
         extras: vec![],
         held_by_hook: false,
         sets_log_level: false,
@@ -579,6 +595,10 @@ fn read_message(
         }
         if params.is_some() {
             incoming.params = content("params")?;
+        }
+        if method == "tasks/update" {
+            let task_id = params.and_then(|params| params.get("taskId"));
+            incoming.task_id = task_id.and_then(Value::as_str).map(str::to_owned);
         }
         meta_holder = params;
     } else {
@@ -818,7 +838,11 @@ mod tests {
     }
 
     fn gate_with(policy: &str) -> Gate {
-        Gate::new(Queue::new(HOUR), Arc::new(Policy::parse(policy).unwrap()))
+        Gate::new(
+            Queue::new(HOUR),
+            Arc::new(Policy::parse(policy).unwrap()),
+            Questions::new(),
+        )
     }
 
     async fn run(gate: &Gate, request: CheckRequest) -> CheckResponse {
@@ -982,7 +1006,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn no_decision_denies_the_message() {
-        let gate = Gate::new(Queue::new(12 * HOUR), Arc::new(Policy::built_in()));
+        let gate = Gate::new(
+            Queue::new(12 * HOUR),
+            Arc::new(Policy::built_in()),
+            Questions::new(),
+        );
         let response = run(&gate, post(&notification("notifications/progress", "{}"))).await;
         assert_refused(&response, "Not approved in time");
     }
@@ -1052,6 +1080,70 @@ mod tests {
             panic!("expected a message");
         };
         assert_eq!(held.as_deref(), Some(params));
+    }
+
+    // ---- The tool server's questions ----------------------------------------
+
+    const QUESTIONS: &str =
+        r#"{"q1":{"method":"elicitation/create","params":{"message":"Which account?"}}}"#;
+
+    fn gate_that_saw_a_task_question() -> Gate {
+        let gate = gate_with("");
+        let result =
+            format!(r#"{{"taskId":"t-1","status":"input_required","inputRequests":{QUESTIONS}}}"#);
+        gate.questions
+            .note_result(Some("inbox-triage"), "tasks/get", result.as_bytes());
+        gate
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_task_carries_the_question_of_that_task() {
+        let gate = gate_that_saw_a_task_question();
+        let answers = r#"{"taskId":"t-1","inputResponses":{"q1":{"action":"accept"}}}"#;
+        let (task, id) = hold(&gate, post(&request("tasks/update", answers))).await;
+        assert_eq!(
+            gate.queue.get(id).unwrap().call.question.as_deref(),
+            Some(QUESTIONS)
+        );
+        // The question changes nothing about the decision.
+        gate.queue.decide(id, Decision::Approve).unwrap();
+        assert!(is_ok(&task.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn without_a_match_a_message_has_no_question() {
+        let gate = gate_that_saw_a_task_question();
+        let other_task = request("tasks/update", r#"{"taskId":"t-2"}"#);
+        let no_task = request("tasks/update", r#"{"inputResponses":{}}"#);
+        let task_is_number = request("tasks/update", r#"{"taskId":1}"#);
+        // Only an answer to a task has a question.
+        let cancel = request("tasks/cancel", r#"{"taskId":"t-1"}"#);
+        for body in [other_task, no_task, task_is_number, cancel] {
+            let (_task, id) = hold(&gate, post(&body)).await;
+            assert_eq!(gate.queue.get(id).unwrap().call.question, None, "{body}");
+        }
+        // Another agent.
+        let update = request("tasks/update", r#"{"taskId":"t-1"}"#);
+        let other_agent = check_with(
+            "POST",
+            headers(&[]),
+            update.as_bytes(),
+            Some("research-bot"),
+        );
+        let (_task, id) = hold(&gate, other_agent).await;
+        assert_eq!(gate.queue.get(id).unwrap().call.question, None);
+    }
+
+    #[tokio::test]
+    async fn a_denied_answer_to_a_task_keeps_the_question_on_record() {
+        let gate = gate_that_saw_a_task_question();
+        let deny = Policy::parse("[defaults]\n\"tasks/update\" = \"deny\"").unwrap();
+        let gate = Gate::new(gate.queue.clone(), Arc::new(deny), gate.questions.clone());
+        let update = request("tasks/update", r#"{"taskId":"t-1"}"#);
+        run(&gate, post(&update)).await;
+        let recorded = gate.queue.recent(1).remove(0);
+        assert!(matches!(recorded.status, Status::Denied { .. }));
+        assert_eq!(recorded.call.question.as_deref(), Some(QUESTIONS));
     }
 
     // ---- Extras -------------------------------------------------------------

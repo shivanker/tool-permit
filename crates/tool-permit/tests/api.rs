@@ -94,6 +94,7 @@ fn call(tool: &str) -> Call {
     Call {
         agent: Some("inbox-triage".into()),
         server: Some("gmail".into()),
+        question: None,
         action: Action::CallTool {
             name: tool.into(),
             arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
@@ -311,6 +312,7 @@ async fn action_of_call_with(server: &Server, arguments: &str) -> Value {
     let call = Call {
         agent: Some("inbox-triage".into()),
         server: Some("gmail".into()),
+        question: None,
         action: Action::CallTool {
             name: "set_flags".into(),
             // Read the text as the hook does, so a number is read as it is.
@@ -389,6 +391,7 @@ async fn a_prompt_and_a_retry_show_every_field_as_text() {
         let call = Call {
             agent: Some("inbox-triage".into()),
             server: Some("gmail".into()),
+            question: None,
             action,
             correlation: None,
         };
@@ -434,6 +437,28 @@ async fn a_prompt_and_a_retry_show_every_field_as_text() {
 }
 
 #[tokio::test]
+async fn a_request_shows_what_the_tool_server_asked() {
+    let server = Server::start().await;
+    let question =
+        r#"{"q1":{"method":"elicitation/create","params":{"message":"Which <b>account</b>?"}}}"#;
+    let asked = Call {
+        question: Some(question.into()),
+        ..call("send_email")
+    };
+    let rule = r#"defaults."tools/call" = "allow""#;
+    let with = server.queue.record_decided(asked, Decision::Approve, rule);
+    let without = server
+        .queue
+        .record_decided(call("send_email"), Decision::Approve, rule);
+
+    // The question is text, exactly as the tool server sent it.
+    let shown = server.get(&format!("/api/requests/{with}")).send().await;
+    assert_eq!(json(shown.unwrap()).await["question"], question);
+    let shown = server.get(&format!("/api/requests/{without}")).send().await;
+    assert_eq!(json(shown.unwrap()).await["question"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_message_request_shows_its_method_params_and_extras() {
     let server = Server::start().await;
     let deny = Decision::Deny {
@@ -442,6 +467,7 @@ async fn a_message_request_shows_its_method_params_and_extras() {
     let call = Call {
         agent: Some("inbox-triage".into()),
         server: None,
+        question: None,
         action: Action::Message {
             method: "tasks/update".into(),
             params: Some(r#"{"taskId": "t-1"}"#.into()),

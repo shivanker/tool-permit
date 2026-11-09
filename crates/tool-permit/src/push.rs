@@ -399,6 +399,7 @@ mod tests {
             call: Call {
                 agent: Some("inbox-triage".into()),
                 server: Some("gmail".into()),
+                question: None,
                 action: Action::CallTool {
                     name: "send_email".into(),
                     arguments: json!({"to": "billing@example.com"}),

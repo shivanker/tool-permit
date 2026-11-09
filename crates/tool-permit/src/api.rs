@@ -417,6 +417,9 @@ struct RequestView {
     reason: Option<String>,
     /// The rule of the policy that decided the request, if no owner did.
     rule: Option<String>,
+    /// What the tool server asked before the agent sent this call: the JSON
+    /// text of its `inputRequests`, if tool-permit saw it.
+    question: Option<String>,
     created: String,
     finished: Option<String>,
     /// The tool result, after the tool ran.
@@ -508,6 +511,7 @@ impl From<&Request> for RequestView {
             status: request.status.name(),
             reason: request.status.reason().map(str::to_owned),
             rule: request.rule.clone(),
+            question: call.question.clone(),
             created: timestamp(request.created),
             finished: request.finished.map(timestamp),
             // The gateway sends JSON. Keep anything else as a string.

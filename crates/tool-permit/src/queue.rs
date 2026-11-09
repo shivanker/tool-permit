@@ -41,6 +41,10 @@ pub struct Call {
     pub action: Action,
     /// Connects the tool result to this call. See [`Correlation`].
     pub correlation: Option<Correlation>,
+    /// What the tool server asked before the agent sent this call, as the
+    /// JSON text of its `inputRequests`, if tool-permit saw the question (see
+    /// [`crate::questions`]). `None` if nothing matches.
+    pub question: Option<String>,
 }
 
 /// What the call does.
@@ -511,6 +515,7 @@ mod tests {
         Call {
             agent: Some("inbox-triage".into()),
             server: Some("gmail".into()),
+            question: None,
             action: Action::CallTool {
                 name: tool.into(),
                 arguments: json!({"to": "billing@example.com"}),
@@ -761,6 +766,7 @@ mod tests {
         Call {
             agent: Some("inbox-triage".into()),
             server: None,
+            question: None,
             action: Action::Message {
                 method: method.into(),
                 params: Some(r#"{"taskId":"t-1"}"#.into()),

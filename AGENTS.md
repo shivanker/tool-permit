@@ -12,6 +12,7 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
   - `src/web.rs`: serves the web app from `web/dist` (embedded in release builds).
   - `proto/agentgateway/`: unchanged copies of the agentgateway hook protocol (`ext_mcp.proto`) and Envoy's external authorization protocol (`ext_authz.proto`, `shared_envoy.proto`).
   - `src/policy.rs`: the method policy (which MCP messages are allowed, held or denied) and its TOML file.
+  - `src/questions.rs`: a bounded memory of the tool server's questions (`inputRequests`), to show next to the agent's answer.
   - `tests/api.rs`: integration tests of the HTTP API.
   - `tests/agentgateway.rs`: end-to-end tests against the pinned agentgateway.
 - `crates/demo-mail/`: an MCP server with a fake mailbox, for demos and tests.

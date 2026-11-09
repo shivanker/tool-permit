@@ -179,7 +179,21 @@ fn fake_result(method: &str, params: &Value) -> Value {
     });
     let server_info = json!({"name": "fake", "version": "0"});
     let now = "2026-01-01T00:00:00Z";
+    // The questions of a tool server that needs more input. A call, a prompt
+    // request or a resource read that has the marker gets them, with a state
+    // for the retry. So does `tasks/get` for the task `t-input`.
+    let asks = params["name"] == ASK_ME || params["uri"] == ASK_ME_URI;
     match method {
+        "tools/call" | "prompts/get" | "resources/read" if asks => json!({
+            "resultType": "input_required",
+            "inputRequests": ask_questions(),
+            "requestState": format!("state-{method}"),
+        }),
+        "tasks/get" if params["taskId"] == "t-input" => json!({
+            "taskId": "t-input", "status": "input_required", "createdAt": now,
+            "lastUpdatedAt": now, "ttlMs": 1000, "resultType": "complete",
+            "inputRequests": ask_questions(),
+        }),
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-11-25"),
             "capabilities": capabilities,
@@ -207,6 +221,18 @@ fn fake_result(method: &str, params: &Value) -> Value {
         }),
         _ => json!({}),
     }
+}
+
+/// The name (or resource URI) that makes the fake tool server ask a question.
+const ASK_ME: &str = "ask_me";
+const ASK_ME_URI: &str = "mem://ask-me";
+
+/// What the fake tool server asks, as `inputRequests`.
+fn ask_questions() -> Value {
+    json!({"q1": {
+        "method": "elicitation/create",
+        "params": {"message": "Which account should I use?", "requestedSchema": {"type": "object"}},
+    }})
 }
 
 // ---- The test harness ----------------------------------------------------
@@ -1516,4 +1542,164 @@ async fn a_rule_decides_a_call_from_a_real_mcp_client() {
     assert_eq!(h.executed().len(), before);
     let request = h.queue.recent(1).remove(0);
     assert!(matches!(request.status, Status::Denied { .. }));
+}
+
+// ---- The tool server's question ----------------------------------------------
+
+/// The agent's answer to `ask_questions`.
+fn answers() -> Value {
+    json!({"q1": {"action": "accept", "content": {"account": "work"}}})
+}
+
+/// The question on a held request, as JSON.
+fn question_of(request: &Request) -> Option<Value> {
+    let text = request.call.question.as_deref()?;
+    Some(serde_json::from_str(text).expect("the question is JSON"))
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn the_tool_servers_question_is_kept_for_the_agents_answer() {
+    let mut h = Harness::start_recording("question", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let mut other = h.raw(RESEARCH_BOT_KEY);
+    other.handshake().await;
+    for who in [&agent, &other] {
+        let list = rpc(2, "tools/list", json!({})).to_string();
+        let (status, body) = who.post(list, &[]).await;
+        assert!(status.is_success(), "{status} {body}");
+    }
+
+    // A call, a prompt request and a resource read: the tool server asks, the
+    // agent retries with its answers and the state that the tool server gave.
+    let cases = [
+        (
+            "tools/call",
+            json!({"name": ASK_ME, "arguments": {}}),
+            json!({"name": ASK_ME}),
+        ),
+        (
+            "prompts/get",
+            json!({"name": ASK_ME}),
+            json!({"name": ASK_ME}),
+        ),
+        (
+            "resources/read",
+            json!({"uri": ASK_ME_URI}),
+            json!({"uri": ASK_ME_URI}),
+        ),
+    ];
+    for (method, first, retry_fields) in cases {
+        // The first request. The tool server answers with its question.
+        let call = agent.spawn_post(rpc(70, method, first).to_string(), &[]);
+        let request = h.next_pending().await;
+        assert_eq!(
+            request.call.question, None,
+            "{method}: nothing to match yet"
+        );
+        h.queue.decide(request.id, Decision::Approve).unwrap();
+        let (status, body) = answered(call).await;
+        assert!(status.is_success(), "{method}: {status} {body}");
+        assert!(body.contains("inputRequests"), "{method}: {body}");
+
+        // The retry carries the answers and the state.
+        let state = format!("state-{method}");
+        let mut params = retry_fields.clone();
+        params["inputResponses"] = answers();
+        params["requestState"] = json!(state);
+        let retry = agent.spawn_post(rpc(71, method, params).to_string(), &[]);
+        let request = h.next_pending().await;
+        let (stored_responses, stored_state) = match &request.call.action {
+            Action::CallTool {
+                input_responses,
+                request_state,
+                ..
+            }
+            | Action::ReadResource {
+                input_responses,
+                request_state,
+                ..
+            }
+            | Action::GetPrompt {
+                input_responses,
+                request_state,
+                ..
+            } => (input_responses.clone(), request_state.clone()),
+            other => panic!("{method}: expected a call, got {other:?}"),
+        };
+        let answered_with: Value = serde_json::from_str(&stored_responses.unwrap()).unwrap();
+        assert_eq!(answered_with, answers(), "{method}");
+        assert_eq!(stored_state.as_deref(), Some(state.as_str()), "{method}");
+        // The owner sees what the tool server asked.
+        assert_eq!(question_of(&request), Some(ask_questions()), "{method}");
+
+        // The question changes nothing: the owner decides, and the tool
+        // server sees the retry only after the approval.
+        let before = reached(&h.recorder, method);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(reached(&h.recorder, method), before, "{method}");
+        h.queue.decide(request.id, Decision::Approve).unwrap();
+        let (status, body) = answered(retry).await;
+        assert!(status.is_success(), "{method}: {status} {body}");
+        assert_eq!(reached(&h.recorder, method), before + 1, "{method}");
+
+        // Another agent that sends the same state gets no question.
+        let mut params = retry_fields.clone();
+        params["requestState"] = json!(state);
+        let stranger = other.spawn_post(rpc(72, method, params).to_string(), &[]);
+        let request = h.next_pending().await;
+        assert_eq!(request.call.agent.as_deref(), Some("research-bot"));
+        assert_eq!(request.call.question, None, "{method}");
+        h.queue.decide(request.id, Decision::Approve).unwrap();
+        answered(stranger).await;
+
+        // A state that the tool server never gave: only the answer is shown.
+        let mut params = retry_fields;
+        params["requestState"] = json!("made-up-state");
+        let unknown = agent.spawn_post(rpc(73, method, params).to_string(), &[]);
+        let request = h.next_pending().await;
+        assert_eq!(request.call.question, None, "{method}");
+        h.queue.decide(request.id, Decision::Approve).unwrap();
+        answered(unknown).await;
+    }
+
+    // A task: the question is in the result of `tasks/get`, and the agent
+    // answers with `tasks/update`, which the gate holds.
+    let get = rpc(80, "tasks/get", json!({"taskId": "t-input"}));
+    let (status, body) = agent.post(get.to_string(), &[]).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert!(body.contains("input_required"), "{body}");
+
+    let update = rpc(
+        81,
+        "tasks/update",
+        json!({"taskId": "t-input", "inputResponses": answers()}),
+    );
+    let held = agent.spawn_post(update.to_string(), &[]);
+    let request = h.next_pending().await;
+    let Action::Message { method, .. } = &request.call.action else {
+        panic!("expected a message, got {:?}", request.call.action);
+    };
+    assert_eq!(method, "tasks/update");
+    assert_eq!(question_of(&request), Some(ask_questions()));
+    assert_eq!(h.recorder.with_method("tasks/update").len(), 0);
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    let (status, body) = answered(held).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(h.recorder.with_method("tasks/update").len(), 1);
+
+    // Another task, and another agent: no question.
+    let update = rpc(82, "tasks/update", json!({"taskId": "t-other"}));
+    let held = agent.spawn_post(update.to_string(), &[]);
+    let request = h.next_pending().await;
+    assert_eq!(request.call.question, None);
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    answered(held).await;
+    let update = rpc(83, "tasks/update", json!({"taskId": "t-input"}));
+    let held = other.spawn_post(update.to_string(), &[]);
+    let request = h.next_pending().await;
+    assert_eq!(request.call.question, None);
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    answered(held).await;
 }

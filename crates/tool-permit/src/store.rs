@@ -121,8 +121,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO requests
                  (id, created_ms, agent, server, action, session, started,
-                  status, reason, finished_ms, result, rule)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  status, reason, finished_ms, result, rule, question)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET
                  status = excluded.status,
                  reason = excluded.reason,
@@ -140,8 +140,10 @@ impl Store {
         .bind(request.status.reason())
         .bind(request.finished.map(millis))
         .bind(request.result.as_deref())
-        // The rule is set when the request is created, and never changes.
+        // The rule and the question are set when the request is created, and
+        // never change.
         .bind(request.rule.as_deref())
+        .bind(call.question.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -235,6 +237,7 @@ fn from_row(row: &SqliteRow) -> anyhow::Result<Request> {
             action: serde_json::from_str(&action)
                 .with_context(|| format!("request {id} has an unreadable action"))?,
             correlation: started.map(|started| Correlation { session, started }),
+            question: row.try_get("question")?,
         },
         status,
         created: from_millis(row.try_get("created_ms")?),
@@ -269,6 +272,7 @@ mod tests {
         Call {
             agent: Some("inbox-triage".into()),
             server: Some("gmail".into()),
+            question: None,
             action: Action::CallTool {
                 name: tool.into(),
                 arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
@@ -402,10 +406,29 @@ mod tests {
             }
         );
         assert_eq!((call.status, call.rule), (Status::Approved, None));
+        assert_eq!(call.call.question, None);
         let read = store.get(RequestId(2)).await.unwrap().unwrap();
         assert!(matches!(read.call.action, Action::ReadResource { .. }));
         // The history lists them, too.
         assert_eq!(store.recent(10).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_question_survives_the_store() {
+        let store = Store::in_memory().await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+        let question = r#"{"q1":{"method":"elicitation/create"}}"#;
+        let asked = Call {
+            question: Some(question.into()),
+            ..call("send_email")
+        };
+        let with = queue.record_decided(asked, Decision::Approve, "built-in");
+        let without = queue.record_decided(call("search_emails"), Decision::Approve, "built-in");
+
+        let with = saved(&store, with, |_| true).await;
+        assert_eq!(with.call.question.as_deref(), Some(question));
+        let without = saved(&store, without, |_| true).await;
+        assert_eq!(without.call.question, None);
     }
 
     #[tokio::test]
