@@ -3,7 +3,7 @@
 # verifies it against the checksums below. The integration tests use it.
 #
 # To upgrade: change VERSION and the checksums (from the release page), copy
-# the new ext_mcp.proto (see crates/tool-permit/proto/agentgateway/README.md),
+# the new proto files (see crates/tool-permit/proto/agentgateway/README.md),
 # then run the integration tests.
 set -euo pipefail
 

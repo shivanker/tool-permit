@@ -8,7 +8,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(false)
         .compile_with_config(
             config,
-            &["proto/agentgateway/ext_mcp.proto".into()],
+            &[
+                "proto/agentgateway/ext_mcp.proto".into(),
+                "proto/agentgateway/ext_authz.proto".into(),
+            ],
             &["proto/agentgateway".into(), include],
         )?;
     Ok(())

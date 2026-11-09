@@ -9,7 +9,7 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
   - `src/hook.rs`: the agentgateway ExtMcp hook (gRPC).
   - `src/api.rs`, `src/auth.rs`: the HTTP API of the approval app, and the owner token.
   - `src/web.rs`: serves the web app from `web/dist` (embedded in release builds).
-  - `proto/agentgateway/`: an unchanged copy of the agentgateway hook protocol.
+  - `proto/agentgateway/`: unchanged copies of the agentgateway hook protocol (`ext_mcp.proto`) and Envoy's external authorization protocol (`ext_authz.proto`, `shared_envoy.proto`).
   - `src/policy.rs`: the method policy (which MCP messages are allowed, held or denied) and its TOML file.
   - `tests/api.rs`: integration tests of the HTTP API.
   - `tests/agentgateway.rs`: end-to-end tests against the pinned agentgateway.
