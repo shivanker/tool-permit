@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod gate;
 pub mod hook;
 pub mod policy;
 pub mod proto;

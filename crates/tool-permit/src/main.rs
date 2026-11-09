@@ -1,5 +1,6 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -134,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
     // calls, for up to the maximum wait. agentgateway refuses the dropped
     // calls, because its processor fails closed.
     tokio::select! {
-        served = hook::serve(hook_listener, queue.clone()) => served?,
+        served = hook::serve(hook_listener, queue.clone(), Arc::new(policy)) => served?,
         served = api::serve(http_listener, api::router(queue, store, push, owner)) => served?,
         signal = stop_signal() => info!("stopped by {}", signal?),
     }

@@ -2,6 +2,9 @@
 //! before each gated MCP request (`CheckRequest`) and after each result
 //! (`CheckResponse`).
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use prost_types::{Struct, value::Kind};
 use serde::Deserialize;
 use serde_json::Value;
@@ -10,6 +13,8 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response};
 use tracing::warn;
 
+use crate::gate::Gate;
+use crate::policy::Policy;
 use crate::proto::authorization_error::Code;
 use crate::proto::ext_mcp_server::{ExtMcp, ExtMcpServer};
 use crate::proto::{
@@ -33,7 +38,7 @@ pub mod metadata {
     pub const STARTED: &str = "started";
 }
 
-const DO_NOT_RETRY: &str = "Do not retry this call. Ask the user how to continue.";
+pub(crate) const DO_NOT_RETRY: &str = "Do not retry this call. Ask the user how to continue.";
 
 #[derive(Clone)]
 pub struct Hook {
@@ -46,10 +51,16 @@ impl Hook {
     }
 }
 
-/// Serves the hook on `listener`. Returns only on a transport error.
-pub async fn serve(listener: TcpListener, queue: Queue) -> Result<(), tonic::transport::Error> {
+/// Serves the hook and the gate on `listener`. agentgateway calls both on the
+/// one address. Returns only on a transport error.
+pub async fn serve(
+    listener: TcpListener,
+    queue: Queue,
+    policy: Arc<Policy>,
+) -> Result<(), tonic::transport::Error> {
     tonic::transport::Server::builder()
-        .add_service(ExtMcpServer::new(Hook::new(queue)))
+        .add_service(ExtMcpServer::new(Hook::new(queue.clone())))
+        .add_service(Gate::new(queue, policy).into_service())
         .serve_with_incoming(TcpIncoming::from(listener))
         .await
 }
@@ -72,18 +83,9 @@ impl ExtMcp for Hook {
 
         let result = match self.queue.ask(call).await {
             Status::Approved => pass(),
-            Status::Denied { reason } => refuse(Code::PermissionDenied, denied_message(&reason)),
-            Status::Expired => refuse(
+            status => refuse(
                 Code::PermissionDenied,
-                format!(
-                    "Not approved in time: the owner did not decide within {}. {DO_NOT_RETRY}",
-                    humantime::format_duration(self.queue.max_wait())
-                ),
-            ),
-            // `ask` returns only these final states. Fail closed on any other.
-            status @ (Status::Pending | Status::Abandoned) => refuse(
-                Code::PermissionDenied,
-                format!("Not approved (internal status {status:?}). {DO_NOT_RETRY}"),
+                not_approved_message(&status, self.queue.max_wait()),
             ),
         };
         Ok(Response::new(result))
@@ -166,6 +168,21 @@ fn string_field(metadata: Option<&Struct>, key: &str) -> Option<String> {
     match metadata?.fields.get(key)?.kind.as_ref()? {
         Kind::StringValue(value) if !value.is_empty() => Some(value.clone()),
         _ => None,
+    }
+}
+
+/// What the agent reads when its call is not approved: the owner's reason
+/// for a denial, or why nothing was decided.
+pub(crate) fn not_approved_message(status: &Status, max_wait: Duration) -> String {
+    match status {
+        Status::Denied { reason } => denied_message(reason),
+        Status::Expired => format!(
+            "Not approved in time: the owner did not decide within {}. {DO_NOT_RETRY}",
+            humantime::format_duration(max_wait)
+        ),
+        // `ask` returns only the states above and `Approved`. Fail closed on
+        // any other.
+        status => format!("Not approved (internal status {status:?}). {DO_NOT_RETRY}"),
     }
 }
 

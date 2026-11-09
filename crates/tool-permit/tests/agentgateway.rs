@@ -14,6 +14,7 @@
 use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use demo_mail::Executed;
@@ -31,6 +32,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tool_permit::hook;
+use tool_permit::policy::Policy;
 use tool_permit::queue::{Action, Decision, Event, Queue, Request, RequestId, Status};
 
 /// An MCP client connection: the agent in each test.
@@ -80,7 +82,11 @@ impl Harness {
         let events = queue.subscribe();
         let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hook_port = hook_listener.local_addr().unwrap().port();
-        tokio::spawn(hook::serve(hook_listener, queue.clone()));
+        tokio::spawn(hook::serve(
+            hook_listener,
+            queue.clone(),
+            Arc::new(Policy::built_in()),
+        ));
 
         let gateway_port = free_port();
         let config = include_str!("fixtures/agentgateway.yaml")
