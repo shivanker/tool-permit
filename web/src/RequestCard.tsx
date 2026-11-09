@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { api, type Argument, type Status, type ToolRequest } from './api'
-import { ago, dateTime, shownArgument, target } from './format'
+import { api, type Status, type ToolRequest } from './api'
+import { ago, dateTime, fieldsOf, target } from './format'
 import { linkTo } from './router'
 
 const BADGES: Record<Status, string> = {
@@ -68,63 +68,43 @@ function Decided({ request }: { request: ToolRequest }) {
   return request.reason ? <p className="reason">Your reason: {request.reason}</p> : null
 }
 
-/** The arguments as the agent wrote them. Shown as plain text, never as HTML. */
+/** What the agent asks for, as the agent wrote it. Shown as plain text, never as HTML. */
 function Arguments({ request }: { request: ToolRequest }) {
   const action = request.action
-  if (action.kind === 'read_resource') {
+  if (!KNOWN_KINDS.includes(action.kind)) {
+    // The server is newer than this app. Do not hide what it sent.
     return (
-      <dl className="args">
-        <dt>uri</dt>
-        <dd>{action.uri}</dd>
-      </dl>
+      <>
+        <p className="error">
+          This app does not know this kind of request. Check it before you approve.
+        </p>
+        <pre className="args-raw">{JSON.stringify(action, null, 2)}</pre>
+      </>
     )
   }
-  if (action.kind === 'message') {
-    return (
-      <dl className="args">
-        <div className="arg">
-          <dt>message</dt>
-          <dd>{action.method}</dd>
-        </div>
-        {action.params !== null ? (
-          <div className="arg">
-            <dt>params</dt>
-            <dd>{action.params}</dd>
-          </div>
-        ) : null}
-        {action.extras.map((extra) => (
-          <div key={`${extra.place}:${extra.name}`} className="arg">
-            <dt>
-              {extra.place === 'header' ? 'unknown header' : 'unknown _meta'} {extra.name}
-            </dt>
-            <dd>{extra.value}</dd>
-          </div>
-        ))}
-      </dl>
-    )
-  }
-  return <ArgumentList arguments={action.arguments} />
-}
-
-function ArgumentList({ arguments: args }: { arguments: Argument[] }) {
-  if (args.length === 0) return <p className="note">No arguments.</p>
+  const fields = fieldsOf(action)
+  if (fields.length === 0) return <p className="note">No arguments.</p>
   return (
     <dl className="args">
-      {args.map((argument) => {
-        const { label, text, tag } = shownArgument(argument)
-        return (
-          <div key={argument.key} className="arg">
-            <dt>{label}</dt>
-            <dd>
-              {text}
-              {tag ? <span className="kind">{tag}</span> : null}
-            </dd>
-          </div>
-        )
-      })}
+      {fields.map((field, index) => (
+        // Two lines can have the same label (two unknown headers with the same
+        // name cannot, but a label is not a key), so use the position.
+        <div key={index} className="arg">
+          <dt>
+            {field.label}
+            {field.hint ? <small className="hint">{field.hint}</small> : null}
+          </dt>
+          <dd>
+            {field.text}
+            {field.tag ? <span className="kind">{field.tag}</span> : null}
+          </dd>
+        </div>
+      ))}
     </dl>
   )
 }
+
+const KNOWN_KINDS: string[] = ['call_tool', 'read_resource', 'get_prompt', 'message']
 
 function Decision({ request, onChange }: { request: ToolRequest; onChange: () => void }) {
   const [denying, setDenying] = useState(false)

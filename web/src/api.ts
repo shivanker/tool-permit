@@ -27,9 +27,33 @@ export interface Argument {
   text: string
 }
 
+/**
+ * What a call does. `input_responses` and `request_state` are for a call that
+ * retries after the tool server asked for more input: `input_responses` is
+ * the JSON text that the agent sent as its answers, and `request_state` is the
+ * opaque text that the tool server gave. Both are plain text.
+ */
 export type Action =
-  | { kind: 'call_tool'; tool: string; arguments: Argument[] }
-  | { kind: 'read_resource'; uri: string }
+  | {
+      kind: 'call_tool'
+      tool: string
+      arguments: Argument[]
+      input_responses: string | null
+      request_state: string | null
+    }
+  | {
+      kind: 'read_resource'
+      uri: string
+      input_responses: string | null
+      request_state: string | null
+    }
+  | {
+      kind: 'get_prompt'
+      name: string
+      arguments: Argument[]
+      input_responses: string | null
+      request_state: string | null
+    }
   | { kind: 'message'; method: string; params: string | null; extras: Extra[] }
 
 /** A tool call that an agent made, as the API shows it. */

@@ -1,8 +1,8 @@
 // Tests of the pure display logic. Run with `npm test`: Node strips the types.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { Argument } from '../src/api.ts'
-import { shownArgument } from '../src/format.ts'
+import type { Action, Argument, ToolRequest } from '../src/api.ts'
+import { fieldsOf, shownArgument, target } from '../src/format.ts'
 
 function argument(kind: Argument['kind'], text: string): Argument {
   return { key: 'a', kind, text }
@@ -43,4 +43,118 @@ test('an empty string is marked, so it is not mistaken for no value', () => {
 test('arguments that are not an object have no name', () => {
   assert.equal(shownArgument({ key: '', kind: 'array', text: '[1]' }).label, '(all arguments)')
   assert.equal(shownArgument({ key: 'to', kind: 'string', text: 'x' }).label, 'to')
+})
+
+// ---- Every kind of request -------------------------------------------------
+
+function request(action: Action, server: string | null = 'gmail'): ToolRequest {
+  return {
+    id: 1,
+    agent: 'inbox-triage',
+    server,
+    action,
+    session: null,
+    status: 'pending',
+    reason: null,
+    rule: null,
+    created: '2026-11-09T10:00:00.000Z',
+    finished: null,
+    result: null,
+  }
+}
+
+const NO_RETRY = { input_responses: null, request_state: null }
+
+test('the target names what each kind of request does', () => {
+  const tool: Action = { kind: 'call_tool', tool: 'send_email', arguments: [], ...NO_RETRY }
+  const read: Action = { kind: 'read_resource', uri: 'mem://a', ...NO_RETRY }
+  const prompt: Action = { kind: 'get_prompt', name: 'summarize', arguments: [], ...NO_RETRY }
+  const message = (method: string): Action => ({ kind: 'message', method, params: null, extras: [] })
+  assert.equal(target(request(tool)), 'gmail.send_email')
+  assert.equal(target(request(read)), 'gmail.read resource')
+  assert.equal(target(request(prompt)), 'gmail.get prompt summarize')
+  assert.equal(target(request(message('tasks/update'), null)), 'tasks/update')
+  assert.equal(target(request(message(':reply'), null)), 'reply')
+  assert.equal(target(request(message(':stream'), null)), 'open stream')
+  assert.equal(target(request(message(':close-session'), null)), 'close session')
+  assert.equal(target(request(message(':repeat-initialize'), null)), 'initialize again')
+})
+
+test('the target of a kind that the app does not know is that kind', () => {
+  const future = { kind: 'something_new' } as unknown as Action
+  assert.equal(target(request(future)), 'gmail.something_new')
+  assert.deepEqual(fieldsOf(future), [])
+})
+
+test('a retry shows the answers and the state, labelled, as text', () => {
+  const answers = '{ "q": {"action": "accept", "content": {"n": 18446744073709551617}} }'
+  const action: Action = {
+    kind: 'call_tool',
+    tool: 'send',
+    arguments: [{ key: 'to', kind: 'string', text: 'a@example.com' }],
+    input_responses: answers,
+    request_state: '<b>opaque</b>',
+  }
+  const fields = fieldsOf(action)
+  assert.deepEqual(
+    fields.map((field) => field.label),
+    ['to', 'inputResponses', 'requestState'],
+  )
+  // The text goes through as it is: not parsed, and not changed.
+  assert.equal(fields[1].text, answers)
+  assert.equal(fields[2].text, '<b>opaque</b>')
+  assert.ok(fields[1].hint && fields[2].hint)
+})
+
+test('a resource read and a prompt show their retry fields too', () => {
+  const retry = { input_responses: '{"q":{}}', request_state: 's' }
+  const read = fieldsOf({ kind: 'read_resource', uri: 'mem://a', ...retry })
+  assert.deepEqual(
+    read.map((field) => field.label),
+    ['uri', 'inputResponses', 'requestState'],
+  )
+  const prompt = fieldsOf({
+    kind: 'get_prompt',
+    name: 'p',
+    arguments: [{ key: 'topic', kind: 'string', text: 't' }],
+    ...retry,
+  })
+  assert.deepEqual(
+    prompt.map((field) => field.label),
+    ['prompt', 'topic', 'inputResponses', 'requestState'],
+  )
+})
+
+test('a call without arguments or a retry has no lines', () => {
+  const action: Action = { kind: 'call_tool', tool: 'ping', arguments: [], ...NO_RETRY }
+  assert.deepEqual(fieldsOf(action), [])
+})
+
+test('a message shows its method, its raw JSON and its extras, labelled', () => {
+  const action: Action = {
+    kind: 'message',
+    method: 'tasks/update',
+    params: '{"taskId":"t-1"}',
+    extras: [
+      { place: 'header', name: 'x-probe', value: 'hidden' },
+      { place: 'meta', name: 'secret', value: '{"a":1}' },
+    ],
+  }
+  assert.deepEqual(
+    fieldsOf(action).map(({ label, text }) => [label, text]),
+    [
+      ['method', 'tasks/update'],
+      ['params (raw JSON)', '{"taskId":"t-1"}'],
+      ['unknown header x-probe', 'hidden'],
+      ['unknown _meta secret', '{"a":1}'],
+    ],
+  )
+})
+
+test('a reply shows its result or error, and says what it is', () => {
+  const action: Action = { kind: 'message', method: ':reply', params: '{"action":"accept"}', extras: [] }
+  const fields = fieldsOf(action)
+  assert.equal(fields[0].text, ':reply')
+  assert.ok(fields[0].hint?.includes('answers a question'))
+  assert.equal(fields[1].label, 'result or error (raw JSON)')
 })
