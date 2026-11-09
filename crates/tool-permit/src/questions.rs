@@ -58,7 +58,37 @@ struct Key {
     /// The agent that the tool server answered. Another agent can have the
     /// same state or task ID, and must not get this question.
     agent: Option<String>,
+    session: Option<String>,
+    /// The tool server, for a `requestState`. The gate looks up the question
+    /// of a task, and it does not know the tool server.
+    server: Option<String>,
     handle: Handle,
+}
+
+impl Key {
+    fn new(scope: Scope<'_>, handle: Handle) -> Self {
+        let server = match handle {
+            Handle::RequestState(_) => scope.server.map(str::to_owned),
+            Handle::Task(_) => None,
+        };
+        Self {
+            agent: scope.agent.map(str::to_owned),
+            session: scope.session.map(str::to_owned),
+            server,
+            handle,
+        }
+    }
+}
+
+/// Whose question it is. Two tool servers, or two sessions on one tool
+/// server, can use the same `requestState`, and must not get each other's
+/// question.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Scope<'a> {
+    pub agent: Option<&'a str>,
+    /// The MCP session. Clients that use MCP 2026-07-28 or later have none.
+    pub session: Option<&'a str>,
+    pub server: Option<&'a str>,
 }
 
 struct Entry {
@@ -91,28 +121,28 @@ impl Questions {
     }
 
     /// Looks at the result of a request, and remembers the questions in it, if
-    /// there are any. `agent` is the agent that made the request, and `method`
-    /// the method of the request. Only the results of the requests that the
-    /// hook holds, and of `tasks/get`, can have questions.
-    pub fn note_result(&self, agent: Option<&str>, method: &str, result: &[u8]) {
-        self.note_result_at(agent, method, result, Instant::now());
+    /// there are any. `scope` says whose request it was, and `method` is the
+    /// method of the request. Only the results of the requests that the hook
+    /// holds, and of `tasks/get`, can have questions.
+    pub fn note_result(&self, scope: Scope<'_>, method: &str, result: &[u8]) {
+        self.note_result_at(scope, method, result, Instant::now());
     }
 
     /// The question for a call that retries with this `requestState`.
-    pub fn for_state(&self, agent: Option<&str>, state: &str) -> Option<String> {
+    pub fn for_state(&self, scope: Scope<'_>, state: &str) -> Option<String> {
         self.find(
-            agent,
+            scope,
             Handle::RequestState(state.to_owned()),
             Instant::now(),
         )
     }
 
     /// The question for an answer to this task.
-    pub fn for_task(&self, agent: Option<&str>, task_id: &str) -> Option<String> {
-        self.find(agent, Handle::Task(task_id.to_owned()), Instant::now())
+    pub fn for_task(&self, scope: Scope<'_>, task_id: &str) -> Option<String> {
+        self.find(scope, Handle::Task(task_id.to_owned()), Instant::now())
     }
 
-    fn note_result_at(&self, agent: Option<&str>, method: &str, result: &[u8], now: Instant) {
+    fn note_result_at(&self, scope: Scope<'_>, method: &str, result: &[u8], now: Instant) {
         let Ok(answer) = serde_json::from_slice::<Answer>(result) else {
             return;
         };
@@ -133,10 +163,7 @@ impl Questions {
         let Some(handle) = handle else {
             return;
         };
-        let key = Key {
-            agent: agent.map(str::to_owned),
-            handle,
-        };
+        let key = Key::new(scope, handle);
         let entry = Entry {
             question: questions.get().to_owned(),
             stored: now,
@@ -156,11 +183,8 @@ impl Questions {
         entries.insert(key, entry);
     }
 
-    fn find(&self, agent: Option<&str>, handle: Handle, now: Instant) -> Option<String> {
-        let key = Key {
-            agent: agent.map(str::to_owned),
-            handle,
-        };
+    fn find(&self, scope: Scope<'_>, handle: Handle, now: Instant) -> Option<String> {
+        let key = Key::new(scope, handle);
         let entries = self.entries();
         let entry = entries.get(&key)?;
         is_fresh(entry, now).then(|| entry.question.clone())
@@ -181,7 +205,21 @@ fn is_fresh(entry: &Entry, now: Instant) -> bool {
 mod tests {
     use super::*;
 
-    const AGENT: Option<&str> = Some("inbox-triage");
+    const AGENT: Scope<'static> = Scope {
+        agent: Some("inbox-triage"),
+        session: None,
+        server: None,
+    };
+    const OTHER_AGENT: Scope<'static> = Scope {
+        agent: Some("research-bot"),
+        session: None,
+        server: None,
+    };
+    const NO_AGENT: Scope<'static> = Scope {
+        agent: None,
+        session: None,
+        server: None,
+    };
     const QUESTIONS: &str =
         r#"{"q1":{"method":"elicitation/create","params":{"message":"Which account?"}}}"#;
 
@@ -197,6 +235,40 @@ mod tests {
             r#"{{"resultType":"complete","taskId":"{task_id}","status":"input_required","inputRequests":{QUESTIONS}}}"#
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn the_same_state_on_another_server_or_session_is_another_question() {
+        let questions = Questions::new();
+        let here = Scope {
+            server: Some("gmail"),
+            session: Some("s-1"),
+            ..AGENT
+        };
+        questions.note_result(here, "tools/call", &input_required("confirm"));
+        assert!(questions.for_state(here, "confirm").is_some());
+
+        let other_server = Scope {
+            server: Some("calendar"),
+            ..here
+        };
+        assert_eq!(questions.for_state(other_server, "confirm"), None);
+        let other_session = Scope {
+            session: Some("s-2"),
+            ..here
+        };
+        assert_eq!(questions.for_state(other_session, "confirm"), None);
+    }
+
+    #[test]
+    fn a_task_question_does_not_depend_on_the_server() {
+        let questions = Questions::new();
+        let hook_side = Scope {
+            server: Some("gmail"),
+            ..AGENT
+        };
+        questions.note_result(hook_side, "tasks/get", &task_input_required("t"));
+        assert!(questions.for_task(AGENT, "t").is_some());
     }
 
     #[test]
@@ -228,12 +300,12 @@ mod tests {
         let questions = Questions::new();
         questions.note_result(AGENT, "tools/call", &input_required("s"));
         questions.note_result(AGENT, "tasks/get", &task_input_required("t"));
-        assert_eq!(questions.for_state(Some("research-bot"), "s"), None);
-        assert_eq!(questions.for_task(Some("research-bot"), "t"), None);
-        assert_eq!(questions.for_state(None, "s"), None);
+        assert_eq!(questions.for_state(OTHER_AGENT, "s"), None);
+        assert_eq!(questions.for_task(OTHER_AGENT, "t"), None);
+        assert_eq!(questions.for_state(NO_AGENT, "s"), None);
         // An agent with no name has its own, separate, questions.
-        questions.note_result(None, "tools/call", &input_required("n"));
-        assert!(questions.for_state(None, "n").is_some());
+        questions.note_result(NO_AGENT, "tools/call", &input_required("n"));
+        assert!(questions.for_state(NO_AGENT, "n").is_some());
         assert_eq!(questions.for_state(AGENT, "n"), None);
     }
 

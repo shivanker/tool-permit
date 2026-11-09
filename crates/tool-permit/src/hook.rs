@@ -23,7 +23,7 @@ use crate::proto::{
     AuthorizationError, McpRequest, McpRequestResult, McpResponse, McpResponseResult, Pass,
     mcp_request_result, mcp_response_result,
 };
-use crate::questions::Questions;
+use crate::questions::{Questions, Scope};
 use crate::queue::{Action, Call, Correlation, Decision, OverLimit, Queue, Status};
 
 /// The metadata keys that tool-permit reads. The agentgateway config sets
@@ -74,8 +74,12 @@ impl Hook {
         else {
             return None;
         };
-        self.questions
-            .for_state(call.agent.as_deref(), request_state.as_deref()?)
+        let scope = Scope {
+            agent: call.agent.as_deref(),
+            session: call.correlation.as_ref().and_then(|c| c.session.as_deref()),
+            server: call.server.as_deref(),
+        };
+        self.questions.for_state(scope, request_state.as_deref()?)
     }
 }
 
@@ -163,8 +167,14 @@ impl ExtMcp for Hook {
         // Remember a question that the tool server asks, to show it next to
         // the agent's answer. Best effort: it never changes the answer.
         let agent = string_field(response.metadata_context.as_ref(), metadata::AGENT);
+        let session = string_field(response.metadata_context.as_ref(), metadata::SESSION);
+        let scope = Scope {
+            agent: agent.as_deref(),
+            session: session.as_deref(),
+            server: response.service_names.first().map(String::as_str),
+        };
         self.questions
-            .note_result(agent.as_deref(), &response.method, &response.mcp_response);
+            .note_result(scope, &response.method, &response.mcp_response);
         // Only a call that tool-permit holds has a request to add the result
         // to. The gateway also sends the results of other methods, for
         // example `tasks/get`.

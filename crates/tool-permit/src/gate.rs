@@ -67,7 +67,7 @@ use crate::proto::envoy::service::auth::v3::{
 use crate::proto::envoy::service::common::v3::{
     HeaderValue, HeaderValueOption, HttpStatus, Metadata, Status as RpcStatus, StatusCode,
 };
-use crate::questions::Questions;
+use crate::questions::{Questions, Scope};
 use crate::queue::{Action, Call, Decision, Extra, Place, Queue, Status};
 
 /// Where the gateway config puts the values that tool-permit reads. The
@@ -223,10 +223,14 @@ impl Gate {
         let id = incoming.id.clone();
         // The question that the tool server asked before this answer, if
         // tool-permit saw it. Best effort: it never changes the outcome.
-        let question = incoming
-            .task_id
-            .as_deref()
-            .and_then(|task| self.questions.for_task(agent, task));
+        let question = incoming.task_id.as_deref().and_then(|task| {
+            let scope = Scope {
+                agent,
+                session: incoming.session.as_deref(),
+                server: None,
+            };
+            self.questions.for_task(scope, task)
+        });
         match decisive.outcome {
             Outcome::Allow => Reply::Allow,
             Outcome::Deny => {
@@ -1147,8 +1151,13 @@ mod tests {
         let gate = gate_with("");
         let result =
             format!(r#"{{"taskId":"t-1","status":"input_required","inputRequests":{QUESTIONS}}}"#);
+        let scope = Scope {
+            agent: Some("inbox-triage"),
+            session: Some("session-1"),
+            server: None,
+        };
         gate.questions
-            .note_result(Some("inbox-triage"), "tasks/get", result.as_bytes());
+            .note_result(scope, "tasks/get", result.as_bytes());
         gate
     }
 
