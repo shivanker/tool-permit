@@ -47,6 +47,15 @@ scripts/e2e.sh                              # needs Docker: builds the image, te
 
 `cargo test` without `--include-ignored` skips the agentgateway tests, because they need the agentgateway binary. Plain `cargo test` never runs `crates/e2e`; `scripts/e2e.sh` runs it.
 
+## Security scope
+
+tool-permit defends against these:
+
+- An agent, even a prompt-injected one with a valid key, getting a tool server to do anything the owner did not approve.
+- Credentials (the owner token, the session cookie, tool credentials) leaking to agents or to third parties.
+
+A compromised or malicious tool server is out of scope. It holds its own credentials and can use them directly, so no gate helps. Do not add isolation between tool servers as a security fix. Still treat it as a bug if tool-permit or the gateway hands a tool server a secret that is not its own.
+
 ## Rules
 
 - Write tests with each component. Put unit tests next to the code. Put tests that need agentgateway in `crates/tool-permit/tests/`.
