@@ -1,0 +1,148 @@
+# Should you trust tool-permit?
+
+This page is for someone who wants to decide without reading the code. It says what tool-permit defends against, how a message gets through it, which guarantees have a test behind them, what you have to trust anyway, and which limits were left as they are. The design is in [architecture.md](architecture.md), and the setup in [deploy.md](deploy.md).
+
+## Scope
+
+tool-permit defends against these:
+
+- An agent, even a prompt-injected one with a valid key, getting a tool server to do anything the owner did not approve.
+- Credentials (the owner token, the session cookie, tool credentials) leaking to agents or to third parties.
+
+A compromised or malicious tool server is out of scope. It holds its own credentials and can use them directly, so no gate helps. tool-permit still must not hand a tool server a secret that is not its own.
+
+## The two machines
+
+Agents run on one machine, and everything that approves their calls runs on another. The agent machine holds only agent keys. The gateway host holds the owner token, the hashes of the agent keys, the credentials of the tool servers, and the history. The phone holds a session cookie.
+
+```mermaid
+flowchart LR
+  subgraph AM["Agent machine"]
+    A["Agents<br>(agent keys)"]
+  end
+  subgraph GH["Gateway host"]
+    G["agentgateway<br>(key hashes, tool credentials)"]
+    T["tool-permit<br>(owner token, history)"]
+    S["Tool servers"]
+  end
+  P["Phone<br>(session cookie)"]
+  A -- "MCP over HTTPS, with a key" --> G
+  G -- "gRPC: gate and hook" --> T
+  G --> S
+  P -- "HTTPS on the tailnet" --> T
+```
+
+The agent machine can reach only agentgateway's port. With Tailscale tags that is a rule the admin console tests; without them it is a list of checks on the gateway host ([deploy.md, step 7](deploy.md#7-keep-the-agents-out-of-the-gateway-host)).
+
+## The life of one message
+
+Every HTTP request from an agent goes through the key check, then the gate. The gate reads the message strictly and asks the policy what to do: `allow` passes it, `ask` holds it until the owner decides, `deny` refuses it. A tool call, a resource read or a prompt request then also goes through the hook, which holds it with its full arguments, and records its result. The diagram shows a tool call that the owner approves twice: once at the gate, because it carries a header that tool-permit does not know, and once at the hook. A call without extras passes the gate without a card.
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant G as agentgateway
+  participant T as tool-permit
+  participant O as Owner
+  participant S as Tool server
+  A->>G: tools/call, with the key
+  G->>G: key check
+  G->>T: gate: the whole request
+  T->>O: card (only for an extra)
+  O-->>T: approve
+  T-->>G: OK
+  G->>T: hook: the call
+  T->>O: card
+  O-->>T: approve
+  T-->>G: pass
+  G->>S: the call
+  S-->>G: result
+  G->>T: hook: the result
+  G-->>A: result
+```
+
+A denial at either step gives the agent an error with the owner's reason and the words "Do not retry this call. Ask the user how to continue." If tool-permit is down or does not answer, agentgateway refuses the request.
+
+## Where each credential lives
+
+```mermaid
+flowchart LR
+  subgraph AM["Agent machine"]
+    K["Agent key"]
+  end
+  subgraph GH["Gateway host"]
+    H["Agent key hashes"]
+    O["Owner token"]
+    C["Tool credentials"]
+    D["History (plaintext)"]
+  end
+  subgraph PH["Phone"]
+    S["Session cookie"]
+  end
+```
+
+| Credential | Lives on | Who can see it |
+|---|---|---|
+| Agent key | The agent machine, in the agent's config. The gateway host keeps only a SHA-256 hash in `agentgateway/config.yaml`, and the plaintext in `secrets.env`. | Every agent on that machine. The gate receives it in a gRPC header on each request and drops it before it reads anything else; it is never stored or logged. |
+| Owner token | `.env` and `secrets.env` in the deployment folder, and the environment of the tool-permit container. | Whoever can read the deployment folder or exec into the container. Agents never. |
+| Session cookie | The browser profile of each device that signed in. `HttpOnly`, `Secure`, `SameSite=Strict`, a year long. | That browser. Every session is derived from the owner token, so rotating the token ends all of them. |
+| Tool credentials | `agentgateway/config.yaml`, or wherever a tool server keeps them. | agentgateway and the tool server. Agents see only tool names and results. |
+| History | The SQLite database in the `data` volume: every request, decision and result, in plaintext. | Whoever can read the volume or a backup of it. |
+
+## Guarantees, and what proves them
+
+Each row names the test that checks it. The tests in `crates/tool-permit/tests/agentgateway.rs` run against the pinned agentgateway with a tool server that records every message it receives; the ones in `crates/e2e/tests/compose.rs` run against the docker compose stack. The rest are unit tests next to the code.
+
+| Guarantee | Test |
+|---|---|
+| A tool call reaches the tool server only after the owner approves it, and its result is recorded. | `an_approved_call_runs_and_its_result_is_recorded` (agentgateway and compose) |
+| A denied tool call never reaches the tool server, and the agent gets the reason. | `a_denied_call_never_reaches_the_tool`, `a_denied_call_gives_the_agent_the_reason` (compose) |
+| Every other message that the policy holds (`tasks/update`, a reply, a custom notification, and so on) waits, and reaches the tool server only after approval, or never after a denial. | `held_messages_wait_and_reach_the_tool_server_only_after_approval`, `a_denied_message_never_reaches_the_tool_server` |
+| The handshake and the lists pass without a card. | `the_handshake_and_lists_create_no_request` |
+| A message that cannot be read never reaches the tool server: a batch, a repeated key, an extra top-level key, an unknown request method, a body over 2 MiB. | `messages_that_cannot_be_read_never_reach_the_tool_server`, `a_body_over_the_limit_never_reaches_the_tool_server`, `a_repeated_key_is_found_at_any_depth` |
+| An unknown header, an unknown `_meta` key and a second `initialize` each make a card. | `an_unknown_header_an_unknown_meta_key_and_a_second_initialize_each_create_a_request` |
+| A tool call with an unknown header needs two approvals, and the tool server sees it only after the second. | `a_tool_call_with_an_unknown_header_needs_two_approvals` |
+| With tool-permit down, or stopped mid-way, nothing reaches the tool server. | `with_tool_permit_down_nothing_reaches_the_tool_server`, `when_tool_permit_stops_nothing_more_reaches_the_tool_server` |
+| A call that nobody decides is denied after the maximum wait. | `an_unanswered_call_expires`, `no_decision_expires_after_the_maximum_wait` |
+| When the agent disconnects, the held request is marked abandoned. An approval after that runs nothing. | `a_held_call_is_abandoned_when_the_agent_disconnects`, `a_held_message_is_abandoned_when_the_agent_disconnects` |
+| A request without a valid agent key never reaches tool-permit. | `an_unknown_api_key_never_reaches_tool_permit` |
+| The agent's name on the card comes from its key, not from anything the agent sends. | `the_agent_name_comes_from_its_api_key` |
+| The agent's key is dropped before the gate looks at the headers, and is never stored. | `the_api_key_is_dropped_before_the_headers_are_checked`, `the_api_key_is_never_stored` |
+| The approval API needs the owner's session; a request without it gets 401. | `the_api_needs_the_owner`, `signing_in_sets_a_session_cookie` |
+| The policy file can allow, hold or deny each kind of message, for all agents or for one. A file with a mistake stops tool-permit at startup. | `a_policy_file_changes_a_row_for_one_agent`, `a_policy_file_allows_asks_or_denies_each_hook_method_per_agent`, `a_policy_file_with_a_mistake_stops_startup`, `a_missing_policy_file_stops_startup` |
+| The built-in rules are the ones in [deploy.md](deploy.md#the-method-policy). | `the_built_in_rules_match_the_design` |
+| A call with a field that the hook does not know is refused, so the card shows everything the tool server would get. | `a_field_that_the_hook_does_not_know_is_refused`, `a_method_that_the_hook_does_not_model_is_refused` |
+| The card shows each argument with its type and exact text, so `"false"` and `false` differ and a 64-bit integer is exact. | `a_string_and_the_value_it_spells_look_different_in_the_api`, `a_big_number_is_shown_exactly`, `numbers_in_arguments_are_read_exactly` |
+| The owner sees the tool server's question next to the agent's answer, where tool-permit saw the question. The question never changes the decision. | `the_tool_servers_question_is_kept_for_the_agents_answer` |
+| An agent over its limits is refused, and other agents are not. | `an_agent_over_its_rate_limit_is_refused_and_others_are_not`, `an_agent_can_have_only_so_many_pending_requests`, `an_agent_over_its_budget_waits_for_more` |
+| A cookie sent by an agent is shown as an unknown header, with its value hidden. | `a_cookie_is_an_unknown_header_and_its_value_is_not_stored` |
+| Logs never carry tool arguments, only their size. | Checked by hand: `Action::summary` in `queue.rs`. |
+| The agent machine cannot reach the approval app or SSH. | Not a test. [deploy.md, step 7](deploy.md#7-keep-the-agents-out-of-the-gateway-host) has the checks to run on each agent machine. |
+
+## What you must trust
+
+- **agentgateway**, pinned at v1.6.0 by digest in `deploy/compose.yaml`. It checks the keys, calls the gate and the hook, and forwards exactly the request it held. If it has a way to reach a tool server without calling the gate, tool-permit does not see it. The end-to-end tests check the pinned version, not the next one.
+- **tool-permit** itself, and its dependencies. It decides on each message. A bug that answers OK by mistake lets a message through.
+- **The gateway host.** Whoever has root on it has the owner token, the tool credentials and the history, and can edit the policy and the gateway config.
+- **Tailscale**, for the HTTPS between the phone and the app, between the agents and the gateway, and for the boundary between the two machines when you use tags.
+
+## Limits chosen not to fix
+
+These are known, and left as they are. Each has a reason.
+
+- **Sessions are not bound to keys.** An agent that knows another agent's MCP session ID can open its event stream (`:stream`) or close its session (`:close-session`), both of which are allowed by default. It cannot make calls as that agent: a call is labelled by the key that sent it. Session IDs are random, and can appear in agentgateway's logs on the gateway host.
+- **Backups and the SQLite history are plaintext.** They hold every argument and every result. Keep them where you keep `secrets.env`.
+- **The gRPC port of the gate and the hook (7301) is unauthenticated on the compose network.** Anything on that network can answer as agentgateway. It is not published outside Docker.
+- **The limits on new requests slow a flood but do not stop one.** Each agent can have 50 pending requests, and a budget of 120 new requests that refills at 2 a second. A flood still means cards on your phone.
+- **Known `_meta` keys and known headers carry free text to the tool server without a card.** The known `_meta` keys are `progressToken`, `traceparent`, `tracestate`, `baggage`, `io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientInfo`, `io.modelcontextprotocol/clientCapabilities`, and the bookkeeping keys of Claude Code (`claudecode/toolUseId`) and Codex (`callId`, `itemId`, `sessionId`, `threadId`, `windowId`, `x-codex-turn-metadata`). The known headers are the ones an MCP client, a proxy, `tailscale serve` or a browser sends; `KNOWN_META` and `KNOWN_HEADERS` in `crates/tool-permit/src/gate.rs` have the full lists. Allowed messages carry text too: the `reason` of `notifications/cancelled`, and `clientInfo` in `initialize`.
+- **`tasks/get` is allowed by default**, because clients poll it, and every task starts from a call the owner approved. Its result can hold the tool server's questions, which tool-permit remembers to show with the agent's answer.
+- **A call with an unknown header or `_meta` key needs two approvals**, one at the gate and one at the hook. The gate holds the whole request; the hook sees only the call.
+- **Integers above the 64-bit range, and decimals with more digits than a double holds, show as the nearest double** in the top-level arguments on the card. Integers that fit in 64 bits are exact.
+- **The agent's key reaches the gate** in the gRPC headers of every check, because agentgateway sends all the request headers. The gate drops it before anything reads it.
+- **The clients' built-in tools are not gated.** Only MCP calls through the gateway are. What Claude Code or Codex can do with the shell and the files of the agent machine, they can do without asking.
+- **A compromised tool server is out of scope**, as above.
+- **Multi-round tool calls may not complete for real clients.** When a tool server needs more input, it answers with `resultType: "input_required"` and its questions. In the end-to-end tests with a fake tool server, agentgateway 1.6.0 was seen to drop the `resultType` field from a `tools/call` result, and the tests check for the questions rather than for it. This is not verified against a real tool server, and no real client was seen to use the feature.
+
+## Real clients
+
+On 2026-11-09, Claude Code 2.1.316 and Codex 0.167.0 connected to a local stack on one machine, and each ran a tool call through it with one approval. Before that check, each client's bookkeeping `_meta` keys made a second card on every call; those keys are on the known list now. The headers and `_meta` keys the two clients send are the ones in `gate.rs`. A new client version can add one, and that shows as an extra card until it is added.
