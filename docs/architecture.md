@@ -56,7 +56,7 @@ A call that the gate holds for an extra and that the hook then holds for its met
 
 ### Limits on new requests
 
-`Queue::admit` caps each agent at 50 pending requests, and gives each agent a budget of 120 new requests that refills at 2 a second. Over a limit, the gate and the hook refuse the message without recording it. The gateway has its own `localRateLimit` with the same numbers, but it applies it after the gate, so it cannot stop a flood of messages that the gate holds or records. The limits are in the queue because the queue is what a flood fills: each pending request is a notification on the owner's phone, and each recorded request is a row in the history.
+`Queue::admit` caps each agent at about 50 pending requests, and gives each agent a budget of 120 new requests that refills at 2 a second. Over a limit, the gate and the hook refuse the message without recording it. The gateway has its own `localRateLimit` with the same numbers, but it applies it after the gate, so it cannot stop a flood of messages that the gate holds or records. The limits are in the queue because the queue is what a flood fills: each pending request is a notification on the owner's phone, and each recorded request is a row in the history.
 
 ## Life of a call
 
