@@ -63,6 +63,8 @@ case "$AGENT" in
     echo "Claude Code uses tool-permit at $URL. New sessions get its tools."
     ;;
   codex)
+    # The file holds the key, so new files are readable by this user only.
+    umask 077
     config="${CODEX_HOME:-$HOME/.codex}/config.toml"
     mkdir -p "$(dirname "$config")"
     touch "$config"
