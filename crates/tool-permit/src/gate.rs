@@ -118,7 +118,7 @@ const LOG_LEVEL_META: &str = "io.modelcontextprotocol/logLevel";
 /// header such as `x-forwarded-user` or `tailscale-user-login`, so an agent
 /// that sends one must not get it through unseen. `cookie` is not on the list
 /// either.
-const KNOWN_HEADERS: [&str; 25] = [
+const KNOWN_HEADERS: [&str; 29] = [
     "authorization",
     "host",
     "content-type",
@@ -146,11 +146,12 @@ const KNOWN_HEADERS: [&str; 25] = [
     "tailscale-user-name",
     "tailscale-user-profile-pic",
     "tailscale-headers-info",
+    // Added by browsers and by Node's fetch.
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "sec-fetch-user",
 ];
-
-/// Groups of known headers, by prefix. Browsers add `sec-fetch-*`. They say
-/// how a page made the request, and no tool server takes an identity from them.
-const KNOWN_HEADER_PREFIXES: [&str; 1] = ["sec-fetch-"];
 
 /// Headers that can hold a credential. If one of them is an extra, the owner
 /// sees its name but not its value.
@@ -499,11 +500,7 @@ fn unknown_headers(headers: &BTreeMap<String, String>) -> Vec<Extra> {
 }
 
 fn is_known_header(name: &str) -> bool {
-    name.starts_with(':')
-        || KNOWN_HEADERS.contains(&name)
-        || KNOWN_HEADER_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+    name.starts_with(':') || KNOWN_HEADERS.contains(&name)
 }
 
 /// The top-level keys of a JSON-RPC message.
@@ -1291,6 +1288,7 @@ mod tests {
             ("tailscale-user-login-2", "someone"),
             ("tailscale-", "empty name"),
             ("x-forwarded-for-user", "admin"),
+            ("sec-fetch-foo", "1"),
         ];
         for (name, value) in headers {
             let gate = gate_with("");
