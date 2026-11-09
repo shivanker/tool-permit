@@ -1030,6 +1030,9 @@ mod tests {
                 method: "tasks/update".into(),
                 params: Some(params.into()),
                 extras: vec![],
+                id: Some("7".into()),
+                part: None,
+                session: Some("session-1".into()),
             }
         );
         assert!(!task.is_finished());

@@ -476,6 +476,9 @@ async fn a_message_request_shows_its_method_params_and_extras() {
                 name: "x-extra".into(),
                 value: "value".into(),
             }],
+            id: None,
+            part: None,
+            session: None,
         },
         correlation: None,
     };
@@ -491,6 +494,8 @@ async fn a_message_request_shows_its_method_params_and_extras() {
             "method": "tasks/update",
             "params": r#"{"taskId": "t-1"}"#,
             "extras": [{"place": "header", "name": "x-extra", "value": "value"}],
+            "id": null,
+            "part": null,
         })
     );
     assert_eq!(shown["status"], "denied");
