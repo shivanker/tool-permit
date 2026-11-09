@@ -234,7 +234,8 @@ dd {
 
 .arg {
   display: grid;
-  grid-template-columns: minmax(70px, max-content) 1fr;
+  /* A long label wraps, and never pushes the value out of the card. */
+  grid-template-columns: minmax(70px, 40%) minmax(0, 1fr);
   border-bottom: 1px solid var(--line);
 }
 
@@ -247,6 +248,7 @@ dd {
   color: var(--muted);
   background: var(--soft);
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .args dd {

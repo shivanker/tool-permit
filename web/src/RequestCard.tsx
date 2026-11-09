@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { api, type Status, type ToolRequest } from './api'
-import { ago, dateTime, fieldsOf, target } from './format'
+import { ago, dateTime, fieldsOf, reveal, target } from './format'
 import { linkTo } from './router'
 
 const BADGES: Record<Status, string> = {
@@ -78,7 +78,7 @@ function Question({ text }: { text: string }) {
   return (
     <section className="question">
       <h3>The tool server asked</h3>
-      <pre className="args-raw">{text}</pre>
+      <pre className="args-raw">{reveal(text)}</pre>
     </section>
   )
 }

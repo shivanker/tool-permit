@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Action, Argument, ToolRequest } from '../src/api.ts'
-import { fieldsOf, shownArgument, target } from '../src/format.ts'
+import { fieldsOf, reveal, shownArgument, target } from '../src/format.ts'
 
 function argument(kind: Argument['kind'], text: string): Argument {
   return { key: 'a', kind, text }
@@ -41,7 +41,8 @@ test('an empty string is marked, so it is not mistaken for no value', () => {
 })
 
 test('arguments that are not an object have no name', () => {
-  assert.equal(shownArgument({ key: '', kind: 'array', text: '[1]' }).label, '(all arguments)')
+  assert.equal(shownArgument({ key: null, kind: 'array', text: '[1]' }).label, '(all arguments)')
+  assert.equal(shownArgument({ key: '', kind: 'string', text: 'x' }).label, '(empty name)')
   assert.equal(shownArgument({ key: 'to', kind: 'string', text: 'x' }).label, 'to')
 })
 
@@ -176,4 +177,26 @@ test('a reply shows its result or error, and says what it is', () => {
   assert.equal(fields[1].label, 'JSON-RPC id')
   assert.equal(fields[1].text, '5')
   assert.equal(fields[2].label, 'error (raw JSON)')
+})
+
+test('characters that cannot be seen are shown as their code points', () => {
+  assert.equal(reveal('pay\u200bpal'), 'pay⟦U+200B⟧pal')
+  assert.equal(reveal('a\u202eb'), 'a⟦U+202E⟧b')
+  assert.equal(reveal('\u{e0041}'), '⟦U+E0041⟧')
+  assert.equal(reveal('tag\ufe0f'), 'tag⟦U+FE0F⟧')
+  assert.equal(reveal('line one\nline\ttwo'), 'line one\nline\ttwo')
+  assert.equal(reveal('plain text, with ünïcode'), 'plain text, with ünïcode')
+})
+
+test('fields and names show invisible characters', () => {
+  const action: Action = {
+    kind: 'call_tool',
+    tool: 'send\u200b_email',
+    arguments: [{ key: 'to\u200b', kind: 'string', text: 'a\u202eb' }],
+    ...NO_RETRY,
+  }
+  const [field] = fieldsOf(action)
+  assert.equal(field.label, 'to⟦U+200B⟧')
+  assert.equal(field.text, 'a⟦U+202E⟧b')
+  assert.equal(target(request(action, null)), 'send⟦U+200B⟧_email')
 })

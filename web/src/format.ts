@@ -10,14 +10,34 @@ const SPECIAL_KEYS: Record<string, { name: string; hint: string }> = {
   ':reply': { name: 'reply', hint: 'the agent answers a question of the tool server' },
   ':repeat-initialize': {
     name: 'initialize again',
-    hint: 'the agent starts a session on a session that is already open',
+    hint: 'the agent restarts a session that is already open. If you approve, calls still waiting in this session run on the new connection',
   },
 }
 
 /** What the request does, for example `gmail.send_email`. */
 export function target(request: ToolRequest): string {
-  const name = actionName(request.action)
+  const name = reveal(actionName(request.action))
   return request.server ? `${request.server}.${name}` : name
+}
+
+// Characters that show as nothing or that reorder the text around them:
+// control and format characters (zero-width, bidirectional, tag characters),
+// line separators, and characters that look like blank space or change the
+// character before them without showing.
+const INVISIBLE =
+  /[\p{Cc}\p{Cf}\p{Variation_Selector}\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028\u2029\u2800\u3164\uffa0]/gu
+
+/**
+ * Shows the characters that the owner could not otherwise see, as their code
+ * points. Two values that differ only by such a character must not look the
+ * same, and bidirectional controls must not reorder what the owner reads.
+ */
+export function reveal(text: string): string {
+  return text.replace(INVISIBLE, (char) => {
+    if (char === '\n' || char === '\t') return char
+    const code = char.codePointAt(0)?.toString(16).toUpperCase().padStart(4, '0')
+    return `⟦U+${code}⟧`
+  })
 }
 
 function actionName(action: Action): string {
@@ -86,7 +106,8 @@ export interface Field {
  * agent can send.
  */
 export function shownArgument(argument: Argument): Field {
-  const label = argument.key === '' ? '(all arguments)' : argument.key
+  const label =
+    argument.key === null ? '(all arguments)' : argument.key === '' ? '(empty name)' : argument.key
   if (argument.kind === 'string') {
     // An empty string has no text to see.
     return { label, text: argument.text, tag: argument.text === '' ? 'empty string' : null }
@@ -104,6 +125,14 @@ function plain(label: string, text: string, hint?: string): Field {
  * that tool-permit does not know. All of it is text, shown as text.
  */
 export function fieldsOf(action: Action): Field[] {
+  return rawFieldsOf(action).map((field) => ({
+    ...field,
+    label: reveal(field.label),
+    text: reveal(field.text),
+  }))
+}
+
+function rawFieldsOf(action: Action): Field[] {
   switch (action.kind) {
     case 'call_tool':
       return [...action.arguments.map(shownArgument), ...retryFields(action)]

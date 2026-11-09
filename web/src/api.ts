@@ -22,7 +22,8 @@ export type ArgumentKind = 'string' | 'number' | 'boolean' | 'null' | 'array' | 
  * only an old request has.
  */
 export interface Argument {
-  key: string
+  /** The name of the argument. Null if the arguments are not an object. */
+  key: string | null
   kind: ArgumentKind
   text: string
 }
