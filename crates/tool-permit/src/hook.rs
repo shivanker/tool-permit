@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use tokio::net::TcpListener;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::gate::Gate;
 use crate::policy::{HOOK_METHODS, Outcome, Policy};
@@ -113,10 +113,9 @@ impl ExtMcp for Hook {
                 call
             }
             Err(reason) => {
-                // The reason can repeat what the agent sent, so only the
-                // debug log has it.
+                // The reason can repeat what the agent sent, so it is not
+                // logged.
                 warn!(method = %request.method, "refused a call that tool-permit cannot read");
-                debug!(method = %request.method, %reason, "why the call cannot be read");
                 return Ok(Response::new(refuse(Code::Invalid, reason)));
             }
         };
