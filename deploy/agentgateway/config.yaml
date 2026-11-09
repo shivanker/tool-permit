@@ -32,6 +32,25 @@ mcp:
           name: authorization
           prefix: 'Bearer '
       keys: [] # AGENT KEYS
+    # Every HTTP request goes to the gate in tool-permit, after the key
+    # check. The gate reads the message, and holds it until the owner
+    # approves it, if its policy says so. If tool-permit does not answer, the
+    # request fails.
+    extAuthz:
+      host: tool-permit:7301
+      failureMode: deny
+      protocol:
+        grpc:
+          metadata:
+            tool-permit: '{"agent": apiKey.agent}'
+      includeRequestBody:
+        # agentgateway's own limit for an MCP request body is 2 MiB.
+        maxRequestBytes: 2097152
+        packAsBytes: true
+      policies:
+        http:
+          # Must be a little longer than the tool-permit maximum wait.
+          requestTimeout: 12h5m
     # Each tool call and resource read goes to tool-permit, before the call
     # and after the result. If tool-permit does not answer, the call fails.
     mcpGuardrails:

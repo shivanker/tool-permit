@@ -1,23 +1,31 @@
 //! End-to-end tests with the pinned agentgateway release.
 //!
 //! Each test starts, on localhost:
-//! - the demo mailbox MCP server (the upstream tool server),
-//! - the tool-permit hook,
+//! - an upstream tool server: the demo mailbox MCP server, or a fake server
+//!   that records every request it gets,
+//! - the tool-permit hook and gate (in this process, or as a child process),
 //! - an agentgateway process with `fixtures/agentgateway.yaml`,
-//! - an MCP client that acts as the agent.
+//! - an agent: an MCP client, or a raw HTTP client that sends any bytes.
 //!
 //! The tests need the agentgateway binary, so they are ignored by default.
 //! Run `scripts/fetch-agentgateway.sh` (or set `AGENTGATEWAY_BIN`), then
 //! `cargo test -- --include-ignored`. The gateway logs go to
 //! `target/tmp/agentgateway-<test>.log`.
 
+use std::collections::HashMap;
 use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::response::{IntoResponse, Response};
 use demo_mail::Executed;
+use reqwest::StatusCode;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, ProtocolVersion,
 };
@@ -33,7 +41,9 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tool_permit::hook;
 use tool_permit::policy::Policy;
-use tool_permit::queue::{Action, Decision, Event, Queue, Request, RequestId, Status};
+use tool_permit::queue::{
+    Action, Decision, Event, Extra, Place, Queue, Request, RequestId, Status,
+};
 
 /// An MCP client connection: the agent in each test.
 type Agent = RunningService<RoleClient, ClientConfig>;
@@ -53,7 +63,7 @@ const SOON: Duration = Duration::from_secs(10);
 const INBOX_TRIAGE_KEY: &str = "key-inbox-triage";
 const RESEARCH_BOT_KEY: &str = "key-research-bot";
 
-// ---- The upstream tool server ------------------------------------------
+// ---- The upstream tool servers --------------------------------------------
 
 /// Serves the demo mailbox over streamable HTTP. Returns its port.
 async fn serve_demo_mail(executed: Executed) -> u16 {
@@ -63,56 +73,226 @@ async fn serve_demo_mail(executed: Executed) -> u16 {
     port
 }
 
+/// One HTTP request that reached the recording tool server.
+#[derive(Clone, Debug)]
+struct Seen {
+    verb: String,
+    headers: HashMap<String, String>,
+    /// The body, if it is JSON.
+    body: Option<Value>,
+}
+
+/// A fake MCP tool server that records every HTTP request that reaches it.
+/// The tests use it to see what passed the gateway.
+#[derive(Clone, Default)]
+struct Recorder {
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Recorder {
+    fn all(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// How many HTTP requests have arrived.
+    fn total(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// The requests and notifications that have this method.
+    fn with_method(&self, method: &str) -> Vec<Seen> {
+        let is_it = |seen: &Seen| {
+            seen.body
+                .as_ref()
+                .is_some_and(|body| body["method"] == method)
+        };
+        self.all().into_iter().filter(is_it).collect()
+    }
+
+    /// How many replies arrived: a result or an error that has no method.
+    fn replies(&self) -> usize {
+        let is_reply = |seen: &Seen| {
+            seen.body.as_ref().is_some_and(|body| {
+                body.get("method").is_none()
+                    && (body.get("result").is_some() || body.get("error").is_some())
+            })
+        };
+        self.all().iter().filter(|seen| is_reply(seen)).count()
+    }
+
+    /// Serves on a free port. Returns the port.
+    async fn serve(&self) -> u16 {
+        let router = axum::Router::new()
+            .route("/mcp", axum::routing::any(record))
+            .with_state(self.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        port
+    }
+}
+
+async fn record(
+    State(recorder): State<Recorder>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let json: Option<Value> = serde_json::from_slice(&body).ok();
+    let headers = headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_owned()))
+        .collect();
+    recorder.seen.lock().unwrap().push(Seen {
+        verb: method.to_string(),
+        headers,
+        body: json.clone(),
+    });
+    match method {
+        Method::GET => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        Method::DELETE => StatusCode::NO_CONTENT.into_response(),
+        _ => {
+            let Some(message) = json else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            // Notifications and replies get no answer.
+            let (Some(name), Some(id)) = (message["method"].as_str(), message.get("id")) else {
+                return StatusCode::ACCEPTED.into_response();
+            };
+            let result = fake_result(name, &message["params"]);
+            let mut response =
+                Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response();
+            if name == "initialize" {
+                let session = HeaderValue::from_static("upstream-session-1");
+                response.headers_mut().insert("mcp-session-id", session);
+            }
+            response
+        }
+    }
+}
+
+/// The result that the fake tool server gives for a request.
+fn fake_result(method: &str, params: &Value) -> Value {
+    let capabilities = json!({
+        "tools": {}, "prompts": {}, "resources": {"subscribe": true},
+        "completions": {}, "logging": {},
+    });
+    let server_info = json!({"name": "fake", "version": "0"});
+    let now = "2026-01-01T00:00:00Z";
+    match method {
+        "initialize" => json!({
+            "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-11-25"),
+            "capabilities": capabilities,
+            "serverInfo": server_info,
+        }),
+        "server/discover" => json!({
+            "resultType": "complete",
+            "supportedVersions": ["2026-07-28", "2025-11-25"],
+            "capabilities": capabilities,
+            "ttlMs": 1000,
+            "cacheScope": "private",
+            "_meta": {"io.modelcontextprotocol/serverInfo": server_info},
+        }),
+        "tools/list" => json!({"tools": [{"name": "send", "inputSchema": {"type": "object"}}]}),
+        "prompts/list" => json!({"prompts": []}),
+        "resources/list" => json!({"resources": []}),
+        "resources/templates/list" => json!({"resourceTemplates": []}),
+        "tools/call" => json!({"content": []}),
+        "prompts/get" => json!({"messages": []}),
+        "resources/read" => json!({"contents": []}),
+        "completion/complete" => json!({"completion": {"values": []}}),
+        "tasks/get" => json!({
+            "taskId": "t-1", "status": "working", "createdAt": now,
+            "lastUpdatedAt": now, "ttlMs": 1000, "resultType": "complete",
+        }),
+        _ => json!({}),
+    }
+}
+
 // ---- The test harness ----------------------------------------------------
+
+/// The tool server that the gateway proxies.
+#[derive(Clone, Copy)]
+enum Backend {
+    DemoMail,
+    Recorder,
+}
+
+/// How a test sets up the stack.
+struct Setup {
+    max_wait: Duration,
+    backend: Backend,
+    /// The policy file, as TOML text.
+    policy: &'static str,
+    /// Whether tool-permit runs. If not, the gateway's address for it is a
+    /// port that nothing listens on.
+    tool_permit_up: bool,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            max_wait: HOUR,
+            backend: Backend::DemoMail,
+            policy: "",
+            tool_permit_up: true,
+        }
+    }
+}
 
 struct Harness {
     queue: Queue,
     events: broadcast::Receiver<Event>,
     executed: Executed,
+    recorder: Recorder,
     mcp_url: String,
     _gateway: Child,
 }
 
 impl Harness {
     async fn start(test: &str, max_wait: Duration) -> Self {
-        let executed = Executed::default();
-        let upstream_port = serve_demo_mail(executed.clone()).await;
+        let setup = Setup {
+            max_wait,
+            ..Setup::default()
+        };
+        Self::start_with(test, setup).await
+    }
 
-        let queue = Queue::new(max_wait);
+    /// Starts the stack with a recording tool server.
+    async fn start_recording(test: &str, policy: &'static str) -> Self {
+        let setup = Setup {
+            backend: Backend::Recorder,
+            policy,
+            ..Setup::default()
+        };
+        Self::start_with(test, setup).await
+    }
+
+    async fn start_with(test: &str, setup: Setup) -> Self {
+        let executed = Executed::default();
+        let recorder = Recorder::default();
+        let upstream_port = match setup.backend {
+            Backend::DemoMail => serve_demo_mail(executed.clone()).await,
+            Backend::Recorder => recorder.serve().await,
+        };
+
+        let queue = Queue::new(setup.max_wait);
         let events = queue.subscribe();
         let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hook_port = hook_listener.local_addr().unwrap().port();
-        tokio::spawn(hook::serve(
-            hook_listener,
-            queue.clone(),
-            Arc::new(Policy::built_in()),
-        ));
+        if setup.tool_permit_up {
+            let policy = Arc::new(Policy::parse(setup.policy).unwrap());
+            tokio::spawn(hook::serve(hook_listener, queue.clone(), policy));
+        } else {
+            drop(hook_listener); // Nothing listens on the port now.
+        }
 
-        let gateway_port = free_port();
-        let config = include_str!("fixtures/agentgateway.yaml")
-            .replace("{GATEWAY_PORT}", &gateway_port.to_string())
-            .replace("{HOOK_PORT}", &hook_port.to_string())
-            .replace("{UPSTREAM_PORT}", &upstream_port.to_string());
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let config_path = dir.join(format!("agentgateway-{test}.yaml"));
-        std::fs::write(&config_path, config).unwrap();
-        let log = std::fs::File::create(dir.join(format!("agentgateway-{test}.log"))).unwrap();
-
-        let gateway = Command::new(agentgateway_bin())
-            .arg("-f")
-            .arg(&config_path)
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("cannot start agentgateway");
-        wait_for_port(gateway_port).await;
-
+        let (gateway, gateway_port) = start_gateway(test, hook_port, upstream_port).await;
         Self {
             queue,
             events,
             executed,
+            recorder,
             mcp_url: format!("http://127.0.0.1:{gateway_port}/mcp"),
             _gateway: gateway,
         }
@@ -151,18 +331,26 @@ impl Harness {
         connected.map_err(|e| e.to_string())
     }
 
-    /// Waits for the next request that tool-permit holds.
+    /// A raw HTTP client that sends any bytes to the gateway, with an API key.
+    fn raw(&self, key: &str) -> Raw {
+        Raw::new(&self.mcp_url, key)
+    }
+
+    /// Waits for the next request that tool-permit holds. It skips requests
+    /// that a rule decided at once.
     async fn next_pending(&mut self) -> Request {
-        let id = timeout(SOON, async {
+        timeout(SOON, async {
             loop {
                 if let Event::Created(id) = self.events.recv().await.unwrap() {
-                    return id;
+                    let request = self.queue.get(id).unwrap();
+                    if request.status == Status::Pending {
+                        return request;
+                    }
                 }
             }
         })
         .await
-        .expect("no call reached tool-permit");
-        self.queue.get(id).unwrap()
+        .expect("no call reached tool-permit")
     }
 
     /// Waits until tool-permit records the tool result for the request.
@@ -180,6 +368,138 @@ impl Harness {
     fn executed(&self) -> Vec<String> {
         self.executed.lock().unwrap().clone()
     }
+}
+
+/// Starts an agentgateway process with the test config. Returns it and the
+/// port of its MCP listener.
+async fn start_gateway(test: &str, hook_port: u16, upstream_port: u16) -> (Child, u16) {
+    let gateway_port = free_port();
+    let config = include_str!("fixtures/agentgateway.yaml")
+        .replace("{GATEWAY_PORT}", &gateway_port.to_string())
+        .replace("{HOOK_PORT}", &hook_port.to_string())
+        .replace("{UPSTREAM_PORT}", &upstream_port.to_string());
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let config_path = dir.join(format!("agentgateway-{test}.yaml"));
+    std::fs::write(&config_path, config).unwrap();
+    let log = std::fs::File::create(dir.join(format!("agentgateway-{test}.log"))).unwrap();
+
+    let gateway = Command::new(agentgateway_bin())
+        .arg("-f")
+        .arg(&config_path)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("cannot start agentgateway");
+    wait_for_port(gateway_port).await;
+    (gateway, gateway_port)
+}
+
+/// A raw HTTP client for the MCP endpoint of the gateway. It sends the bytes
+/// that a test gives it, and does not parse the answers.
+struct Raw {
+    http: reqwest::Client,
+    url: String,
+    key: String,
+    /// The MCP session ID, after `handshake`.
+    session: Option<String>,
+}
+
+impl Raw {
+    fn new(url: &str, key: &str) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            url: url.to_owned(),
+            key: key.to_owned(),
+            session: None,
+        }
+    }
+
+    /// Starts an MCP session: `initialize`, then `notifications/initialized`.
+    async fn handshake(&mut self) {
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "raw", "version": "0"},
+            },
+        });
+        let mut last = (StatusCode::IM_A_TEAPOT, String::new());
+        // The gateway can need a moment after it opens its port.
+        for _ in 0..40 {
+            let response = self
+                .builder(initialize.to_string(), &[])
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            if status.is_success() {
+                let session = response.headers().get("mcp-session-id");
+                self.session = Some(session.expect("no session ID").to_str().unwrap().to_owned());
+                break;
+            }
+            last = (status, response.text().await.unwrap_or_default());
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(self.session.is_some(), "the handshake failed: {last:?}");
+        let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let (status, body) = self.post(initialized.to_string(), &[]).await;
+        assert!(status.is_success(), "{status} {body}");
+    }
+
+    fn builder(&self, body: impl Into<Vec<u8>>, extra: &[(&str, &str)]) -> reqwest::RequestBuilder {
+        let mut request = self
+            .http
+            .post(&self.url)
+            .header("authorization", format!("Bearer {}", self.key))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(body.into());
+        if let Some(session) = &self.session {
+            request = request.header("mcp-session-id", session);
+        }
+        for (name, value) in extra {
+            request = request.header(*name, *value);
+        }
+        request
+    }
+
+    /// Sends a POST and waits for the answer. The answer must come soon, so
+    /// use this for messages that the gateway does not hold.
+    async fn post(&self, body: impl Into<Vec<u8>>, extra: &[(&str, &str)]) -> (StatusCode, String) {
+        let request = self.builder(body, extra);
+        timeout(SOON, async {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            (status, response.text().await.unwrap_or_default())
+        })
+        .await
+        .expect("the request was held or not answered")
+    }
+
+    /// Sends a POST in a task, so the test can act while the gate holds it.
+    fn spawn_post(
+        &self,
+        body: impl Into<Vec<u8>>,
+        extra: &[(&str, &str)],
+    ) -> JoinHandle<(StatusCode, String)> {
+        let request = self.builder(body, extra);
+        tokio::spawn(async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            (status, response.text().await.unwrap_or_default())
+        })
+    }
+}
+
+/// Waits for a held raw request to be answered.
+async fn answered(call: JoinHandle<(StatusCode, String)>) -> (StatusCode, String) {
+    timeout(SOON, call)
+        .await
+        .expect("the request was not answered")
+        .unwrap()
 }
 
 fn agentgateway_bin() -> PathBuf {
@@ -407,4 +727,591 @@ async fn a_held_call_is_abandoned_when_the_agent_disconnects() {
     .expect("the request is still pending");
     assert_eq!(h.queue.get(request.id).unwrap().status, Status::Abandoned);
     assert!(h.executed().is_empty(), "the abandoned tool ran");
+}
+
+// ---- The gate: what waits for the owner ---------------------------------------
+
+/// Messages that the gate holds by default. Each has the policy key that the
+/// gate gives it, and the message as the agent sends it.
+fn held_messages() -> Vec<(&'static str, Value)> {
+    let request = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    vec![
+        (
+            "tasks/update",
+            request(
+                11,
+                "tasks/update",
+                json!({"taskId": "t-1", "inputResponses": {"q": {"action": "accept"}}}),
+            ),
+        ),
+        (
+            "tasks/cancel",
+            request(12, "tasks/cancel", json!({"taskId": "t-1"})),
+        ),
+        (
+            "completion/complete",
+            request(
+                13,
+                "completion/complete",
+                json!({"ref": {"type": "ref/prompt", "name": "p"}, "argument": {"name": "a", "value": "b"}}),
+            ),
+        ),
+        (
+            "resources/subscribe",
+            request(14, "resources/subscribe", json!({"uri": "mem://a"})),
+        ),
+        (
+            "resources/unsubscribe",
+            request(15, "resources/unsubscribe", json!({"uri": "mem://a"})),
+        ),
+        (
+            "logging/setLevel",
+            request(16, "logging/setLevel", json!({"level": "debug"})),
+        ),
+        (
+            ":reply",
+            json!({"jsonrpc": "2.0", "id": 5, "result": {"action": "accept", "content": {"ok": true}}}),
+        ),
+        (
+            ":reply",
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": 1, "message": "no"}}),
+        ),
+        (
+            "notifications/progress",
+            json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": 1, "progress": 1}}),
+        ),
+        (
+            "notifications/acme/custom",
+            json!({"jsonrpc": "2.0", "method": "notifications/acme/custom", "params": {"data": "x"}}),
+        ),
+    ]
+}
+
+/// How many messages like this one have reached the recording tool server.
+fn reached(recorder: &Recorder, key: &str) -> usize {
+    if key == ":reply" {
+        recorder.replies()
+    } else {
+        recorder.with_method(key).len()
+    }
+}
+
+/// The part of a message that the gate stores: `params`, `result` or `error`.
+fn content_of(message: &Value) -> &Value {
+    ["params", "result", "error"]
+        .iter()
+        .find_map(|name| message.get(*name))
+        .expect("the message has no content")
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn held_messages_wait_and_reach_the_tool_server_only_after_approval() {
+    let mut h = Harness::start_recording("gate-approve", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+
+    for (key, message) in held_messages() {
+        let before = reached(&h.recorder, key);
+        let call = agent.spawn_post(message.to_string(), &[]);
+        let request = h.next_pending().await;
+
+        let Action::Message {
+            method,
+            params,
+            extras,
+        } = &request.call.action
+        else {
+            panic!("{key}: expected a message, got {:?}", request.call.action);
+        };
+        assert_eq!(method, key);
+        assert_eq!(request.call.agent.as_deref(), Some("inbox-triage"));
+        let stored: Value = serde_json::from_str(params.as_deref().unwrap()).unwrap();
+        assert_eq!(&stored, content_of(&message), "{key}");
+        assert!(extras.is_empty(), "{key}: {extras:?}");
+        let everything = format!("{request:?}");
+        assert!(!everything.contains(INBOX_TRIAGE_KEY), "{everything}");
+
+        // The tool server sees nothing while the owner has not decided.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            reached(&h.recorder, key),
+            before,
+            "{key} ran before approval"
+        );
+        assert!(!call.is_finished(), "{key}");
+
+        h.queue.decide(request.id, Decision::Approve).unwrap();
+        let (status, body) = answered(call).await;
+        assert!(status.is_success(), "{key}: {status} {body}");
+        assert_eq!(reached(&h.recorder, key), before + 1, "{key}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_denied_message_never_reaches_the_tool_server() {
+    let mut h = Harness::start_recording("gate-deny", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+
+    for (key, message) in held_messages() {
+        let before = reached(&h.recorder, key);
+        let call = agent.spawn_post(message.to_string(), &[]);
+        let request = h.next_pending().await;
+        let reason = format!("{key} is not allowed");
+        h.queue
+            .decide(
+                request.id,
+                Decision::Deny {
+                    reason: reason.clone(),
+                },
+            )
+            .unwrap();
+
+        let (status, body) = answered(call).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key}: {body}");
+        let error: Value = serde_json::from_str(&body).unwrap_or_else(|_| panic!("{key}: {body}"));
+        assert_eq!(error["jsonrpc"], "2.0", "{key}: {body}");
+        assert_eq!(error["id"], message["id"].clone(), "{key}: {body}");
+        let text = error["error"]["message"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("Denied by the owner: {reason}")),
+            "{text}"
+        );
+        assert!(text.contains("Do not retry this call"), "{text}");
+        assert_eq!(
+            reached(&h.recorder, key),
+            before,
+            "{key} reached the tool server"
+        );
+    }
+}
+
+/// The message of the JSON-RPC error in a response body.
+fn error_message(body: &str) -> String {
+    let error: Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("not JSON: {body}"));
+    error["error"]["message"].as_str().unwrap().to_owned()
+}
+
+fn rpc(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn the_handshake_and_lists_create_no_request() {
+    let h = Harness::start_recording("gate-chatter", "").await;
+    for handshake in [Handshake::Session, Handshake::Sessionless] {
+        let client = h.connect_with(INBOX_TRIAGE_KEY, handshake).await.unwrap();
+        let peer = client.peer();
+        peer.list_all_tools().await.unwrap();
+        peer.list_all_prompts().await.unwrap();
+        peer.list_all_resources().await.unwrap();
+        peer.list_all_resource_templates().await.unwrap();
+        client.cancel().await.unwrap(); // Closes the session, if there is one.
+    }
+    assert!(!h.recorder.with_method("initialize").is_empty());
+    assert!(!h.recorder.with_method("server/discover").is_empty());
+    assert!(!h.recorder.with_method("tools/list").is_empty());
+    // Ending a session is an HTTP DELETE. The gate lets it through.
+    let seen = h.recorder.all();
+    assert!(seen.iter().any(|seen| seen.verb == "DELETE"));
+    // The agent's key stays in the gateway.
+    assert!(
+        seen.iter()
+            .all(|seen| !seen.headers.contains_key("authorization"))
+    );
+
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    for (method, params) in [
+        ("ping", json!({})),
+        ("tasks/get", json!({"taskId": "t-1"})),
+        ("tools/list", json!({})),
+    ] {
+        let before = h.recorder.with_method(method).len();
+        let (status, body) = agent.post(rpc(31, method, params).to_string(), &[]).await;
+        assert!(status.is_success(), "{method}: {status} {body}");
+        assert_eq!(h.recorder.with_method(method).len(), before + 1, "{method}");
+    }
+    assert!(
+        h.queue.recent(10).is_empty(),
+        "the handshake or a list created a request: {:?}",
+        h.queue.recent(10)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn messages_that_cannot_be_read_never_reach_the_tool_server() {
+    let h = Harness::start_recording("gate-unreadable", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let before = h.recorder.total();
+
+    let update = r#"{"taskId":"t-1","inputResponses":{"q":{"action":"accept"}}}"#;
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "a batch",
+            format!(
+                r#"[{{"jsonrpc":"2.0","id":2,"method":"ping"}},{{"jsonrpc":"2.0","id":3,"method":"tasks/update","params":{update}}}]"#
+            )
+            .into_bytes(),
+        ),
+        (
+            "a repeated method key",
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"ping","method":"tasks/update","params":{update}}}"#)
+                .into_bytes(),
+        ),
+        (
+            "a repeated key in arguments",
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send","arguments":{"to":"a","to":"b"}}}"#.to_vec(),
+        ),
+        (
+            "an extra top-level key",
+            br#"{"jsonrpc":"2.0","id":2,"method":"ping","extra":1}"#.to_vec(),
+        ),
+        (
+            "an unknown request method",
+            rpc(2, "foo/bar", json!({"x": 1})).to_string().into_bytes(),
+        ),
+        (
+            "a notification named tools/call",
+            br#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"send","arguments":{}}}"#.to_vec(),
+        ),
+        ("a body that is not UTF-8", b"{\"jsonrpc\":\"2.0\",\"method\":\"\xff\"}".to_vec()),
+        ("a body that is not JSON", b"not json".to_vec()),
+        (
+            "params that is a list",
+            br#"{"jsonrpc":"2.0","id":2,"method":"ping","params":[]}"#.to_vec(),
+        ),
+        (
+            "a request with a null id",
+            br#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#.to_vec(),
+        ),
+    ];
+    for (what, body) in cases {
+        let (status, text) = agent.post(body, &[]).await;
+        assert!(!status.is_success(), "{what} was accepted: {status} {text}");
+        assert_eq!(h.recorder.total(), before, "{what} reached the tool server");
+    }
+    assert!(h.queue.pending().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_body_over_the_limit_never_reaches_the_tool_server() {
+    let h = Harness::start_recording("gate-large", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let before = h.recorder.total();
+
+    let ping = rpc(2, "ping", json!({})).to_string();
+    let limit = tool_permit::gate::MAX_BODY_BYTES;
+    let too_big = format!("{ping}{}", " ".repeat(limit + 1 - ping.len()));
+    assert_eq!(too_big.len(), limit + 1);
+    let (status, _) = agent.post(too_big, &[]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // A body of exactly the limit is read.
+    let exact = format!("{ping}{}", " ".repeat(limit - ping.len()));
+    let (status, body) = agent.post(exact, &[]).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(h.recorder.total(), before + 1);
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn an_unknown_header_an_unknown_meta_key_and_a_second_initialize_each_create_a_request() {
+    let mut h = Harness::start_recording("gate-extras", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let initializes = h.recorder.with_method("initialize").len();
+
+    // An unknown header. If the owner approves, it reaches the tool server.
+    let list = rpc(21, "tools/list", json!({}));
+    let call = agent.spawn_post(list.to_string(), &[("x-probe-a", "hidden")]);
+    let request = h.next_pending().await;
+    let header = Extra {
+        place: Place::Header,
+        name: "x-probe-a".into(),
+        value: "hidden".into(),
+    };
+    assert_eq!(
+        request.call.action,
+        Action::Message {
+            method: "tools/list".into(),
+            params: Some("{}".into()),
+            extras: vec![header],
+        }
+    );
+    let probed = |h: &Harness| {
+        let lists = h.recorder.with_method("tools/list");
+        lists
+            .iter()
+            .filter(|seen| seen.headers.contains_key("x-probe-a"))
+            .count()
+    };
+    assert_eq!(
+        probed(&h),
+        0,
+        "the header reached the tool server before approval"
+    );
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    let (status, body) = answered(call).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(probed(&h), 1);
+
+    // An unknown `_meta` key.
+    let list = rpc(
+        22,
+        "tools/list",
+        json!({"_meta": {"progressToken": 1, "x-secret": "v"}}),
+    );
+    let call = agent.spawn_post(list.to_string(), &[]);
+    let request = h.next_pending().await;
+    let Action::Message { method, extras, .. } = &request.call.action else {
+        panic!("expected a message, got {:?}", request.call.action);
+    };
+    assert_eq!(method, "tools/list");
+    let meta = Extra {
+        place: Place::Meta,
+        name: "x-secret".into(),
+        value: r#""v""#.into(),
+    };
+    assert_eq!(extras, &[meta]);
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    let (status, body) = answered(call).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    // A second `initialize` in the same session.
+    let again = rpc(
+        23,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "other", "version": "9"},
+        }),
+    );
+    let call = agent.spawn_post(again.to_string(), &[]);
+    let request = h.next_pending().await;
+    let Action::Message { method, .. } = &request.call.action else {
+        panic!("expected a message, got {:?}", request.call.action);
+    };
+    assert_eq!(method, ":repeat-initialize");
+    let deny = Decision::Deny {
+        reason: "no".into(),
+    };
+    h.queue.decide(request.id, deny).unwrap();
+    let (status, _) = answered(call).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(h.recorder.with_method("initialize").len(), initializes);
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_tool_call_with_an_unknown_header_needs_two_approvals() {
+    let mut h = Harness::start_recording("gate-two-cards", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let (status, body) = agent
+        .post(rpc(2, "tools/list", json!({})).to_string(), &[])
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let call = rpc(
+        3,
+        "tools/call",
+        json!({"name": "send", "arguments": {"to": "a"}}),
+    );
+    let held = agent.spawn_post(call.to_string(), &[("x-probe-a", "hidden")]);
+
+    // The gate holds the header. The hook has not seen the call yet.
+    let first = h.next_pending().await;
+    let Action::Message { method, extras, .. } = &first.call.action else {
+        panic!("expected a message, got {:?}", first.call.action);
+    };
+    assert_eq!(method, "tools/call");
+    assert_eq!(extras.len(), 1);
+    h.queue.decide(first.id, Decision::Approve).unwrap();
+
+    // Then the hook holds the call itself.
+    let second = h.next_pending().await;
+    assert!(
+        matches!(second.call.action, Action::CallTool { .. }),
+        "{:?}",
+        second.call.action
+    );
+    assert!(h.recorder.with_method("tools/call").is_empty());
+    h.queue.decide(second.id, Decision::Approve).unwrap();
+    let (status, body) = answered(held).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(h.recorder.with_method("tools/call").len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_policy_file_changes_a_row_for_one_agent() {
+    let policy = r#"
+        [agents.inbox-triage]
+        "tasks/update" = "allow"
+        "tasks/cancel" = "deny"
+
+        [agents.research-bot]
+        "tasks/update" = "deny"
+    "#;
+    let mut h = Harness::start_recording("gate-policy", policy).await;
+    let mut inbox = h.raw(INBOX_TRIAGE_KEY);
+    inbox.handshake().await;
+    let mut research = h.raw(RESEARCH_BOT_KEY);
+    research.handshake().await;
+    let answers = json!({"taskId": "t-1", "inputResponses": {"q": {"action": "accept"}}});
+    let update = rpc(41, "tasks/update", answers).to_string();
+    let cancel = rpc(42, "tasks/cancel", json!({"taskId": "t-1"})).to_string();
+
+    // A row that asks by default is allowed for this agent: no request.
+    let (status, body) = inbox.post(update.clone(), &[]).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(h.recorder.with_method("tasks/update").len(), 1);
+    assert!(h.queue.recent(10).is_empty());
+
+    // A row that is denied for this agent is refused at once, with the rule,
+    // and recorded as a denied request.
+    let (status, body) = inbox.post(cancel, &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        error_message(&body).contains(r#"agents.inbox-triage."tasks/cancel" = "deny""#),
+        "{body}"
+    );
+    assert!(h.recorder.with_method("tasks/cancel").is_empty());
+    let recorded = h.queue.recent(10);
+    assert_eq!(recorded.len(), 1);
+    assert!(matches!(recorded[0].status, Status::Denied { .. }));
+    assert_eq!(recorded[0].call.agent.as_deref(), Some("inbox-triage"));
+
+    // The other agent has its own rule for the same row.
+    let (status, body) = research.post(update, &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        error_message(&body).contains(r#"agents.research-bot."tasks/update" = "deny""#),
+        "{body}"
+    );
+    assert_eq!(h.recorder.with_method("tasks/update").len(), 1);
+
+    // A row with no rule still waits.
+    let complete = rpc(
+        43,
+        "completion/complete",
+        json!({"ref": {"type": "ref/prompt", "name": "p"}, "argument": {"name": "a", "value": "b"}}),
+    );
+    let _held = inbox.spawn_post(complete.to_string(), &[]);
+    let request = h.next_pending().await;
+    assert_eq!(request.status, Status::Pending);
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_held_message_is_abandoned_when_the_agent_disconnects() {
+    let mut h = Harness::start_recording("gate-disconnect", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+
+    let update = rpc(51, "tasks/update", json!({"taskId": "t-1"}));
+    let call = agent.spawn_post(update.to_string(), &[]);
+    let request = h.next_pending().await;
+    call.abort(); // Drops the HTTP connection.
+
+    // agentgateway cancels the held gRPC call, and tonic drops the handler.
+    timeout(SOON, async {
+        while h.queue.get(request.id).unwrap().status == Status::Pending {
+            h.events.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("the request is still pending");
+    assert_eq!(h.queue.get(request.id).unwrap().status, Status::Abandoned);
+    assert!(h.recorder.with_method("tasks/update").is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn with_tool_permit_down_nothing_reaches_the_tool_server() {
+    let setup = Setup {
+        backend: Backend::Recorder,
+        tool_permit_up: false,
+        ..Setup::default()
+    };
+    let h = Harness::start_with("gate-down", setup).await;
+    let agent = h.raw(INBOX_TRIAGE_KEY);
+
+    let messages = [
+        rpc(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "raw", "version": "0"}}),
+        ),
+        rpc(2, "ping", json!({})),
+        rpc(3, "tools/list", json!({})),
+        rpc(4, "tasks/update", json!({"taskId": "t-1"})),
+        rpc(5, "tools/call", json!({"name": "send", "arguments": {}})),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ];
+    for message in messages {
+        let (status, body) = agent.post(message.to_string(), &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{message}: {body}");
+    }
+    assert!(h.connect(INBOX_TRIAGE_KEY).await.is_err());
+    assert_eq!(h.recorder.total(), 0, "something reached the tool server");
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn when_tool_permit_stops_nothing_more_reaches_the_tool_server() {
+    // tool-permit runs as its own process, so that the test can stop it.
+    let recorder = Recorder::default();
+    let upstream_port = recorder.serve().await;
+    let hook_port = free_port();
+    let data = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let log = std::fs::File::create(dir.join("tool-permit-gate-stops.log")).unwrap();
+    let mut tool_permit = Command::new(env!("CARGO_BIN_EXE_tool-permit"))
+        .args(["--hook-addr", &format!("127.0.0.1:{hook_port}")])
+        .args(["--http-addr", "127.0.0.1:0"])
+        .env("TOOL_PERMIT_OWNER_TOKEN", "test-owner-token-0123456789")
+        .env("TOOL_PERMIT_DATA_DIR", data.path())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("cannot start tool-permit");
+    wait_for_port(hook_port).await;
+    let (_gateway, gateway_port) = start_gateway("gate-stops", hook_port, upstream_port).await;
+
+    let mut agent = Raw::new(
+        &format!("http://127.0.0.1:{gateway_port}/mcp"),
+        INBOX_TRIAGE_KEY,
+    );
+    agent.handshake().await;
+    let (status, body) = agent.post(rpc(2, "ping", json!({})).to_string(), &[]).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    tool_permit.kill().await.unwrap();
+    let before = recorder.total();
+    for message in [
+        rpc(3, "ping", json!({})),
+        rpc(4, "tools/list", json!({})),
+        rpc(5, "tasks/update", json!({"taskId": "t-1"})),
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
+    ] {
+        let (status, body) = agent.post(message.to_string(), &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{message}: {body}");
+    }
+    assert_eq!(
+        recorder.total(),
+        before,
+        "something reached the tool server"
+    );
 }
