@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tool_permit::auth::OwnerToken;
+use tool_permit::policy::Policy;
 use tool_permit::push::Push;
 use tool_permit::store::Store;
 use tool_permit::{api, hook};
@@ -61,6 +62,13 @@ struct Args {
         default_value = "https://github.com/shivanker/tool-permit"
     )]
     push_contact: String,
+
+    /// A TOML file with the method policy: which kinds of MCP messages
+    /// tool-permit allows, holds for approval, or denies. Without it, the
+    /// built-in rules apply. If the file cannot be read, tool-permit does not
+    /// start.
+    #[arg(long, env = "TOOL_PERMIT_POLICY_FILE")]
+    policy_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -100,6 +108,10 @@ async fn main() -> anyhow::Result<()> {
         return print_sign_in_code(&args).await;
     }
     let owner = args.owner_token()?;
+    let policy = match &args.policy_file {
+        Some(path) => Policy::load(path)?,
+        None => Policy::built_in(),
+    };
 
     std::fs::create_dir_all(&args.data_dir)
         .with_context(|| format!("cannot create the data folder {}", args.data_dir.display()))?;
@@ -113,6 +125,8 @@ async fn main() -> anyhow::Result<()> {
         hook = %hook_listener.local_addr()?,
         http = %http_listener.local_addr()?,
         max_wait = %humantime::format_duration(args.max_wait),
+        policy_file = ?args.policy_file,
+        policy_rules = policy.rule_count(),
         "tool-permit is ready"
     );
 
