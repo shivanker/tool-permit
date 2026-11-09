@@ -193,7 +193,15 @@ async fn an_approved_call_runs_and_its_result_is_recorded() {
     assert_eq!(request["server"], "demo-mail");
     assert_eq!(request["status"], "pending");
     assert_eq!(request["action"]["tool"], "send_email");
-    assert_eq!(request["action"]["arguments"], args);
+    // The API sends each argument as its name, its type and its text.
+    assert_eq!(
+        request["action"]["arguments"],
+        json!([
+            {"key": "body", "kind": "string", "text": "Hello"},
+            {"key": "subject", "kind": "string", "text": subject},
+            {"key": "to", "kind": "string", "text": "sam@example.com"},
+        ])
+    );
 
     let approved = stack.decide(&request["id"], "approve", json!({})).await;
     assert_eq!(approved["status"], "approved");

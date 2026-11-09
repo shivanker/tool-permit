@@ -188,7 +188,10 @@ async fn the_owner_approves_a_held_call() {
         json!({
             "kind": "call_tool",
             "tool": "send_email",
-            "arguments": {"to": "billing@example.com", "subject": "Re: Invoice"},
+            "arguments": [
+                {"key": "subject", "kind": "string", "text": "Re: Invoice"},
+                {"key": "to", "kind": "string", "text": "billing@example.com"},
+            ],
         })
     );
     assert!(request["created"].as_str().unwrap().ends_with('Z'));
@@ -296,6 +299,60 @@ async fn the_history_lists_the_newest_request_first() {
         .await
         .unwrap();
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Holds a call with these arguments, and returns its `action` as the API
+/// shows it.
+async fn action_of_call_with(server: &Server, arguments: &str) -> Value {
+    let call = Call {
+        agent: Some("inbox-triage".into()),
+        server: Some("gmail".into()),
+        action: Action::CallTool {
+            name: "set_flags".into(),
+            // Read the text as the hook does, so a number is read as it is.
+            arguments: serde_json::from_str(arguments).unwrap(),
+        },
+        correlation: None,
+    };
+    let rule = r#"defaults."tools/call" = "allow""#;
+    let id = server.queue.record_decided(call, Decision::Approve, rule);
+    let shown = server.get(&format!("/api/requests/{id}")).send().await;
+    json(shown.unwrap()).await["action"].clone()
+}
+
+#[tokio::test]
+async fn a_string_and_the_value_it_spells_look_different_in_the_api() {
+    let server = Server::start().await;
+    let action = action_of_call_with(
+        &server,
+        r#"{"as_text": "false", "as_flag": false, "n_text": "7", "n": 7, "none": null}"#,
+    )
+    .await;
+    assert_eq!(
+        action["arguments"],
+        json!([
+            {"key": "as_flag", "kind": "boolean", "text": "false"},
+            {"key": "as_text", "kind": "string", "text": "false"},
+            {"key": "n", "kind": "number", "text": "7"},
+            {"key": "n_text", "kind": "string", "text": "7"},
+            {"key": "none", "kind": "null", "text": "null"},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_big_number_is_shown_exactly() {
+    let server = Server::start().await;
+    // 2^53 + 1: a JavaScript number would show it as 9007199254740992.
+    let action = action_of_call_with(&server, r#"{"id": 9007199254740993}"#).await;
+    assert_eq!(
+        action["arguments"],
+        json!([{"key": "id", "kind": "number", "text": "9007199254740993"}])
+    );
+    // The API sends the number as text, so no JSON reader can change it.
+    let raw = server.get("/api/requests?limit=1").send().await.unwrap();
+    let raw = raw.text().await.unwrap();
+    assert!(raw.contains(r#""text":"9007199254740993""#), "{raw}");
 }
 
 #[tokio::test]

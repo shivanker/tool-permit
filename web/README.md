@@ -6,6 +6,7 @@ The phone UI (a PWA) for tool-permit: React, TypeScript and Vite.
 npm ci
 npm run dev     # UI on http://localhost:5173; /api goes to the core
 npm run lint
+npm test        # tests of the display logic, with Node's test runner
 npm run build   # type-check, then write static files to dist/
 ```
 

@@ -428,7 +428,7 @@ struct RequestView {
 enum ActionView {
     CallTool {
         tool: String,
-        arguments: Value,
+        arguments: Vec<ArgumentView>,
     },
     ReadResource {
         uri: String,
@@ -446,7 +446,7 @@ impl From<&Request> for RequestView {
         let action = match &call.action {
             Action::CallTool { name, arguments } => ActionView::CallTool {
                 tool: name.clone(),
-                arguments: arguments.clone(),
+                arguments: argument_views(arguments),
             },
             Action::ReadResource { uri } => ActionView::ReadResource { uri: uri.clone() },
             Action::Message {
@@ -475,6 +475,51 @@ impl From<&Request> for RequestView {
                 serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone()))
             }),
         }
+    }
+}
+
+/// One top-level argument of a call. The browser never parses an argument
+/// value: it shows `text`, and marks the value when `kind` is not `string`.
+/// So the string `"false"` and the boolean `false` look different, and a
+/// number is shown with every digit that the agent sent, not as a JavaScript
+/// number.
+#[derive(Serialize, Debug, PartialEq)]
+struct ArgumentView {
+    /// The name of the argument. Empty for arguments that are not an object
+    /// (only an old row has those).
+    key: String,
+    /// `string`, `number`, `boolean`, `null`, `array` or `object`.
+    kind: &'static str,
+    /// The string itself for a string. For any other value, its JSON text.
+    text: String,
+}
+
+fn argument_views(arguments: &Value) -> Vec<ArgumentView> {
+    match arguments {
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| argument_view(key, value))
+            .collect(),
+        Value::Null => vec![],
+        // The hook refuses arguments that are not an object, but a request
+        // that an older version saved can have them. Show them as they are.
+        other => vec![argument_view("", other)],
+    }
+}
+
+fn argument_view(key: &str, value: &Value) -> ArgumentView {
+    let (kind, text) = match value {
+        Value::String(text) => ("string", text.clone()),
+        Value::Number(number) => ("number", number.to_string()),
+        Value::Bool(flag) => ("boolean", flag.to_string()),
+        Value::Null => ("null", "null".to_owned()),
+        Value::Array(_) => ("array", value.to_string()),
+        Value::Object(_) => ("object", value.to_string()),
+    };
+    ArgumentView {
+        key: key.to_owned(),
+        kind,
+        text,
     }
 }
 
@@ -527,4 +572,72 @@ async fn security_headers(mut response: Response) -> Response {
         );
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(key: &str, kind: &'static str, text: &str) -> ArgumentView {
+        ArgumentView {
+            key: key.into(),
+            kind,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_string_and_the_value_it_spells_have_different_kinds() {
+        let arguments: Value = serde_json::from_str(
+            r#"{"as_text": "false", "as_flag": false, "n_text": "42", "n": 42, "nothing": null, "word": "null"}"#,
+        )
+        .unwrap();
+        let views = argument_views(&arguments);
+        let find = |key: &str| views.iter().find(|view| view.key == key).unwrap();
+        assert_eq!(*find("as_text"), view("as_text", "string", "false"));
+        assert_eq!(*find("as_flag"), view("as_flag", "boolean", "false"));
+        assert_eq!(*find("n_text"), view("n_text", "string", "42"));
+        assert_eq!(*find("n"), view("n", "number", "42"));
+        assert_eq!(*find("nothing"), view("nothing", "null", "null"));
+        assert_eq!(*find("word"), view("word", "string", "null"));
+    }
+
+    #[test]
+    fn a_number_keeps_every_digit_that_the_agent_sent() {
+        // 2^53 + 1 is the first integer that a JavaScript number cannot hold.
+        let arguments: Value = serde_json::from_str(
+            r#"{"id": 9007199254740993, "max": 18446744073709551615, "low": -9223372036854775808, "ratio": 0.9235703739085933}"#,
+        )
+        .unwrap();
+        let views = argument_views(&arguments);
+        let text = |key: &str| {
+            views
+                .iter()
+                .find(|view| view.key == key)
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(text("id"), "9007199254740993");
+        assert_eq!(text("max"), "18446744073709551615");
+        assert_eq!(text("low"), "-9223372036854775808");
+        // serde_json reads this one one digit wrong without `float_roundtrip`.
+        assert_eq!(text("ratio"), "0.9235703739085933");
+    }
+
+    #[test]
+    fn a_list_or_an_object_is_shown_as_its_json_text() {
+        let arguments = serde_json::json!({"to": ["a@example.com"], "opts": {"x": 1, "y": "z"}});
+        let views = argument_views(&arguments);
+        assert_eq!(views[0], view("opts", "object", r#"{"x":1,"y":"z"}"#));
+        assert_eq!(views[1], view("to", "array", r#"["a@example.com"]"#));
+    }
+
+    #[test]
+    fn no_arguments_and_arguments_that_are_not_an_object() {
+        assert!(argument_views(&Value::Null).is_empty());
+        assert!(argument_views(&serde_json::json!({})).is_empty());
+        let odd = argument_views(&serde_json::json!(["a"]));
+        assert_eq!(odd, [view("", "array", r#"["a"]"#)]);
+    }
 }

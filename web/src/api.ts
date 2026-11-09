@@ -12,8 +12,23 @@ export interface Extra {
   value: string
 }
 
+/** The JSON type of an argument value. */
+export type ArgumentKind = 'string' | 'number' | 'boolean' | 'null' | 'array' | 'object'
+
+/**
+ * One top-level argument of a call. The browser never parses an argument
+ * value: `text` is the string itself for a string, and the exact JSON text for
+ * any other value. `key` is empty for arguments that are not an object, which
+ * only an old request has.
+ */
+export interface Argument {
+  key: string
+  kind: ArgumentKind
+  text: string
+}
+
 export type Action =
-  | { kind: 'call_tool'; tool: string; arguments: unknown }
+  | { kind: 'call_tool'; tool: string; arguments: Argument[] }
   | { kind: 'read_resource'; uri: string }
   | { kind: 'message'; method: string; params: string | null; extras: Extra[] }
 

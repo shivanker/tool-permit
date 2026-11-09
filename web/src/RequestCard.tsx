@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { api, type Status, type ToolRequest } from './api'
-import { ago, dateTime, show, target } from './format'
+import { api, type Argument, type Status, type ToolRequest } from './api'
+import { ago, dateTime, shownArgument, target } from './format'
 import { linkTo } from './router'
 
 const BADGES: Record<Status, string> = {
@@ -103,22 +103,27 @@ function Arguments({ request }: { request: ToolRequest }) {
       </dl>
     )
   }
-  const args = action.arguments
-  if (args && typeof args === 'object' && !Array.isArray(args)) {
-    const entries = Object.entries(args as Record<string, unknown>)
-    if (entries.length === 0) return <p className="note">No arguments.</p>
-    return (
-      <dl className="args">
-        {entries.map(([key, value]) => (
-          <div key={key} className="arg">
-            <dt>{key}</dt>
-            <dd>{show(value)}</dd>
+  return <ArgumentList arguments={action.arguments} />
+}
+
+function ArgumentList({ arguments: args }: { arguments: Argument[] }) {
+  if (args.length === 0) return <p className="note">No arguments.</p>
+  return (
+    <dl className="args">
+      {args.map((argument) => {
+        const { label, text, tag } = shownArgument(argument)
+        return (
+          <div key={argument.key} className="arg">
+            <dt>{label}</dt>
+            <dd>
+              {text}
+              {tag ? <span className="kind">{tag}</span> : null}
+            </dd>
           </div>
-        ))}
-      </dl>
-    )
-  }
-  return <pre className="args-raw">{show(args)}</pre>
+        )
+      })}
+    </dl>
+  )
 }
 
 function Decision({ request, onChange }: { request: ToolRequest; onChange: () => void }) {

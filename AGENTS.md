@@ -43,7 +43,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 scripts/fetch-agentgateway.sh               # one time: download the pinned agentgateway
 cargo test --locked -- --include-ignored    # unit, integration and agentgateway tests
-(cd web && npm ci && npm run lint && npm run build)
+(cd web && npm ci && npm run lint && npm test && npm run build)
 scripts/e2e.sh                              # needs Docker: builds the image, tests the compose stack
 ```
 

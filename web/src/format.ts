@@ -1,4 +1,4 @@
-import type { ToolRequest } from './api'
+import type { Argument, ToolRequest } from './api'
 
 /** What the request does, for example `gmail.send_email`. */
 export function target(request: ToolRequest): string {
@@ -32,4 +32,29 @@ export function dateTime(time: string): string {
 /** A JSON value as readable text: strings as they are, other values as JSON. */
 export function show(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+}
+
+/** How the card shows one argument. */
+export interface ShownArgument {
+  label: string
+  text: string
+  /**
+   * A mark next to the text. Every value that is not a string has one: its
+   * type. So the string "false" and the boolean false look different.
+   */
+  tag: string | null
+}
+
+/**
+ * Shows an argument. `text` goes through unchanged: the browser must not
+ * parse it, because a JavaScript number cannot hold every number that an
+ * agent can send.
+ */
+export function shownArgument(argument: Argument): ShownArgument {
+  const label = argument.key === '' ? '(all arguments)' : argument.key
+  if (argument.kind === 'string') {
+    // An empty string has no text to see.
+    return { label, text: argument.text, tag: argument.text === '' ? 'empty string' : null }
+  }
+  return { label, text: argument.text, tag: argument.kind }
 }
