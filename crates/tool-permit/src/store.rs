@@ -34,6 +34,10 @@ pub struct SubscriptionKeys {
     pub auth: String,
 }
 
+/// How far request IDs jump at each restart. It is far more requests than one
+/// run can create, given the limit on new requests in the queue.
+const ID_GAP_AFTER_RESTART: u64 = 1_000_000;
+
 /// The request history in SQLite. Clones share the same connections.
 #[derive(Clone)]
 pub struct Store {
@@ -98,7 +102,13 @@ impl Store {
         let last_id: Option<i64> = sqlx::query_scalar("SELECT MAX(id) FROM requests")
             .fetch_one(&self.pool)
             .await?;
-        let last_id = u64::try_from(last_id.unwrap_or(0))?;
+        // The journal is asynchronous, so the last requests before a crash may
+        // not be saved, and a phone can still show them. Jump far ahead, so
+        // that an old card can never approve a new request.
+        let last_id = match last_id {
+            Some(id) => u64::try_from(id)? + ID_GAP_AFTER_RESTART,
+            None => 0,
+        };
 
         let (journal, changes) = mpsc::unbounded_channel();
         tokio::spawn(self.clone().write(changes));
@@ -463,9 +473,10 @@ mod tests {
         assert_eq!(abandoned.status, Status::Abandoned);
         assert!(abandoned.finished.is_some());
 
-        // New requests continue after the saved IDs.
+        // New requests jump past the saved IDs, and past any request that
+        // was never saved.
         let next = hold(&restarted, "search_emails").await;
-        assert_eq!(next, RequestId(id.0 + 1));
+        assert_eq!(next, RequestId(id.0 + ID_GAP_AFTER_RESTART + 1));
     }
 
     fn subscription(endpoint: &str, auth: &str) -> Subscription {
