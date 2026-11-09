@@ -14,14 +14,16 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
   - `src/policy.rs`: the method policy (which MCP messages are allowed, held or denied) and its TOML file.
   - `src/questions.rs`: a bounded memory of the tool server's questions (`inputRequests`), to show next to the agent's answer.
   - `tests/api.rs`: integration tests of the HTTP API.
+  - `tests/policy_file.rs`: tests that a bad or missing policy file stops the binary at startup.
   - `tests/agentgateway.rs`: end-to-end tests against the pinned agentgateway.
 - `crates/demo-mail/`: an MCP server with a fake mailbox, for demos and tests.
 - `crates/e2e/`: end-to-end tests of the docker compose stack (run with `scripts/e2e.sh`).
 - `web/`: the approval app (React, TypeScript, Vite).
-- `deploy/`: the docker compose stack and its agentgateway config.
+- `deploy/`: the docker compose stack, its agentgateway config, and `policy.toml`, the method policy that a new deployment starts with (no rules, so the built-in rules apply).
 - `Dockerfile`: one image with `tool-permit` and `demo-mail`.
 - `docs/architecture.md`: the design.
 - `docs/deploy.md`: how to deploy on a new machine. Keep it current when a change affects setup.
+- `docs/trust.md`: what tool-permit guarantees, the test behind each guarantee, and the limits left as they are. Keep it current when a guarantee, a known list or a limit changes.
 - `scripts/`: development and deployment scripts (`new-deployment.sh` creates a deployment on the gateway host; `connect-agent.sh` connects an agent on the agent machine).
 
 ## Setup
