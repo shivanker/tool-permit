@@ -858,6 +858,7 @@ async fn held_messages_wait_and_reach_the_tool_server_only_after_approval() {
             method,
             params,
             extras,
+            ..
         } = &request.call.action
         else {
             panic!("{key}: expected a message, got {:?}", request.call.action);
@@ -1076,14 +1077,18 @@ async fn an_unknown_header_an_unknown_meta_key_and_a_second_initialize_each_crea
         name: "x-probe-a".into(),
         value: "hidden".into(),
     };
-    assert_eq!(
-        request.call.action,
-        Action::Message {
-            method: "tools/list".into(),
-            params: Some("{}".into()),
-            extras: vec![header],
-        }
-    );
+    let Action::Message {
+        method,
+        params,
+        extras,
+        ..
+    } = &request.call.action
+    else {
+        panic!("expected a message, got {:?}", request.call.action);
+    };
+    assert_eq!(method, "tools/list");
+    assert_eq!(params.as_deref(), Some("{}"));
+    assert_eq!(extras, &[header]);
     let probed = |h: &Harness| {
         let lists = h.recorder.with_method("tools/list");
         lists

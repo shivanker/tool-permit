@@ -70,7 +70,14 @@ test('the target names what each kind of request does', () => {
   const tool: Action = { kind: 'call_tool', tool: 'send_email', arguments: [], ...NO_RETRY }
   const read: Action = { kind: 'read_resource', uri: 'mem://a', ...NO_RETRY }
   const prompt: Action = { kind: 'get_prompt', name: 'summarize', arguments: [], ...NO_RETRY }
-  const message = (method: string): Action => ({ kind: 'message', method, params: null, extras: [] })
+  const message = (method: string): Action => ({
+    kind: 'message',
+    method,
+    params: null,
+    extras: [],
+    id: null,
+    part: null,
+  })
   assert.equal(target(request(tool)), 'gmail.send_email')
   assert.equal(target(request(read)), 'gmail.read resource')
   assert.equal(target(request(prompt)), 'gmail.get prompt summarize')
@@ -140,6 +147,8 @@ test('a message shows its method, its raw JSON and its extras, labelled', () => 
       { place: 'header', name: 'x-probe', value: 'hidden' },
       { place: 'meta', name: 'secret', value: '{"a":1}' },
     ],
+    id: null,
+    part: null,
   }
   assert.deepEqual(
     fieldsOf(action).map(({ label, text }) => [label, text]),
@@ -153,9 +162,18 @@ test('a message shows its method, its raw JSON and its extras, labelled', () => 
 })
 
 test('a reply shows its result or error, and says what it is', () => {
-  const action: Action = { kind: 'message', method: ':reply', params: '{"action":"accept"}', extras: [] }
+  const action: Action = {
+    kind: 'message',
+    method: ':reply',
+    params: '{"action":"accept"}',
+    extras: [],
+    id: '5',
+    part: 'error',
+  }
   const fields = fieldsOf(action)
   assert.equal(fields[0].text, ':reply')
   assert.ok(fields[0].hint?.includes('answers a question'))
-  assert.equal(fields[1].label, 'result or error (raw JSON)')
+  assert.equal(fields[1].label, 'JSON-RPC id')
+  assert.equal(fields[1].text, '5')
+  assert.equal(fields[2].label, 'error (raw JSON)')
 })

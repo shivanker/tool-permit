@@ -454,6 +454,8 @@ enum ActionView {
         method: String,
         params: Option<String>,
         extras: Vec<Extra>,
+        id: Option<String>,
+        part: Option<String>,
     },
 }
 
@@ -496,10 +498,15 @@ impl From<&Request> for RequestView {
                 method,
                 params,
                 extras,
+                id,
+                part,
+                ..
             } => ActionView::Message {
                 method: method.clone(),
                 params: params.clone(),
                 extras: extras.clone(),
+                id: id.clone(),
+                part: part.clone(),
             },
         };
         Self {
@@ -507,7 +514,14 @@ impl From<&Request> for RequestView {
             agent: call.agent.clone(),
             server: call.server.clone(),
             action,
-            session: call.correlation.as_ref().and_then(|c| c.session.clone()),
+            session: call
+                .correlation
+                .as_ref()
+                .and_then(|c| c.session.clone())
+                .or_else(|| match &call.action {
+                    Action::Message { session, .. } => session.clone(),
+                    _ => None,
+                }),
             status: request.status.name(),
             reason: request.status.reason().map(str::to_owned),
             rule: request.rule.clone(),

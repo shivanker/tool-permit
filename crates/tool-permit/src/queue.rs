@@ -109,6 +109,16 @@ pub enum Action {
         /// What tool-permit does not know in the message.
         #[serde(default)]
         extras: Vec<Extra>,
+        /// The JSON-RPC `id`, as JSON text. A reply goes to the question that
+        /// has this ID, so the owner must see it.
+        #[serde(default)]
+        id: Option<String>,
+        /// For a reply: `result` or `error`.
+        #[serde(default)]
+        part: Option<String>,
+        /// The MCP session, from the `mcp-session-id` header.
+        #[serde(default)]
+        session: Option<String>,
     },
 }
 
@@ -849,6 +859,9 @@ mod tests {
                     name: "x-extra".into(),
                     value: "value".into(),
                 }],
+                id: None,
+                part: None,
+                session: None,
             },
             correlation: None,
         }
@@ -943,7 +956,10 @@ mod tests {
             Action::Message {
                 method: ":reply".into(),
                 params: None,
-                extras: vec![]
+                extras: vec![],
+                id: None,
+                part: None,
+                session: None,
             }
         );
     }

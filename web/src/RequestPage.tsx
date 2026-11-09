@@ -50,7 +50,7 @@ export function RequestPage({
           </>
         ) : null}
         <dt>Session</dt>
-        <dd>{request.session ?? 'none (the client has no MCP session)'}</dd>
+        <dd>{request.session ?? 'none recorded'}</dd>
       </dl>
       <h2 className="sec">Result</h2>
       {request.result === null ? (

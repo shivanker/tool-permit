@@ -117,8 +117,9 @@ export function fieldsOf(action: Action): Field[] {
       ]
     case 'message': {
       const fields = [plain('method', action.method, SPECIAL_KEYS[action.method]?.hint)]
+      if (action.id !== null) fields.push(plain('JSON-RPC id', action.id))
       if (action.params !== null) {
-        const what = action.method === ':reply' ? 'result or error' : 'params'
+        const what = action.method === ':reply' ? (action.part ?? 'result or error') : 'params'
         fields.push(plain(`${what} (raw JSON)`, action.params))
       }
       for (const extra of action.extras) {

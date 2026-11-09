@@ -436,6 +436,9 @@ mod tests {
         let mut request = request(8);
         request.call.server = None;
         request.call.action = Action::Message {
+            id: None,
+            part: None,
+            session: None,
             method: "tasks/update".into(),
             params: Some(r#"{"inputResponses":{"password":"hunter2"}}"#.into()),
             extras: vec![],
@@ -491,6 +494,9 @@ mod tests {
             method: method.into(),
             params: Some(r#"{"x":"hunter2"}"#.into()),
             extras: vec![],
+            id: None,
+            part: None,
+            session: None,
         };
         let titles = [
             ("tasks/update", "send tasks/update"),
@@ -521,6 +527,9 @@ mod tests {
                 method: "tools/list".into(),
                 params: None,
                 extras,
+                id: None,
+                part: None,
+                session: None,
             };
             Message::for_request(&request).title
         };

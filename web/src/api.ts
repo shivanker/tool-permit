@@ -54,7 +54,16 @@ export type Action =
       input_responses: string | null
       request_state: string | null
     }
-  | { kind: 'message'; method: string; params: string | null; extras: Extra[] }
+  | {
+      kind: 'message'
+      method: string
+      params: string | null
+      extras: Extra[]
+      /** The JSON-RPC id, as JSON text. */
+      id: string | null
+      /** For a reply: result or error. */
+      part: string | null
+    }
 
 /** A tool call that an agent made, as the API shows it. */
 export interface ToolRequest {

@@ -364,6 +364,10 @@ struct Incoming {
     id: Value,
     /// The raw JSON text of `params`, `result` or `error`.
     params: Option<String>,
+    /// For a reply: `result` or `error`.
+    part: Option<&'static str>,
+    /// The MCP session, from the `mcp-session-id` header.
+    session: Option<String>,
     /// The task that a `tasks/update` answers, for its question.
     task_id: Option<String>,
     /// The unknown `_meta` entries, the log-level entry, and the unknown
@@ -387,6 +391,9 @@ impl Incoming {
                 method: self.key,
                 params: self.params,
                 extras: self.extras,
+                id: (!self.id.is_null()).then(|| self.id.to_string()),
+                part: self.part.map(str::to_owned),
+                session: self.session,
             },
             correlation: None,
             question,
@@ -455,6 +462,8 @@ fn read(check: CheckRequest) -> Result<Incoming, Refusal> {
         key: String::new(),
         id: Value::Null,
         params: None,
+        part: None,
+        session: headers.get("mcp-session-id").cloned(),
         task_id: None,
         extras: vec![],
         held_by_hook: false,
@@ -661,6 +670,7 @@ fn read_message(
             return Err(refuse("the result or error is not an object"));
         }
         incoming.key = key::REPLY.to_owned();
+        incoming.part = Some(reply.0);
         incoming.params = content(reply.0)?;
         meta_holder = (reply.0 == "result").then_some(reply.1);
     }
@@ -1330,6 +1340,28 @@ mod tests {
             );
             assert!(is_ok(&run(&gate, post(&body)).await), "{id}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_keeps_its_id_its_kind_and_its_session() {
+        let gate = gate_with("");
+        let body = r#"{"jsonrpc":"2.0","id":5,"error":{"code":1,"message":"no"}}"#;
+        let (_task, request) = hold(&gate, post_with(&[("mcp-session-id", "s-1")], body)).await;
+
+        let Action::Message {
+            method,
+            id,
+            part,
+            session,
+            ..
+        } = gate.queue.get(request).unwrap().call.action
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(method, ":reply");
+        assert_eq!(id.as_deref(), Some("5"));
+        assert_eq!(part.as_deref(), Some("error"));
+        assert_eq!(session.as_deref(), Some("s-1"));
     }
 
     #[tokio::test]
