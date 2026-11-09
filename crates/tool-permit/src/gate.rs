@@ -110,9 +110,14 @@ const KNOWN_META: [&str; 7] = [
 /// A `_meta` key that sets the log level, like `logging/setLevel`.
 const LOG_LEVEL_META: &str = "io.modelcontextprotocol/logLevel";
 
-/// The HTTP headers that an MCP client sends. Any other header is an extra.
-/// `cookie` is not on the list on purpose.
-const KNOWN_HEADERS: [&str; 18] = [
+/// The HTTP headers that an MCP client or a proxy in front of the gateway
+/// sends. Any other header is an extra.
+///
+/// The names are exact on purpose. A tool server behind a proxy can trust a
+/// header such as `x-forwarded-user` or `tailscale-user-login`, so an agent
+/// that sends one must not get it through unseen. `cookie` is not on the list
+/// either.
+const KNOWN_HEADERS: [&str; 25] = [
     "authorization",
     "host",
     "content-type",
@@ -131,10 +136,20 @@ const KNOWN_HEADERS: [&str; 18] = [
     "traceparent",
     "tracestate",
     "baggage",
+    // Added by proxies.
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    // Added by `tailscale serve`.
+    "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-user-profile-pic",
+    "tailscale-headers-info",
 ];
 
-/// Groups of known headers, by prefix.
-const KNOWN_HEADER_PREFIXES: [&str; 3] = ["x-forwarded-", "sec-fetch-", "tailscale-"];
+/// Groups of known headers, by prefix. Browsers add `sec-fetch-*`. They say
+/// how a page made the request, and no tool server takes an identity from them.
+const KNOWN_HEADER_PREFIXES: [&str; 1] = ["sec-fetch-"];
 
 /// Headers that can hold a credential. If one of them is an extra, the owner
 /// sees its name but not its value.
@@ -1150,8 +1165,15 @@ mod tests {
             ("traceparent", "00-a-b-01"),
             ("mcp-protocol-version", "2025-11-25"),
             ("mcp-method", "tools/list"),
+            ("x-forwarded-host", "gateway.example"),
             ("sec-fetch-mode", "cors"),
             ("tailscale-user-login", "a@b"),
+            ("tailscale-user-name", "A B"),
+            ("tailscale-user-profile-pic", "https://example.com/a.png"),
+            (
+                "tailscale-headers-info",
+                "https://tailscale.com/s/serve-headers",
+            ),
             ("Accept-Language", "en"),
         ];
         let body = request("tools/list", "{}");
@@ -1171,6 +1193,36 @@ mod tests {
         assert_eq!(extras, [expected]);
         gate.queue.decide(id, Decision::Approve).unwrap();
         assert!(is_ok(&task.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_header_that_names_an_identity_is_an_extra() {
+        // A tool server behind a proxy can trust headers like these, so the
+        // owner must see them. Only the exact names that a proxy adds are
+        // known.
+        let body = request("tools/list", "{}");
+        let headers = [
+            ("x-forwarded-user", "admin"),
+            ("x-forwarded-email", "admin@example.com"),
+            ("x-forwarded-", "empty name"),
+            ("tailscale-foo", "1"),
+            ("tailscale-user-login-2", "someone"),
+            ("tailscale-", "empty name"),
+            ("x-forwarded-for-user", "admin"),
+        ];
+        for (name, value) in headers {
+            let gate = gate_with("");
+            let (_task, id) = hold(&gate, post_with(&[(name, value)], &body)).await;
+            let Action::Message { extras, .. } = gate.queue.get(id).unwrap().call.action else {
+                panic!("expected a message");
+            };
+            let expected = Extra {
+                place: Place::Header,
+                name: name.into(),
+                value: value.into(),
+            };
+            assert_eq!(extras, [expected], "{name}");
+        }
     }
 
     #[tokio::test]
