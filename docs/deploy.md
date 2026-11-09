@@ -225,6 +225,16 @@ Then add the hash under `keys:` in `agentgateway/config.yaml`:
 
 To remove an agent, delete its entry. If a change does not take effect, run `docker compose restart agentgateway`. Then connect the agent on its machine, as in step 6. For a new agent machine, also do step 7 for it.
 
+## Lost device, leaked key
+
+If a phone or a computer that was signed in to the app is lost, rotate the owner token. That is the only way to end its session: the session cookie lasts a year, and **Sign out** in the app clears the cookie of that browser only. Every session comes from the token, so a new token signs every device out. In the deployment folder, put a new token in `.env` and `secrets.env`, then run `docker compose up -d`, which restarts tool-permit with it. Sign in again on your devices with a sign-in code, as in step 5.
+
+```sh
+sed -i "s/^TOOL_PERMIT_OWNER_TOKEN=.*/TOOL_PERMIT_OWNER_TOKEN=$(openssl rand -hex 32)/" .env
+```
+
+If an agent machine is lost or compromised, or an agent key shows up where it should not, replace every key that the machine ever held, as in [Add or remove an agent](#add-or-remove-an-agent): make a new key, put its hash in `agentgateway/config.yaml` in place of the old one, update `secrets.env`, and run `scripts/connect-agent.sh` again on the machine. The old key stops working when the gateway reloads the config. An agent machine should hold nothing else of this deployment; if it ever held the owner token or a sign-in code, rotate the token too.
+
 ## Add tool servers
 
 Agents see only the tools behind the gateway. Add each MCP server as an entry under `targets` in `agentgateway/config.yaml`, like `demo-mail`. agentgateway runs in Docker, so `127.0.0.1` in its config is the container, not the host. With more than one target, agentgateway puts the target name in front of each tool name. For servers that need credentials, or that run as a command, see the [agentgateway docs](https://agentgateway.dev/docs/).
