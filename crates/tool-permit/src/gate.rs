@@ -86,6 +86,7 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// the headers. tonic's default of 4 MiB is enough today, but the limit
 /// must stay above the body limit, so say so.
 const MAX_MESSAGE_BYTES: usize = MAX_BODY_BYTES + 1024 * 1024;
+const _: () = assert!(MAX_MESSAGE_BYTES > MAX_BODY_BYTES);
 
 /// The JSON-RPC error code in a refusal. The range -32000 to -32099 is for
 /// errors that an implementation defines.
@@ -313,8 +314,8 @@ struct Incoming {
     /// The unknown `_meta` entries, the log-level entry, and the unknown
     /// headers.
     extras: Vec<Extra>,
-    /// A `tools/call`, `resources/read` or `prompts/get` request. The hook
-    /// holds it, so the gate does not apply the policy for the method.
+    /// A request that the hook holds (see [`HOOK_METHODS`]), so the gate
+    /// does not apply the policy for the method.
     held_by_hook: bool,
     /// `_meta` sets the log level.
     sets_log_level: bool,
@@ -907,18 +908,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_three_hook_methods_pass_to_the_hook() {
+    async fn the_hook_methods_pass_to_the_hook() {
         let gate = gate_with("");
         let calls = [
             request("tools/call", r#"{"name":"send","arguments":{"a":1}}"#),
             request("resources/read", r#"{"uri":"mem://a"}"#),
-            request("prompts/get", r#"{"name":"p"}"#),
         ];
         for call in calls {
             assert!(is_ok(&run(&gate, post(&call)).await), "{call}");
         }
         // The gate recorded nothing: the hook holds them.
         assert!(gate.queue.recent(10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompts_get_waits_until_the_hook_holds_it() {
+        let gate = gate_with("");
+        let get = request("prompts/get", r#"{"name":"p"}"#);
+        let (_task, id) = hold(&gate, post(&get)).await;
+        let Action::Message { method, .. } = gate.queue.get(id).unwrap().call.action else {
+            panic!("expected a message");
+        };
+        assert_eq!(method, "prompts/get");
     }
 
     // ---- What waits for the owner -------------------------------------------

@@ -62,9 +62,15 @@ impl Outcome {
     }
 }
 
-/// The messages that agentgateway's hook holds before they run. The policy
-/// has a key for each of them, and the hook applies it.
-pub const HOOK_METHODS: [&str; 3] = ["tools/call", "resources/read", "prompts/get"];
+/// The requests that agentgateway's hook holds before they run. The gate
+/// leaves the outcome of these methods to the hook, and checks only their
+/// extras.
+///
+/// `prompts/get` is not here yet, because the hook does not hold it. It must
+/// join this list in the same change that makes the hook hold it and adds
+/// `"prompts/get": full` to the `methods` of the processor in the gateway
+/// config. Until then the gate asks about it, so nothing runs unseen.
+pub const HOOK_METHODS: [&str; 2] = ["tools/call", "resources/read"];
 
 /// The keys that are not MCP methods.
 pub mod key {
