@@ -117,13 +117,25 @@ impl Action {
     /// header values, because they can hold secrets.
     pub fn summary(&self) -> String {
         match self {
-            Action::CallTool { name, .. } => format!("call_tool {name}"),
+            Action::CallTool {
+                name, arguments, ..
+            } => format!("call_tool {name} ({} argument bytes)", size(arguments)),
             Action::ReadResource { .. } => "read_resource".to_owned(),
-            Action::GetPrompt { name, .. } => format!("get_prompt {name}"),
+            Action::GetPrompt {
+                name, arguments, ..
+            } => format!("get_prompt {name} ({} argument bytes)", size(arguments)),
             Action::Message { method, extras, .. } => {
                 format!("message {method} (extras: {})", extras.len())
             }
         }
+    }
+}
+
+/// The size of the arguments as JSON, for the logs.
+fn size(arguments: &Value) -> usize {
+    match arguments {
+        Value::Null => 0,
+        arguments => arguments.to_string().len(),
     }
 }
 
@@ -982,7 +994,7 @@ mod tests {
             assert_eq!(serde_json::from_str::<Action>(&text).unwrap(), action);
         }
         let prompt: Action = serde_json::from_str(r#"{"kind":"get_prompt","name":"p"}"#).unwrap();
-        assert_eq!(prompt.summary(), "get_prompt p");
+        assert_eq!(prompt.summary(), "get_prompt p (0 argument bytes)");
     }
 
     #[tokio::test]
@@ -1022,7 +1034,7 @@ mod tests {
         let summary = message("tasks/update").action.summary();
         assert_eq!(summary, "message tasks/update (extras: 1)");
         let call = call("send_email").action.summary();
-        assert_eq!(call, "call_tool send_email");
+        assert_eq!(call, "call_tool send_email (28 argument bytes)");
         assert!(!call.contains("billing@example.com"));
     }
 }
