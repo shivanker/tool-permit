@@ -55,7 +55,7 @@ use serde_json::{Map, Number, Value, json};
 use tonic::{Request, Response};
 use tracing::warn;
 
-use crate::hook::{DO_NOT_RETRY, denied_by_rule_message, not_approved_message};
+use crate::hook::{DO_NOT_RETRY, denied_by_rule_message, not_approved_message, over_limit_message};
 use crate::policy::{HOOK_METHODS, Outcome, Policy, Verdict, key};
 use crate::proto::envoy::service::auth::v3::authorization_server::{
     Authorization, AuthorizationServer,
@@ -220,17 +220,27 @@ impl Gate {
                 let denied = Decision::Deny {
                     reason: String::new(),
                 };
-                self.queue
-                    .record_decided(incoming.into_call(question), denied, decisive.rule);
+                // Refused either way. Over the limit it is not recorded, so
+                // that refused messages cannot fill the history.
+                if self.queue.admit(agent).is_ok() {
+                    self.queue
+                        .record_decided(incoming.into_call(question), denied, decisive.rule);
+                }
                 Reply::Deny { id, message }
             }
-            Outcome::Ask => match self.queue.ask(incoming.into_call(question)).await {
-                Status::Approved => Reply::Allow,
-                status => Reply::Deny {
-                    id,
-                    message: not_approved_message(&status, self.queue.max_wait()),
-                },
-            },
+            Outcome::Ask => {
+                if let Err(limit) = self.queue.admit(agent) {
+                    let message = over_limit_message(&limit);
+                    return Reply::Deny { id, message };
+                }
+                match self.queue.ask(incoming.into_call(question)).await {
+                    Status::Approved => Reply::Allow,
+                    status => Reply::Deny {
+                        id,
+                        message: not_approved_message(&status, self.queue.max_wait()),
+                    },
+                }
+            }
         }
     }
 }
@@ -1232,6 +1242,30 @@ mod tests {
         // If the owner allows `logging/setLevel`, so is the log level.
         let permissive = gate_with("[defaults]\n\"logging/setLevel\" = \"allow\"");
         assert!(is_ok(&run(&permissive, post(&body)).await));
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_held_messages_stops_at_the_pending_limit() {
+        let gate = gate_with("");
+        let body = request("tasks/cancel", r#"{"taskId":"t"}"#);
+        let mut held = Vec::new();
+        while gate.queue.admit(Some("inbox-triage")).is_ok() {
+            held.push(hold(&gate, post_with(&[], &body)).await);
+        }
+        let waiting = gate.queue.pending().len();
+
+        assert!(!is_ok(&run(&gate, post_with(&[], &body)).await));
+        assert_eq!(gate.queue.pending().len(), waiting);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_of_refused_messages_is_refused_but_not_all_recorded() {
+        let gate = gate_with("");
+        let body = request("no/such-method", "{}");
+        for _ in 0..200 {
+            assert!(!is_ok(&run(&gate, post_with(&[], &body)).await));
+        }
+        assert_eq!(gate.queue.recent(1000).len(), 120);
     }
 
     #[tokio::test]

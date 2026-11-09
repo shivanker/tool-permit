@@ -24,7 +24,7 @@ use crate::proto::{
     mcp_request_result, mcp_response_result,
 };
 use crate::questions::Questions;
-use crate::queue::{Action, Call, Correlation, Decision, Queue, Status};
+use crate::queue::{Action, Call, Correlation, Decision, OverLimit, Queue, Status};
 
 /// The metadata keys that tool-permit reads. The agentgateway config sets
 /// them on the processor with CEL expressions:
@@ -120,23 +120,31 @@ impl ExtMcp for Hook {
         // The policy decides for the agent and the method. The owner decides
         // only when the outcome is `ask`.
         let verdict = self.policy.decide(call.agent.as_deref(), &request.method);
-        let result = match verdict.outcome {
-            Outcome::Allow => {
+        let admitted = self.queue.admit(call.agent.as_deref());
+        let result = match (verdict.outcome, admitted) {
+            (Outcome::Deny, admitted) => {
+                let message = denied_by_rule_message(&verdict.rule);
+                // The call is refused either way. Over the limit, it is not
+                // recorded, so that refused calls cannot fill the history.
+                if admitted.is_ok() {
+                    // The rule says why. The owner gave no reason.
+                    let denied = Decision::Deny {
+                        reason: String::new(),
+                    };
+                    self.queue.record_decided(call, denied, verdict.rule);
+                }
+                refuse(Code::PermissionDenied, message)
+            }
+            // Every call that runs must be in the history, so a call that
+            // cannot be recorded cannot run.
+            (_, Err(limit)) => refuse(Code::PermissionDenied, over_limit_message(&limit)),
+            (Outcome::Allow, Ok(())) => {
                 // The request records the call, and its result when it comes.
                 self.queue
                     .record_decided(call, Decision::Approve, verdict.rule);
                 pass()
             }
-            Outcome::Deny => {
-                let message = denied_by_rule_message(&verdict.rule);
-                // The rule says why. The owner gave no reason.
-                let denied = Decision::Deny {
-                    reason: String::new(),
-                };
-                self.queue.record_decided(call, denied, verdict.rule);
-                refuse(Code::PermissionDenied, message)
-            }
-            Outcome::Ask => match self.queue.ask(call).await {
+            (Outcome::Ask, Ok(())) => match self.queue.ask(call).await {
                 Status::Approved => pass(),
                 status => refuse(
                     Code::PermissionDenied,
@@ -305,6 +313,11 @@ pub(crate) fn not_approved_message(status: &Status, max_wait: Duration) -> Strin
         // any other.
         status => format!("Not approved (internal status {status:?}). {DO_NOT_RETRY}"),
     }
+}
+
+/// What the agent reads when it has too many requests in the queue.
+pub(crate) fn over_limit_message(limit: &OverLimit) -> String {
+    format!("Refused: {limit}. {DO_NOT_RETRY}")
 }
 
 /// What the agent reads when a rule of the policy refuses its call.
@@ -701,6 +714,22 @@ mod tests {
             serde_json::to_string(&arguments).unwrap(),
             r#"{"id":9007199254740993,"ratio":0.9235703739085933}"#
         );
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_calls_stops_at_the_pending_limit() {
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
+        let mut held = Vec::new();
+        while hook.queue.admit(Some("inbox-triage")).is_ok() {
+            held.push(hold(&hook, send_email()).await);
+        }
+        let waiting = hook.queue.pending().len();
+
+        let response = hook.check_request(Request::new(send_email())).await;
+        let (code, reason) = refusal(response.unwrap().into_inner());
+        assert_eq!(code, Code::PermissionDenied);
+        assert!(reason.starts_with("Refused: too many requests"), "{reason}");
+        assert_eq!(hook.queue.pending().len(), waiting);
     }
 
     #[tokio::test]

@@ -12,11 +12,22 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 /// How long a queue with a journal keeps a finished request in memory. A
 /// tool result that arrives later is not recorded.
 const KEEP_FINISHED: Duration = Duration::from_secs(3600);
+
+/// How many requests of one agent can wait for the owner at the same time.
+/// Each pending request sends a notification, so this limits how hard one
+/// agent can flood the owner.
+const MAX_PENDING_PER_AGENT: usize = 50;
+
+/// How many new requests one agent can create at once.
+const BUDGET_BURST: f64 = 120.0;
+/// How many more it earns each second.
+const BUDGET_PER_SECOND: f64 = 2.0;
 
 /// Receives a copy of each request when it changes, in order.
 pub type Journal = mpsc::UnboundedSender<Request>;
@@ -226,6 +237,15 @@ pub enum Event {
     ResultRecorded(RequestId),
 }
 
+/// Why the queue takes no more requests from an agent for now.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OverLimit {
+    #[error("too many requests from this agent are waiting for the owner")]
+    TooManyPending,
+    #[error("this agent is creating requests too fast")]
+    TooFast,
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DecideError {
     #[error("no request with ID {0}")]
@@ -255,6 +275,15 @@ struct State {
     waiters: HashMap<RequestId, oneshot::Sender<()>>,
     /// Finds the request for a tool result.
     by_correlation: HashMap<Correlation, RequestId>,
+    /// Each agent's budget for new requests. The agents come from the API
+    /// keys in the gateway config, so this stays small.
+    budgets: HashMap<Option<String>, Budget>,
+}
+
+/// What one agent can still spend on new requests.
+struct Budget {
+    tokens: f64,
+    updated: Instant,
 }
 
 impl Queue {
@@ -313,6 +342,40 @@ impl Queue {
             .filter(|request| request.status == Status::Pending)
             .cloned()
             .collect()
+    }
+
+    /// Checks that the agent can add a request to the queue, and takes one
+    /// from its budget. Call this before `ask` and `record_decided`.
+    ///
+    /// agentgateway applies its rate limit after the gate, so that limit
+    /// cannot stop a flood of messages that the gate holds or records.
+    pub fn admit(&self, agent: Option<&str>) -> Result<(), OverLimit> {
+        let mut state = self.state();
+        let pending = state
+            .requests
+            .values()
+            .filter(|request| request.status == Status::Pending)
+            .filter(|request| request.call.agent.as_deref() == agent)
+            .count();
+        if pending >= MAX_PENDING_PER_AGENT {
+            return Err(OverLimit::TooManyPending);
+        }
+        let now = Instant::now();
+        let budget = state
+            .budgets
+            .entry(agent.map(str::to_owned))
+            .or_insert(Budget {
+                tokens: BUDGET_BURST,
+                updated: now,
+            });
+        let earned = now.duration_since(budget.updated).as_secs_f64() * BUDGET_PER_SECOND;
+        budget.tokens = (budget.tokens + earned).min(BUDGET_BURST);
+        budget.updated = now;
+        if budget.tokens < 1.0 {
+            return Err(OverLimit::TooFast);
+        }
+        budget.tokens -= 1.0;
+        Ok(())
     }
 
     /// Adds the call as a pending request, then waits for the owner's
@@ -507,7 +570,6 @@ impl Drop for AbandonOnDrop<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use tokio::time::Instant;
 
     const HOUR: Duration = Duration::from_secs(3600);
 
@@ -921,6 +983,38 @@ mod tests {
         }
         let prompt: Action = serde_json::from_str(r#"{"kind":"get_prompt","name":"p"}"#).unwrap();
         assert_eq!(prompt.summary(), "get_prompt p");
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_have_only_so_many_pending_requests() {
+        let queue = Queue::new(HOUR);
+        let agent = Some("inbox-triage");
+        let mut waiting: Vec<_> = (0..MAX_PENDING_PER_AGENT)
+            .map(|_| queue.create(call("send_email")))
+            .collect();
+        assert_eq!(queue.admit(agent), Err(OverLimit::TooManyPending));
+        assert_eq!(queue.admit(Some("research-bot")), Ok(()));
+
+        let (id, _) = waiting.pop().unwrap();
+        queue.decide(id, Decision::Approve).unwrap();
+        assert_eq!(queue.admit(agent), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_over_its_budget_waits_for_more() {
+        let queue = Queue::new(HOUR);
+        let agent = Some("inbox-triage");
+        for _ in 0..BUDGET_BURST as usize {
+            assert_eq!(queue.admit(agent), Ok(()));
+        }
+        assert_eq!(queue.admit(agent), Err(OverLimit::TooFast));
+        assert_eq!(queue.admit(Some("research-bot")), Ok(()));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..BUDGET_PER_SECOND as usize {
+            assert_eq!(queue.admit(agent), Ok(()));
+        }
+        assert_eq!(queue.admit(agent), Err(OverLimit::TooFast));
     }
 
     #[test]
