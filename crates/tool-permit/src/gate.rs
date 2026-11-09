@@ -98,7 +98,7 @@ const RPC_PERMISSION_DENIED: i32 = 7;
 
 /// The `_meta` keys that MCP defines, or that carry tracing. Any other key
 /// is an extra: it is a way to send data to the tool server.
-const KNOWN_META: [&str; 7] = [
+const KNOWN_META: [&str; 14] = [
     "progressToken",
     "traceparent",
     "tracestate",
@@ -106,6 +106,15 @@ const KNOWN_META: [&str; 7] = [
     "io.modelcontextprotocol/protocolVersion",
     "io.modelcontextprotocol/clientInfo",
     "io.modelcontextprotocol/clientCapabilities",
+    // Bookkeeping that Claude Code 2.1 adds to each tool call.
+    "claudecode/toolUseId",
+    // Bookkeeping that Codex 0.167 adds to each tool call.
+    "callId",
+    "itemId",
+    "sessionId",
+    "threadId",
+    "windowId",
+    "x-codex-turn-metadata",
 ];
 
 /// A `_meta` key that sets the log level, like `logging/setLevel`.
@@ -1174,7 +1183,7 @@ mod tests {
         let gate = gate_with("");
         let known = request(
             "tools/list",
-            r#"{"_meta":{"progressToken":1,"traceparent":"00-a-b-01","io.modelcontextprotocol/clientInfo":{"name":"c"}}}"#,
+            r#"{"_meta":{"progressToken":1,"traceparent":"00-a-b-01","io.modelcontextprotocol/clientInfo":{"name":"c"},"claudecode/toolUseId":"t","callId":"c","x-codex-turn-metadata":{"model":"m"}}}"#,
         );
         assert!(is_ok(&run(&gate, post(&known)).await));
         assert!(gate.queue.recent(10).is_empty());
