@@ -3,9 +3,19 @@
 
 export type Status = 'pending' | 'approved' | 'denied' | 'expired' | 'abandoned'
 
+/** Something in a message that tool-permit does not know. */
+export interface Extra {
+  place: 'meta' | 'header'
+  /** The `_meta` key, or the header name. */
+  name: string
+  /** The header value, or the `_meta` value as JSON text. */
+  value: string
+}
+
 export type Action =
   | { kind: 'call_tool'; tool: string; arguments: unknown }
   | { kind: 'read_resource'; uri: string }
+  | { kind: 'message'; method: string; params: string | null; extras: Extra[] }
 
 /** A tool call that an agent made, as the API shows it. */
 export interface ToolRequest {

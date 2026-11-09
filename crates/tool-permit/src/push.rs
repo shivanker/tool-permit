@@ -20,7 +20,7 @@ use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPa
 use web_push_native::p256::PublicKey;
 use web_push_native::{Auth, WebPushBuilder};
 
-use crate::queue::{Action, Event, Queue, Request};
+use crate::queue::{Action, Event, Queue, Request, Status};
 use crate::store::{Store, Subscription};
 
 /// How long a push service keeps a notification for a device that is
@@ -64,6 +64,7 @@ impl Message {
         let action = match &request.call.action {
             Action::CallTool { name, .. } => format!("use {name}"),
             Action::ReadResource { uri } => format!("read {}", shorten(uri, 60)),
+            Action::Message { method, .. } => format!("send {}", shorten(method, 60)),
         };
         let server = match &request.call.server {
             Some(server) => format!(" on {server}"),
@@ -130,9 +131,13 @@ impl Push {
             loop {
                 match events.recv().await {
                     Ok(Event::Created(id)) => {
+                        // A request that a rule decided has nothing to ask.
                         let Some(request) = queue.get(id) else {
                             continue;
                         };
+                        if request.status != Status::Pending {
+                            continue;
+                        }
                         let push = self.clone();
                         tokio::spawn(async move {
                             let message = Message::for_request(&request);
@@ -283,7 +288,7 @@ mod tests {
     use web_push_native::p256::elliptic_curve::sec1::ToEncodedPoint;
 
     use super::*;
-    use crate::queue::{Call, Correlation, RequestId};
+    use crate::queue::{Call, Correlation, Decision, RequestId};
     use crate::store::SubscriptionKeys;
 
     const SOON: Duration = Duration::from_secs(10);
@@ -397,6 +402,20 @@ mod tests {
         assert_eq!(message, expected);
     }
 
+    #[test]
+    fn a_message_request_names_the_method_and_never_the_params() {
+        let mut request = request(8);
+        request.call.server = None;
+        request.call.action = Action::Message {
+            method: "tasks/update".into(),
+            params: Some(r#"{"inputResponses":{"password":"hunter2"}}"#.into()),
+            extras: vec![],
+        };
+        let message = Message::for_request(&request);
+        assert_eq!(message.title, "inbox-triage wants to send tasks/update");
+        assert!(!format!("{message:?}").contains("hunter2"));
+    }
+
     #[tokio::test]
     async fn the_key_is_created_once_and_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -499,6 +518,31 @@ mod tests {
         assert_eq!(sent.unwrap(), 0);
         service.next().await;
         assert!(store.subscriptions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_a_rule_decided_sends_no_notification() {
+        let mut service = FakePushService::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_memory().await.unwrap();
+        let phone = Device::new(8);
+        let url = format!("{}/push/phone", service.url);
+        store
+            .add_subscription(&phone.subscription(url))
+            .await
+            .unwrap();
+        let push = Push::new(dir.path(), CONTACT.into(), store.clone()).unwrap();
+        let queue = store.start_queue(Duration::from_secs(3600)).await.unwrap();
+        tokio::spawn(push.notify_new_requests(queue.clone()));
+
+        let reason = "denied by a rule".to_owned();
+        queue.record_decided(request(0).call, Decision::Deny { reason });
+        let call = request(0).call;
+        tokio::spawn(async move { queue.ask(call).await });
+
+        // The only notification is for the second request, the held one.
+        let (_, _, body) = service.next().await;
+        assert_eq!(phone.decrypt(&body)["tag"], "request-2");
     }
 
     #[tokio::test]

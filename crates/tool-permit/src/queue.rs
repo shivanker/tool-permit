@@ -51,6 +51,55 @@ pub enum Action {
     CallTool { name: String, arguments: Value },
     /// An MCP `resources/read`.
     ReadResource { uri: String },
+    /// Any other MCP message that the gate (see [`crate::gate`]) held or
+    /// refused: a request, a notification, a reply, or an HTTP request that
+    /// carries no message.
+    Message {
+        /// The policy key of the message: its method name, or a key that
+        /// starts with `:`, such as `:reply` (see [`crate::policy`]).
+        method: String,
+        /// The `params` of the message, or its `result` or `error`, as the
+        /// JSON text that the agent sent. `None` if the message has none.
+        #[serde(default)]
+        params: Option<String>,
+        /// What tool-permit does not know in the message.
+        #[serde(default)]
+        extras: Vec<Extra>,
+    },
+}
+
+impl Action {
+    /// A short description for logs. It never includes arguments, params or
+    /// header values, because they can hold secrets.
+    pub fn summary(&self) -> String {
+        match self {
+            Action::CallTool { name, .. } => format!("call_tool {name}"),
+            Action::ReadResource { .. } => "read_resource".to_owned(),
+            Action::Message { method, extras, .. } => {
+                format!("message {method} (extras: {})", extras.len())
+            }
+        }
+    }
+}
+
+/// Something in an MCP message that tool-permit does not know: an unknown
+/// `_meta` entry, or an unknown HTTP header. The owner sees it, because it
+/// can carry data to the tool server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extra {
+    pub place: Place,
+    /// The `_meta` key, or the header name.
+    pub name: String,
+    /// The header value, or the `_meta` value as JSON text.
+    pub value: String,
+}
+
+/// Where an [`Extra`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    Meta,
+    Header,
 }
 
 /// The values that connect a tool result to its call. agentgateway sends
@@ -251,6 +300,16 @@ impl Queue {
         }
     }
 
+    /// Records a call that was decided without the owner, by a rule of the
+    /// policy. The request is final when it appears, and nobody waits for it.
+    /// Returns its ID.
+    pub fn record_decided(&self, call: Call, decision: Decision) -> RequestId {
+        let mut state = self.state();
+        let id = self.insert(&mut state, call, decision.into());
+        let _ = self.inner.events.send(Event::Finished(id));
+        id
+    }
+
     /// Records the owner's decision. A decision is final, so this fails if
     /// the request is not pending.
     pub fn decide(&self, id: RequestId, decision: Decision) -> Result<(), DecideError> {
@@ -275,30 +334,38 @@ impl Queue {
     fn create(&self, call: Call) -> (RequestId, oneshot::Receiver<()>) {
         let (wake, decided) = oneshot::channel();
         let mut state = self.state();
+        let id = self.insert(&mut state, call, Status::Pending);
+        state.waiters.insert(id, wake);
+        (id, decided)
+    }
+
+    /// Adds a request with this status, saves it, and sends `Created`. The
+    /// caller holds the lock.
+    fn insert(&self, state: &mut State, call: Call, status: Status) -> RequestId {
         if self.inner.journal.is_some() {
-            forget_old_requests(&mut state);
+            forget_old_requests(state);
         }
         state.next_id += 1;
         let id = RequestId(state.next_id);
-        info!(%id, agent = ?call.agent, action = ?call.action, "call is waiting for approval");
+        info!(%id, agent = ?call.agent, action = %call.action.summary(), ?status, "new request");
         if let Some(correlation) = &call.correlation {
             state.by_correlation.insert(correlation.clone(), id);
         }
+        let now = SystemTime::now();
         let request = Request {
             id,
             call,
-            status: Status::Pending,
-            created: SystemTime::now(),
-            finished: None,
+            finished: (status != Status::Pending).then_some(now),
+            status,
+            created: now,
             result: None,
         };
         self.save(&request);
         state.requests.insert(id, request);
-        state.waiters.insert(id, wake);
         // Send while the lock is held, so subscribers see events in the same
         // order as the changes. A send fails only when nobody subscribes.
         let _ = self.inner.events.send(Event::Created(id));
-        (id, decided)
+        id
     }
 
     /// Gives a pending request its final status, and wakes its `ask` call.
@@ -632,5 +699,89 @@ mod tests {
             started: "other".into(),
         };
         assert_eq!(queue.record_result(&unknown, "{}".into()), None);
+    }
+
+    fn message(method: &str) -> Call {
+        Call {
+            agent: Some("inbox-triage".into()),
+            server: None,
+            action: Action::Message {
+                method: method.into(),
+                params: Some(r#"{"taskId":"t-1"}"#.into()),
+                extras: vec![Extra {
+                    place: Place::Header,
+                    name: "x-extra".into(),
+                    value: "value".into(),
+                }],
+            },
+            correlation: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_decision_is_final_at_once() {
+        let (journal, mut saved) = mpsc::unbounded_channel();
+        let queue = Queue::with_journal(HOUR, 0, journal);
+        let mut events = queue.subscribe();
+
+        let deny = Decision::Deny {
+            reason: "by a rule".into(),
+        };
+        let id = queue.record_decided(message("tasks/update"), deny);
+
+        let request = queue.get(id).unwrap();
+        assert_eq!(
+            request.status,
+            Status::Denied {
+                reason: "by a rule".into()
+            }
+        );
+        assert!(request.finished.is_some());
+        assert!(queue.pending().is_empty());
+        assert_eq!(events.recv().await.unwrap(), Event::Created(id));
+        assert_eq!(events.recv().await.unwrap(), Event::Finished(id));
+        // The journal gets the request once, in its final state.
+        assert_eq!(saved.recv().await.unwrap().status, request.status);
+        assert!(saved.try_recv().is_err(), "no other changes");
+        // Nobody can decide it again.
+        assert!(matches!(
+            queue.decide(id, Decision::Approve),
+            Err(DecideError::AlreadyFinal { .. })
+        ));
+    }
+
+    #[test]
+    fn a_message_action_survives_json_and_old_rows_still_load() {
+        let action = message("tasks/update").action;
+        let text = serde_json::to_string(&action).unwrap();
+        assert!(text.contains(r#""kind":"message""#), "{text}");
+        assert!(text.contains(r#""place":"header""#), "{text}");
+        assert_eq!(serde_json::from_str::<Action>(&text).unwrap(), action);
+
+        // The fields after `method` have defaults.
+        let bare: Action = serde_json::from_str(r#"{"kind":"message","method":":reply"}"#).unwrap();
+        assert_eq!(
+            bare,
+            Action::Message {
+                method: ":reply".into(),
+                params: None,
+                extras: vec![]
+            }
+        );
+        // A row from before the gate existed.
+        let old = r#"{"kind":"call_tool","name":"send_email","arguments":{"to":"a"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Action>(old).unwrap(),
+            Action::CallTool { .. }
+        ));
+    }
+
+    #[test]
+    fn the_summary_for_logs_hides_the_contents() {
+        let summary = message("tasks/update").action.summary();
+        assert_eq!(summary, "message tasks/update (extras: 1)");
+        let call = call("send_email").action.summary();
+        assert_eq!(call, "call_tool send_email");
+        assert!(!call.contains("billing@example.com"));
     }
 }

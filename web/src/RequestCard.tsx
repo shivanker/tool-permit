@@ -63,6 +63,30 @@ function Arguments({ request }: { request: ToolRequest }) {
       </dl>
     )
   }
+  if (action.kind === 'message') {
+    return (
+      <dl className="args">
+        <div className="arg">
+          <dt>message</dt>
+          <dd>{action.method}</dd>
+        </div>
+        {action.params !== null ? (
+          <div className="arg">
+            <dt>params</dt>
+            <dd>{action.params}</dd>
+          </div>
+        ) : null}
+        {action.extras.map((extra) => (
+          <div key={`${extra.place}:${extra.name}`} className="arg">
+            <dt>
+              {extra.place === 'header' ? 'unknown header' : 'unknown _meta'} {extra.name}
+            </dt>
+            <dd>{extra.value}</dd>
+          </div>
+        ))}
+      </dl>
+    )
+  }
   const args = action.arguments
   if (args && typeof args === 'object' && !Array.isArray(args)) {
     const entries = Object.entries(args as Record<string, unknown>)

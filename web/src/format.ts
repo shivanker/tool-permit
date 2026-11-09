@@ -2,7 +2,9 @@ import type { ToolRequest } from './api'
 
 /** What the request does, for example `gmail.send_email`. */
 export function target(request: ToolRequest): string {
-  const name = request.action.kind === 'call_tool' ? request.action.tool : 'read resource'
+  const action = request.action
+  const name =
+    action.kind === 'call_tool' ? action.tool : action.kind === 'message' ? action.method : 'read resource'
   return request.server ? `${request.server}.${name}` : name
 }
 

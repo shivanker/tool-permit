@@ -30,7 +30,7 @@ use tracing::{error, info, warn};
 
 use crate::auth::{CODE_LIFETIME, OwnerToken, SESSION_COOKIE, SignInCodes, find_cookie};
 use crate::push::{self, Message, Push};
-use crate::queue::{Action, DecideError, Decision, Event, Queue, Request, RequestId};
+use crate::queue::{Action, DecideError, Decision, Event, Extra, Queue, Request, RequestId};
 use crate::store::{Store, Subscription};
 use crate::web;
 
@@ -424,8 +424,18 @@ struct RequestView {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ActionView {
-    CallTool { tool: String, arguments: Value },
-    ReadResource { uri: String },
+    CallTool {
+        tool: String,
+        arguments: Value,
+    },
+    ReadResource {
+        uri: String,
+    },
+    Message {
+        method: String,
+        params: Option<String>,
+        extras: Vec<Extra>,
+    },
 }
 
 impl From<&Request> for RequestView {
@@ -437,6 +447,15 @@ impl From<&Request> for RequestView {
                 arguments: arguments.clone(),
             },
             Action::ReadResource { uri } => ActionView::ReadResource { uri: uri.clone() },
+            Action::Message {
+                method,
+                params,
+                extras,
+            } => ActionView::Message {
+                method: method.clone(),
+                params: params.clone(),
+                extras: extras.clone(),
+            },
         };
         Self {
             id: request.id.0,

@@ -13,7 +13,9 @@ use tokio::time::timeout;
 use tool_permit::api;
 use tool_permit::auth::OwnerToken;
 use tool_permit::push::Push;
-use tool_permit::queue::{Action, Call, Correlation, Event, Queue, RequestId, Status};
+use tool_permit::queue::{
+    Action, Call, Correlation, Decision, Event, Extra, Place, Queue, RequestId, Status,
+};
 use tool_permit::store::Store;
 
 const TOKEN: &str = "test-owner-token-0123456789";
@@ -289,6 +291,43 @@ async fn the_history_lists_the_newest_request_first() {
         .await
         .unwrap();
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_message_request_shows_its_method_params_and_extras() {
+    let server = Server::start().await;
+    let deny = Decision::Deny {
+        reason: "by a rule".into(),
+    };
+    let call = Call {
+        agent: Some("inbox-triage".into()),
+        server: None,
+        action: Action::Message {
+            method: "tasks/update".into(),
+            params: Some(r#"{"taskId": "t-1"}"#.into()),
+            extras: vec![Extra {
+                place: Place::Header,
+                name: "x-extra".into(),
+                value: "value".into(),
+            }],
+        },
+        correlation: None,
+    };
+    let id = server.queue.record_decided(call, deny);
+
+    let shown = server.get(&format!("/api/requests/{id}")).send().await;
+    let shown = json(shown.unwrap()).await;
+    assert_eq!(
+        shown["action"],
+        json!({
+            "kind": "message",
+            "method": "tasks/update",
+            "params": r#"{"taskId": "t-1"}"#,
+            "extras": [{"place": "header", "name": "x-extra", "value": "value"}],
+        })
+    );
+    assert_eq!(shown["status"], "denied");
+    assert_eq!(shown["reason"], "by a rule");
 }
 
 #[tokio::test]
