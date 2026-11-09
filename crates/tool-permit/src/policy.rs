@@ -336,6 +336,11 @@ mod tests {
     }
 
     #[test]
+    fn the_policy_file_of_a_new_deployment_is_valid() {
+        Policy::parse(include_str!("../../../deploy/policy.toml")).unwrap();
+    }
+
+    #[test]
     fn the_built_in_rules_match_the_design() {
         let policy = Policy::built_in();
         let table = [

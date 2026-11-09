@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Creates a tool-permit deployment in a new folder:
 #   compose.yaml               a copy of deploy/compose.yaml
+#   policy.toml                which messages are allowed, held or denied
 #   .env                       a new owner token for the approval app
 #   agentgateway/config.yaml   a new API key for each agent (hashes only)
 #   secrets.env                the owner token and the agent keys
@@ -42,6 +43,7 @@ sha256() {
 
 mkdir -p "$DIR/agentgateway"
 cp "$REPO/deploy/compose.yaml" "$DIR/compose.yaml"
+cp "$REPO/deploy/policy.toml" "$DIR/policy.toml"
 
 owner_token=$(random)
 (
@@ -71,7 +73,7 @@ awk -v keys="$keys" '
 ' "$REPO/deploy/agentgateway/config.yaml" > "$DIR/agentgateway/config.yaml"
 # agentgateway runs as another user, and the config has no secrets.
 chmod 755 "$DIR/agentgateway"
-chmod 644 "$DIR/agentgateway/config.yaml" "$DIR/compose.yaml"
+chmod 644 "$DIR/agentgateway/config.yaml" "$DIR/compose.yaml" "$DIR/policy.toml"
 
 cat <<EOF
 Created a tool-permit deployment in $DIR.
