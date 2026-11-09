@@ -44,13 +44,42 @@ pub struct Call {
 }
 
 /// What the call does.
+///
+/// `input_responses` and `request_state` are for a call that retries after
+/// the tool server asked for more input (`resultType: "input_required"`).
+/// `input_responses` is the agent's answer, as the JSON text that the agent
+/// sent. `request_state` is the opaque text that the tool server gave. Both
+/// have defaults, so a row that an older version saved still loads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     /// An MCP `tools/call`.
-    CallTool { name: String, arguments: Value },
+    CallTool {
+        name: String,
+        arguments: Value,
+        #[serde(default)]
+        input_responses: Option<String>,
+        #[serde(default)]
+        request_state: Option<String>,
+    },
     /// An MCP `resources/read`.
-    ReadResource { uri: String },
+    ReadResource {
+        uri: String,
+        #[serde(default)]
+        input_responses: Option<String>,
+        #[serde(default)]
+        request_state: Option<String>,
+    },
+    /// An MCP `prompts/get`.
+    GetPrompt {
+        name: String,
+        #[serde(default)]
+        arguments: Value,
+        #[serde(default)]
+        input_responses: Option<String>,
+        #[serde(default)]
+        request_state: Option<String>,
+    },
     /// Any other MCP message that the gate (see [`crate::gate`]) held or
     /// refused: a request, a notification, a reply, or an HTTP request that
     /// carries no message.
@@ -75,6 +104,7 @@ impl Action {
         match self {
             Action::CallTool { name, .. } => format!("call_tool {name}"),
             Action::ReadResource { .. } => "read_resource".to_owned(),
+            Action::GetPrompt { name, .. } => format!("get_prompt {name}"),
             Action::Message { method, extras, .. } => {
                 format!("message {method} (extras: {})", extras.len())
             }
@@ -484,6 +514,8 @@ mod tests {
             action: Action::CallTool {
                 name: tool.into(),
                 arguments: json!({"to": "billing@example.com"}),
+                input_responses: None,
+                request_state: None,
             },
             correlation: Some(Correlation {
                 session: Some("session-1".into()),
@@ -834,12 +866,55 @@ mod tests {
                 extras: vec![]
             }
         );
-        // A row from before the gate existed.
+    }
+
+    #[test]
+    fn rows_from_before_retries_and_prompts_still_load() {
+        // A row from before the gate existed, and one from before the fields
+        // `input_responses` and `request_state`.
         let old = r#"{"kind":"call_tool","name":"send_email","arguments":{"to":"a"}}"#;
-        assert!(matches!(
+        assert_eq!(
             serde_json::from_str::<Action>(old).unwrap(),
-            Action::CallTool { .. }
-        ));
+            Action::CallTool {
+                name: "send_email".into(),
+                arguments: json!({"to": "a"}),
+                input_responses: None,
+                request_state: None,
+            }
+        );
+        let old = r#"{"kind":"read_resource","uri":"mem://a"}"#;
+        assert_eq!(
+            serde_json::from_str::<Action>(old).unwrap(),
+            Action::ReadResource {
+                uri: "mem://a".into(),
+                input_responses: None,
+                request_state: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_retry_and_a_prompt_survive_json() {
+        let actions = [
+            Action::CallTool {
+                name: "send".into(),
+                arguments: json!({"id": 9007199254740993_u64}),
+                input_responses: Some(r#"{ "q": {"action": "accept"} }"#.into()),
+                request_state: Some("state-1".into()),
+            },
+            Action::GetPrompt {
+                name: "summarize".into(),
+                arguments: Value::Null,
+                input_responses: None,
+                request_state: Some("state-2".into()),
+            },
+        ];
+        for action in actions {
+            let text = serde_json::to_string(&action).unwrap();
+            assert_eq!(serde_json::from_str::<Action>(&text).unwrap(), action);
+        }
+        let prompt: Action = serde_json::from_str(r#"{"kind":"get_prompt","name":"p"}"#).unwrap();
+        assert_eq!(prompt.summary(), "get_prompt p");
     }
 
     #[test]

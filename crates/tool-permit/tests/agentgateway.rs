@@ -584,6 +584,8 @@ async fn an_approved_call_runs_and_its_result_is_recorded() {
         Action::CallTool {
             name: "send_email".into(),
             arguments: send_email_args(),
+            input_responses: None,
+            request_state: None,
         }
     );
     let correlation = request.call.correlation.as_ref().expect("no correlation");

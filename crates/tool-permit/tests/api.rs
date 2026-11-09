@@ -97,6 +97,8 @@ fn call(tool: &str) -> Call {
         action: Action::CallTool {
             name: tool.into(),
             arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
+            input_responses: None,
+            request_state: None,
         },
         correlation: Some(Correlation {
             session: Some("session-1".into()),
@@ -192,6 +194,8 @@ async fn the_owner_approves_a_held_call() {
                 {"key": "subject", "kind": "string", "text": "Re: Invoice"},
                 {"key": "to", "kind": "string", "text": "billing@example.com"},
             ],
+            "input_responses": null,
+            "request_state": null,
         })
     );
     assert!(request["created"].as_str().unwrap().ends_with('Z'));
@@ -311,6 +315,8 @@ async fn action_of_call_with(server: &Server, arguments: &str) -> Value {
             name: "set_flags".into(),
             // Read the text as the hook does, so a number is read as it is.
             arguments: serde_json::from_str(arguments).unwrap(),
+            input_responses: None,
+            request_state: None,
         },
         correlation: None,
     };
@@ -353,6 +359,78 @@ async fn a_big_number_is_shown_exactly() {
     let raw = server.get("/api/requests?limit=1").send().await.unwrap();
     let raw = raw.text().await.unwrap();
     assert!(raw.contains(r#""text":"9007199254740993""#), "{raw}");
+}
+
+#[tokio::test]
+async fn a_prompt_and_a_retry_show_every_field_as_text() {
+    let server = Server::start().await;
+    let answers = r#"{ "q1": {"action": "accept", "content": {"n": 18446744073709551617}} }"#;
+    let calls = [
+        Action::GetPrompt {
+            name: "summarize".into(),
+            arguments: json!({"topic": "invoices", "count": 3}),
+            input_responses: None,
+            request_state: None,
+        },
+        Action::CallTool {
+            name: "send_email".into(),
+            arguments: json!({}),
+            input_responses: Some(answers.into()),
+            request_state: Some("opaque <b>state</b>".into()),
+        },
+        Action::ReadResource {
+            uri: "mem://inbox/1".into(),
+            input_responses: Some(answers.into()),
+            request_state: Some("s".into()),
+        },
+    ];
+    let mut shown = Vec::new();
+    for action in calls {
+        let call = Call {
+            agent: Some("inbox-triage".into()),
+            server: Some("gmail".into()),
+            action,
+            correlation: None,
+        };
+        let rule = r#"defaults."*" = "allow""#;
+        let id = server.queue.record_decided(call, Decision::Approve, rule);
+        let request = server.get(&format!("/api/requests/{id}")).send().await;
+        shown.push(json(request.unwrap()).await["action"].clone());
+    }
+    assert_eq!(
+        shown[0],
+        json!({
+            "kind": "get_prompt",
+            "name": "summarize",
+            "arguments": [
+                {"key": "count", "kind": "number", "text": "3"},
+                {"key": "topic", "kind": "string", "text": "invoices"},
+            ],
+            "input_responses": null,
+            "request_state": null,
+        })
+    );
+    // The answers are text, exactly as the agent sent them, even a number that
+    // is too big for a JavaScript number. The state is text too.
+    assert_eq!(
+        shown[1],
+        json!({
+            "kind": "call_tool",
+            "tool": "send_email",
+            "arguments": [],
+            "input_responses": answers,
+            "request_state": "opaque <b>state</b>",
+        })
+    );
+    assert_eq!(
+        shown[2],
+        json!({
+            "kind": "read_resource",
+            "uri": "mem://inbox/1",
+            "input_responses": answers,
+            "request_state": "s",
+        })
+    );
 }
 
 #[tokio::test]

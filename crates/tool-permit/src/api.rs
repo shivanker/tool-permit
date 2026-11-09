@@ -423,15 +423,29 @@ struct RequestView {
     result: Option<Value>,
 }
 
+/// The action of a request. `input_responses` and `request_state` are for a
+/// call that retries after the tool server asked for more input. They are
+/// text: `input_responses` is the JSON that the agent sent, and the browser
+/// shows it as it is.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ActionView {
     CallTool {
         tool: String,
         arguments: Vec<ArgumentView>,
+        input_responses: Option<String>,
+        request_state: Option<String>,
     },
     ReadResource {
         uri: String,
+        input_responses: Option<String>,
+        request_state: Option<String>,
+    },
+    GetPrompt {
+        name: String,
+        arguments: Vec<ArgumentView>,
+        input_responses: Option<String>,
+        request_state: Option<String>,
     },
     Message {
         method: String,
@@ -444,11 +458,37 @@ impl From<&Request> for RequestView {
     fn from(request: &Request) -> Self {
         let call = &request.call;
         let action = match &call.action {
-            Action::CallTool { name, arguments } => ActionView::CallTool {
+            Action::CallTool {
+                name,
+                arguments,
+                input_responses,
+                request_state,
+            } => ActionView::CallTool {
                 tool: name.clone(),
                 arguments: argument_views(arguments),
+                input_responses: input_responses.clone(),
+                request_state: request_state.clone(),
             },
-            Action::ReadResource { uri } => ActionView::ReadResource { uri: uri.clone() },
+            Action::ReadResource {
+                uri,
+                input_responses,
+                request_state,
+            } => ActionView::ReadResource {
+                uri: uri.clone(),
+                input_responses: input_responses.clone(),
+                request_state: request_state.clone(),
+            },
+            Action::GetPrompt {
+                name,
+                arguments,
+                input_responses,
+                request_state,
+            } => ActionView::GetPrompt {
+                name: name.clone(),
+                arguments: argument_views(arguments),
+                input_responses: input_responses.clone(),
+                request_state: request_state.clone(),
+            },
             Action::Message {
                 method,
                 params,

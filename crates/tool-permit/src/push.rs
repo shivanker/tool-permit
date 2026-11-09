@@ -20,7 +20,8 @@ use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPa
 use web_push_native::p256::PublicKey;
 use web_push_native::{Auth, WebPushBuilder};
 
-use crate::queue::{Action, Event, Queue, Request, Status};
+use crate::policy::key;
+use crate::queue::{Action, Event, Extra, Place, Queue, Request, Status};
 use crate::store::{Store, Subscription};
 
 /// How long a push service keeps a notification for a device that is
@@ -62,9 +63,10 @@ impl Message {
     pub fn for_request(request: &Request) -> Self {
         let agent = request.call.agent.as_deref().unwrap_or("An agent");
         let action = match &request.call.action {
-            Action::CallTool { name, .. } => format!("use {name}"),
-            Action::ReadResource { uri } => format!("read {}", shorten(uri, 60)),
-            Action::Message { method, .. } => format!("send {}", shorten(method, 60)),
+            Action::CallTool { name, .. } => format!("use {}", shorten(name, 60)),
+            Action::ReadResource { uri, .. } => format!("read {}", shorten(uri, 60)),
+            Action::GetPrompt { name, .. } => format!("get the prompt {}", shorten(name, 60)),
+            Action::Message { method, extras, .. } => describe_message(method, extras),
         };
         let server = match &request.call.server {
             Some(server) => format!(" on {server}"),
@@ -77,6 +79,29 @@ impl Message {
             tag: format!("request-{}", request.id),
         }
     }
+}
+
+/// What a held message does, in words: the method, and whether it has extras.
+/// It never repeats the params or the values of the extras, because a push
+/// service sees where a notification goes, and a phone shows it on the lock
+/// screen.
+fn describe_message(method: &str, extras: &[Extra]) -> String {
+    let what = match method {
+        key::STREAM => "open a stream of messages".to_owned(),
+        key::CLOSE_SESSION => "close its session".to_owned(),
+        key::REPLY => "answer the tool server".to_owned(),
+        key::REPEAT_INITIALIZE => "start its session again".to_owned(),
+        method => format!("send {}", shorten(method, 60)),
+    };
+    let headers = extras.iter().any(|extra| extra.place == Place::Header);
+    let meta = extras.iter().any(|extra| extra.place == Place::Meta);
+    let with = match (headers, meta) {
+        (true, true) => " with unknown headers and _meta",
+        (true, false) => " with unknown headers",
+        (false, true) => " with unknown _meta",
+        (false, false) => "",
+    };
+    format!("{what}{with}")
 }
 
 fn shorten(text: &str, max_chars: usize) -> String {
@@ -377,6 +402,8 @@ mod tests {
                 action: Action::CallTool {
                     name: "send_email".into(),
                     arguments: json!({"to": "billing@example.com"}),
+                    input_responses: None,
+                    request_state: None,
                 },
                 correlation: Some(Correlation {
                     session: None,
@@ -415,6 +442,119 @@ mod tests {
         let message = Message::for_request(&request);
         assert_eq!(message.title, "inbox-triage wants to send tasks/update");
         assert!(!format!("{message:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn every_kind_of_request_has_text_that_names_what_it_does() {
+        let text = |action: Action| {
+            let mut request = request(9);
+            request.call.server = None;
+            request.call.action = action;
+            Message::for_request(&request).title
+        };
+        let retry = || {
+            (
+                Some(r#"{"q":"hunter2"}"#.to_owned()),
+                Some("state-abc".to_owned()),
+            )
+        };
+        let (input_responses, request_state) = retry();
+        assert_eq!(
+            text(Action::CallTool {
+                name: "send_email".into(),
+                arguments: json!({"to": "hunter2"}),
+                input_responses: input_responses.clone(),
+                request_state: request_state.clone(),
+            }),
+            "inbox-triage wants to use send_email"
+        );
+        assert_eq!(
+            text(Action::ReadResource {
+                uri: "mem://inbox/1".into(),
+                input_responses: input_responses.clone(),
+                request_state: request_state.clone(),
+            }),
+            "inbox-triage wants to read mem://inbox/1"
+        );
+        assert_eq!(
+            text(Action::GetPrompt {
+                name: "summarize".into(),
+                arguments: json!({"topic": "hunter2"}),
+                input_responses,
+                request_state,
+            }),
+            "inbox-triage wants to get the prompt summarize"
+        );
+
+        let message = |method: &str| Action::Message {
+            method: method.into(),
+            params: Some(r#"{"x":"hunter2"}"#.into()),
+            extras: vec![],
+        };
+        let titles = [
+            ("tasks/update", "send tasks/update"),
+            (":stream", "open a stream of messages"),
+            (":close-session", "close its session"),
+            (":reply", "answer the tool server"),
+            (":repeat-initialize", "start its session again"),
+        ];
+        for (method, what) in titles {
+            assert_eq!(
+                text(message(method)),
+                format!("inbox-triage wants to {what}")
+            );
+        }
+    }
+
+    #[test]
+    fn push_text_says_when_a_message_has_extras_but_never_shows_them() {
+        let extra = |place, name: &str| Extra {
+            place,
+            name: name.into(),
+            value: "hunter2".into(),
+        };
+        let title = |extras: Vec<Extra>| {
+            let mut request = request(9);
+            request.call.server = None;
+            request.call.action = Action::Message {
+                method: "tools/list".into(),
+                params: None,
+                extras,
+            };
+            Message::for_request(&request).title
+        };
+        let header = || extra(Place::Header, "x-secret-name");
+        let meta = || extra(Place::Meta, "secret-key");
+        assert_eq!(
+            title(vec![header()]),
+            "inbox-triage wants to send tools/list with unknown headers"
+        );
+        assert_eq!(
+            title(vec![meta()]),
+            "inbox-triage wants to send tools/list with unknown _meta"
+        );
+        assert_eq!(
+            title(vec![header(), meta()]),
+            "inbox-triage wants to send tools/list with unknown headers and _meta"
+        );
+        let both = title(vec![header(), meta()]);
+        assert!(
+            !both.contains("hunter2") && !both.contains("secret"),
+            "{both}"
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_shortened() {
+        let mut request = request(9);
+        request.call.action = Action::GetPrompt {
+            name: "n".repeat(500),
+            arguments: Value::Null,
+            input_responses: None,
+            request_state: None,
+        };
+        let title = Message::for_request(&request).title;
+        assert!(title.chars().count() < 120, "{title}");
     }
 
     #[tokio::test]

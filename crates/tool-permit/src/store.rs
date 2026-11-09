@@ -272,6 +272,8 @@ mod tests {
             action: Action::CallTool {
                 name: tool.into(),
                 arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
+                input_responses: None,
+                request_state: None,
             },
             correlation: Some(Correlation {
                 session: Some("session-1".into()),
@@ -363,6 +365,67 @@ mod tests {
         assert_eq!(by_rule.rule.as_deref(), Some(rule));
         let by_owner = saved(&store, asked, |r| r.status == Status::Approved).await;
         assert_eq!(by_owner.rule, None);
+    }
+
+    #[tokio::test]
+    async fn rows_that_an_older_version_saved_still_load() {
+        let store = Store::in_memory().await.unwrap();
+        // The columns that version 0.1 had, and an action without the fields
+        // that came later: `input_responses`, `request_state` and `rule`.
+        let old_rows = [
+            (
+                1,
+                r#"{"kind":"call_tool","name":"send_email","arguments":{"to":"a@example.com"}}"#,
+            ),
+            (2, r#"{"kind":"read_resource","uri":"mem://inbox/1"}"#),
+        ];
+        for (id, action) in old_rows {
+            sqlx::query(
+                "INSERT INTO requests (id, created_ms, agent, server, action, status, finished_ms)
+                 VALUES (?, 1000, 'inbox-triage', 'gmail', ?, 'approved', 2000)",
+            )
+            .bind(id)
+            .bind(action)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let call = store.get(RequestId(1)).await.unwrap().unwrap();
+        assert_eq!(
+            call.call.action,
+            Action::CallTool {
+                name: "send_email".into(),
+                arguments: json!({"to": "a@example.com"}),
+                input_responses: None,
+                request_state: None,
+            }
+        );
+        assert_eq!((call.status, call.rule), (Status::Approved, None));
+        let read = store.get(RequestId(2)).await.unwrap().unwrap();
+        assert!(matches!(read.call.action, Action::ReadResource { .. }));
+        // The history lists them, too.
+        assert_eq!(store.recent(10).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_retry_and_a_prompt_survive_the_store() {
+        let store = Store::in_memory().await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+        let retry = Call {
+            action: Action::GetPrompt {
+                name: "summarize".into(),
+                arguments: json!({"topic": "invoices"}),
+                input_responses: Some(r#"{"q":{"action":"accept"}}"#.into()),
+                request_state: Some("state-1".into()),
+            },
+            ..call("unused")
+        };
+        let expected = retry.action.clone();
+        let id = queue.record_decided(retry, Decision::Approve, "built-in");
+
+        let saved = saved(&store, id, |_| true).await;
+        assert_eq!(saved.call.action, expected);
     }
 
     #[tokio::test]

@@ -7,14 +7,16 @@ use std::time::Duration;
 
 use prost_types::{Struct, value::Kind};
 use serde::Deserialize;
-use serde_json::Value;
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 use tokio::net::TcpListener;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::gate::Gate;
-use crate::policy::Policy;
+use crate::policy::{HOOK_METHODS, Policy};
 use crate::proto::authorization_error::Code;
 use crate::proto::ext_mcp_server::{ExtMcp, ExtMcpServer};
 use crate::proto::{
@@ -73,10 +75,12 @@ impl ExtMcp for Hook {
     ) -> Result<Response<McpRequestResult>, tonic::Status> {
         let request = request.into_inner();
         let call = match parse_call(&request) {
-            Ok(Some(call)) => call,
-            Ok(None) => return Ok(Response::new(pass())),
+            Ok(call) => call,
             Err(reason) => {
-                warn!(method = %request.method, %reason, "refused a call that tool-permit cannot read");
+                // The reason can repeat what the agent sent, so only the
+                // debug log has it.
+                warn!(method = %request.method, "refused a call that tool-permit cannot read");
+                debug!(method = %request.method, %reason, "why the call cannot be read");
                 return Ok(Response::new(refuse(Code::Invalid, reason)));
             }
         };
@@ -96,17 +100,22 @@ impl ExtMcp for Hook {
         response: Request<McpResponse>,
     ) -> Result<Response<McpResponseResult>, tonic::Status> {
         let response = response.into_inner();
-        let result = String::from_utf8_lossy(&response.mcp_response).into_owned();
-        match correlation(response.metadata_context.as_ref()) {
-            Some(correlation) => {
-                if self.queue.record_result(&correlation, result).is_none() {
-                    warn!(method = %response.method, ?correlation, "a result matches no held call");
+        // Only a call that tool-permit holds has a request to add the result
+        // to. The gateway also sends the results of other methods, for
+        // example `tasks/get`.
+        if HOOK_METHODS.contains(&response.method.as_str()) {
+            let result = String::from_utf8_lossy(&response.mcp_response).into_owned();
+            match correlation(response.metadata_context.as_ref()) {
+                Some(correlation) => {
+                    if self.queue.record_result(&correlation, result).is_none() {
+                        warn!(method = %response.method, ?correlation, "a result matches no held call");
+                    }
                 }
+                None => warn!(
+                    method = %response.method,
+                    "a result has no session ID or start time; check the processor metadata in the agentgateway config"
+                ),
             }
-            None => warn!(
-                method = %response.method,
-                "a result has no session ID or start time; check the processor metadata in the agentgateway config"
-            ),
         }
         Ok(Response::new(McpResponseResult {
             result: Some(mcp_response_result::Result::Pass(Pass {})),
@@ -114,45 +123,99 @@ impl ExtMcp for Hook {
     }
 }
 
+// The params of the requests that the hook holds. Each struct lists every
+// field that the MCP specification gives the request, and refuses any other
+// (`deny_unknown_fields`), so the owner sees everything that the tool server
+// gets. `_meta` is accepted and ignored here: the gate has looked at it.
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CallToolParams {
     name: String,
-    #[serde(default)]
-    arguments: Value,
+    arguments: Option<Map<String, Value>>,
+    input_responses: Option<Box<RawValue>>,
+    request_state: Option<String>,
+    #[serde(rename = "_meta")]
+    _meta: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ReadResourceParams {
     uri: String,
+    input_responses: Option<Box<RawValue>>,
+    request_state: Option<String>,
+    #[serde(rename = "_meta")]
+    _meta: Option<IgnoredAny>,
 }
 
-/// Reads the call in a hook request. Returns `None` for methods that
-/// tool-permit does not hold.
-fn parse_call(request: &McpRequest) -> Result<Option<Call>, String> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct GetPromptParams {
+    name: String,
+    arguments: Option<Map<String, Value>>,
+    input_responses: Option<Box<RawValue>>,
+    request_state: Option<String>,
+    #[serde(rename = "_meta")]
+    _meta: Option<IgnoredAny>,
+}
+
+/// Reads the call in a hook request. A method that the hook does not model is
+/// an error: it is refused, not passed.
+fn parse_call(request: &McpRequest) -> Result<Call, String> {
     let params = request.mcp_request.as_deref().unwrap_or(b"null");
+    let invalid = |method: &str, e: serde_json::Error| format!("{method} has invalid params: {e}");
     let action = match request.method.as_str() {
         "tools/call" => {
-            let params: CallToolParams = serde_json::from_slice(params)
-                .map_err(|e| format!("tools/call has invalid params: {e}"))?;
+            let params: CallToolParams =
+                serde_json::from_slice(params).map_err(|e| invalid("tools/call", e))?;
             Action::CallTool {
                 name: params.name,
-                arguments: params.arguments,
+                arguments: params.arguments.map_or(Value::Null, Value::Object),
+                input_responses: input_responses("tools/call", params.input_responses)?,
+                request_state: params.request_state,
             }
         }
         "resources/read" => {
-            let params: ReadResourceParams = serde_json::from_slice(params)
-                .map_err(|e| format!("resources/read has invalid params: {e}"))?;
-            Action::ReadResource { uri: params.uri }
+            let params: ReadResourceParams =
+                serde_json::from_slice(params).map_err(|e| invalid("resources/read", e))?;
+            Action::ReadResource {
+                uri: params.uri,
+                input_responses: input_responses("resources/read", params.input_responses)?,
+                request_state: params.request_state,
+            }
         }
-        _ => return Ok(None),
+        "prompts/get" => {
+            let params: GetPromptParams =
+                serde_json::from_slice(params).map_err(|e| invalid("prompts/get", e))?;
+            Action::GetPrompt {
+                name: params.name,
+                arguments: params.arguments.map_or(Value::Null, Value::Object),
+                input_responses: input_responses("prompts/get", params.input_responses)?,
+                request_state: params.request_state,
+            }
+        }
+        other => return Err(format!("tool-permit does not handle {other} here")),
     };
     let metadata = request.metadata_context.as_ref();
-    Ok(Some(Call {
+    Ok(Call {
         agent: string_field(metadata, metadata::AGENT),
         server: request.service_names.first().cloned(),
         action,
         correlation: correlation(metadata),
-    }))
+    })
+}
+
+/// The `inputResponses` of a call, as the JSON text that the agent sent. It
+/// must be an object.
+fn input_responses(method: &str, raw: Option<Box<RawValue>>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(raw) if raw.get().starts_with('{') => Ok(Some(raw.get().to_owned())),
+        Some(_) => Err(format!(
+            "{method} has invalid params: inputResponses is not an object"
+        )),
+    }
 }
 
 fn correlation(metadata: Option<&Struct>) -> Option<Correlation> {
@@ -311,6 +374,8 @@ mod tests {
             action: Action::CallTool {
                 name: "send_email".into(),
                 arguments: json!({"to": "billing@example.com", "subject": "Re: Invoice"}),
+                input_responses: None,
+                request_state: None,
             },
             correlation: Some(Correlation {
                 session: Some("session-1".into()),
@@ -365,7 +430,9 @@ mod tests {
         assert_eq!(
             action,
             Action::ReadResource {
-                uri: "gmail://inbox/101".into()
+                uri: "gmail://inbox/101".into(),
+                input_responses: None,
+                request_state: None,
             }
         );
         hook.queue.decide(id, Decision::Approve).unwrap();
@@ -373,15 +440,208 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_methods_pass_at_once() {
+    async fn a_method_that_the_hook_does_not_model_is_refused() {
         let hook = Hook::new(Queue::new(HOUR));
-        let mut list = send_email();
-        list.method = "tools/list".into();
-        list.mcp_request = None;
+        // The gateway config sends the hook only the methods that it holds.
+        // If it sends another, nothing may pass unseen.
+        for method in ["tools/list", "tasks/get", "tasks/update", "ping", "foo/bar"] {
+            let mut other = send_email();
+            other.method = method.into();
+            other.mcp_request = None;
 
-        let response = hook.check_request(Request::new(list)).await.unwrap();
-        assert!(is_pass(response.get_ref()));
-        assert!(hook.queue.pending().is_empty());
+            let response = hook.check_request(Request::new(other)).await.unwrap();
+            let (code, reason) = refusal(response.into_inner());
+            assert_eq!(code, Code::Invalid, "{method}");
+            assert!(reason.contains(method), "{reason}");
+        }
+        assert!(hook.queue.recent(10).is_empty());
+    }
+
+    fn with_params(method: &str, params: &str) -> McpRequest {
+        let mut request = send_email();
+        request.method = method.into();
+        request.mcp_request = Some(params.as_bytes().to_vec());
+        request
+    }
+
+    #[tokio::test]
+    async fn a_prompt_request_waits_for_approval() {
+        let hook = Hook::new(Queue::new(HOUR));
+        let params = r#"{"name": "summarize", "arguments": {"topic": "invoices"}}"#;
+        let (task, id) = hold(&hook, with_params("prompts/get", params)).await;
+
+        let action = hook.queue.get(id).unwrap().call.action;
+        assert_eq!(
+            action,
+            Action::GetPrompt {
+                name: "summarize".into(),
+                arguments: json!({"topic": "invoices"}),
+                input_responses: None,
+                request_state: None,
+            }
+        );
+        hook.queue.decide(id, Decision::Approve).unwrap();
+        assert!(is_pass(&task.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_question_keeps_the_answers_and_the_state_as_sent() {
+        // The text of `inputResponses` is kept exactly, even its spacing.
+        let answers = r#"{ "q1": {"action": "accept", "content": {"n": 18446744073709551617}} }"#;
+        let hook = Hook::new(Queue::new(HOUR));
+        let cases = [
+            (
+                "tools/call",
+                format!(
+                    r#"{{"name":"send","arguments":{{"a":1}},"inputResponses":{answers},"requestState":"opaque-1"}}"#
+                ),
+                Action::CallTool {
+                    name: "send".into(),
+                    arguments: json!({"a": 1}),
+                    input_responses: Some(answers.into()),
+                    request_state: Some("opaque-1".into()),
+                },
+            ),
+            (
+                "resources/read",
+                format!(r#"{{"uri":"mem://a","inputResponses":{answers},"requestState":"s"}}"#),
+                Action::ReadResource {
+                    uri: "mem://a".into(),
+                    input_responses: Some(answers.into()),
+                    request_state: Some("s".into()),
+                },
+            ),
+            (
+                "prompts/get",
+                format!(r#"{{"name":"p","inputResponses":{answers}}}"#),
+                Action::GetPrompt {
+                    name: "p".into(),
+                    arguments: Value::Null,
+                    input_responses: Some(answers.into()),
+                    request_state: None,
+                },
+            ),
+        ];
+        for (method, params, expected) in cases {
+            let (_task, id) = hold(&hook, with_params(method, &params)).await;
+            assert_eq!(
+                hook.queue.get(id).unwrap().call.action,
+                expected,
+                "{method}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_field_that_the_hook_does_not_know_is_refused() {
+        let hook = Hook::new(Queue::new(HOUR));
+        let cases = [
+            ("an extra field", "tools/call", r#"{"name":"x","extra":1}"#),
+            (
+                "a task request",
+                "tools/call",
+                r#"{"name":"x","task":{"ttl":1}}"#,
+            ),
+            (
+                "an extra field",
+                "resources/read",
+                r#"{"uri":"a","extra":true}"#,
+            ),
+            (
+                "an extra field",
+                "prompts/get",
+                r#"{"name":"x","extra":null}"#,
+            ),
+            (
+                "a key in other case",
+                "tools/call",
+                r#"{"name":"x","Arguments":{}}"#,
+            ),
+            ("no name", "tools/call", r#"{"arguments":{}}"#),
+            ("no uri", "resources/read", r#"{}"#),
+            (
+                "arguments that are a list",
+                "tools/call",
+                r#"{"name":"x","arguments":[1]}"#,
+            ),
+            (
+                "arguments that are text",
+                "prompts/get",
+                r#"{"name":"x","arguments":"a"}"#,
+            ),
+            (
+                "answers that are a number",
+                "tools/call",
+                r#"{"name":"x","inputResponses":5}"#,
+            ),
+            (
+                "answers that are text",
+                "resources/read",
+                r#"{"uri":"a","inputResponses":"x"}"#,
+            ),
+            (
+                "answers that are a list",
+                "prompts/get",
+                r#"{"name":"x","inputResponses":[]}"#,
+            ),
+            (
+                "a state that is a number",
+                "tools/call",
+                r#"{"name":"x","requestState":5}"#,
+            ),
+            (
+                "a state that is an object",
+                "tools/call",
+                r#"{"name":"x","requestState":{}}"#,
+            ),
+            ("params that are a list", "tools/call", "[]"),
+            ("params that are null", "prompts/get", "null"),
+        ];
+        for (what, method, params) in cases {
+            let response = hook
+                .check_request(Request::new(with_params(method, params)))
+                .await
+                .unwrap();
+            let (code, reason) = refusal(response.into_inner());
+            assert_eq!(code, Code::Invalid, "{what}: {params}");
+            assert!(reason.contains(method), "{what}: {reason}");
+        }
+        // A request without params at all is refused too.
+        let mut bare = send_email();
+        bare.mcp_request = None;
+        let response = hook.check_request(Request::new(bare)).await.unwrap();
+        assert_eq!(refusal(response.into_inner()).0, Code::Invalid);
+        assert!(hook.queue.recent(10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn meta_is_accepted_and_ignored() {
+        let hook = Hook::new(Queue::new(HOUR));
+        let params = r#"{"name":"send","_meta":{"progressToken":"p1"},"arguments":{"a":1}}"#;
+        let (_task, id) = hold(&hook, with_params("tools/call", params)).await;
+        let action = hook.queue.get(id).unwrap().call.action;
+        let Action::CallTool {
+            name, arguments, ..
+        } = action
+        else {
+            panic!("expected a tool call, got {action:?}");
+        };
+        assert_eq!((name.as_str(), arguments), ("send", json!({"a": 1})));
+    }
+
+    #[tokio::test]
+    async fn numbers_in_arguments_are_read_exactly() {
+        let hook = Hook::new(Queue::new(HOUR));
+        let params =
+            r#"{"name":"set","arguments":{"id":9007199254740993,"ratio":0.9235703739085933}}"#;
+        let (_task, id) = hold(&hook, with_params("tools/call", params)).await;
+        let Action::CallTool { arguments, .. } = hook.queue.get(id).unwrap().call.action else {
+            panic!("expected a tool call");
+        };
+        assert_eq!(
+            serde_json::to_string(&arguments).unwrap(),
+            r#"{"id":9007199254740993,"ratio":0.9235703739085933}"#
+        );
     }
 
     #[tokio::test]
@@ -421,6 +681,36 @@ mod tests {
             started: "t1".into(),
         };
         assert_eq!(hook.queue.get(id).unwrap().call.correlation, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn a_result_of_another_method_is_not_matched_with_a_call() {
+        let hook = Hook::new(Queue::new(HOUR));
+        let (task, id) = hold(&hook, send_email()).await;
+        hook.queue.decide(id, Decision::Approve).unwrap();
+        task.await.unwrap();
+
+        // `tasks/get` has the same metadata as the held call. Its result must
+        // not become the result of the call.
+        let response = |method: &str| McpResponse {
+            service_names: vec!["gmail".into()],
+            method: method.into(),
+            metadata_context: gateway_metadata(),
+            mcp_response: br#"{"taskId":"t-1"}"#.to_vec(),
+        };
+        let reply = hook
+            .check_response(Request::new(response("tasks/get")))
+            .await;
+        assert!(matches!(
+            reply.unwrap().into_inner().result,
+            Some(mcp_response_result::Result::Pass(_))
+        ));
+        assert_eq!(hook.queue.get(id).unwrap().result, None);
+
+        hook.check_response(Request::new(response("tools/call")))
+            .await
+            .unwrap();
+        assert!(hook.queue.get(id).unwrap().result.is_some());
     }
 
     #[tokio::test]
