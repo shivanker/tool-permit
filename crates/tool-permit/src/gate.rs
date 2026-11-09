@@ -560,7 +560,7 @@ fn read_message(
     };
     // A refusal can carry the `id` of the message, if it has a usable one.
     let id = match object.get("id") {
-        Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
+        Some(id) if is_usable_id(id) => id.clone(),
         _ => Value::Null,
     };
     let refuse = |reason: &str| Refusal {
@@ -597,8 +597,8 @@ fn read_message(
             return Err(refuse("a message with a method has a result or an error"));
         }
         let is_request = object.contains_key("id");
-        if is_request && !matches!(id, Value::String(_) | Value::Number(_)) {
-            return Err(refuse("the id is not a string or a number"));
+        if is_request && id.is_null() {
+            return Err(refuse("the id is not a string or a 64-bit integer"));
         }
         // The names must fit the shape. A notification named `tools/call`,
         // for example, would not reach the hook that holds `tools/call`.
@@ -635,15 +635,19 @@ fn read_message(
         }
         let reply = match (object.get("result"), object.get("error")) {
             (Some(result), None) => {
-                if !matches!(object.get("id"), Some(Value::String(_) | Value::Number(_))) {
-                    return Err(refuse("the id of a result is not a string or a number"));
+                if id.is_null() {
+                    return Err(refuse(
+                        "the id of a result is not a string or a 64-bit integer",
+                    ));
                 }
                 ("result", result)
             }
             (None, Some(error)) => {
                 // The id of an error can be `null`, but it must be there.
-                if !object.contains_key("id") {
-                    return Err(refuse("a reply has no id"));
+                match object.get("id") {
+                    Some(Value::Null) => {}
+                    Some(other) if is_usable_id(other) => {}
+                    _ => return Err(refuse("the id of an error is not usable")),
                 }
                 ("error", error)
             }
@@ -663,6 +667,17 @@ fn read_message(
 
     scan_meta(meta_holder.and_then(|holder| holder.get("_meta")), incoming);
     Ok(())
+}
+
+/// Whether agentgateway can read this as the `id` of a message: a string, or
+/// an integer that fits in 64 bits. It reads a request with any other `id` as
+/// a notification, and forwards it past the hook.
+fn is_usable_id(id: &Value) -> bool {
+    match id {
+        Value::String(_) => true,
+        Value::Number(number) => number.as_i64().is_some(),
+        _ => false,
+    }
 }
 
 /// Whether the text can be the method of a message. The allowed characters
@@ -1287,6 +1302,34 @@ mod tests {
             assert!(!is_ok(&run(&gate, post_with(&[], &body)).await));
         }
         assert_eq!(gate.queue.recent(1000).len(), 120);
+    }
+
+    #[tokio::test]
+    async fn only_ids_that_the_gateway_can_read_are_accepted() {
+        let gate = gate_with("");
+        for id in [
+            "1.5",
+            "1.0",
+            "1e3",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "null",
+            "true",
+            "[1]",
+        ] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"t"}}}}"#
+            );
+            assert!(!is_ok(&run(&gate, post(&body)).await), "{id}");
+            let reply = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#);
+            assert!(!is_ok(&run(&gate, post(&reply)).await), "{id}");
+        }
+        for id in ["1", "-1", "9223372036854775807", r#""a""#] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"t"}}}}"#
+            );
+            assert!(is_ok(&run(&gate, post(&body)).await), "{id}");
+        }
     }
 
     #[tokio::test]

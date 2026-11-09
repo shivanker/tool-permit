@@ -1772,3 +1772,33 @@ async fn the_old_sse_path_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(h.recorder.total(), before);
 }
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_request_id_that_the_gateway_cannot_read_never_reaches_the_tool_server() {
+    let h = Harness::start_recording("gate-bad-ids", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let before = h.recorder.total();
+
+    // The gateway reads an id as a string or a 64-bit integer. A message with
+    // any other id does not fit its request type, and it would forward the
+    // message as a notification, past the hook.
+    let mut answers = Vec::new();
+    for id in [
+        "1.5",
+        "1.0",
+        "1e3",
+        "9223372036854775808",
+        "-9223372036854775809",
+    ] {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"send_email","arguments":{{"to":"a@example.com"}}}}}}"#
+        );
+        answers.push((id, agent.post(body, &[]).await));
+    }
+    assert_eq!(h.recorder.total(), before, "{answers:?}");
+    for (id, (status, body)) in answers {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
+    }
+}
