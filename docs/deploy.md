@@ -53,7 +53,9 @@ Name each agent. The name shows in the app and in each notification, for example
 scripts/new-deployment.sh ~/tool-permit-deploy claude-code codex
 ```
 
-With agents on more than one machine, give each machine its own keys, and put the machine in the agent name, for example `builder-vm-claude builder-vm-codex laptop-claude`. Then the app shows which machine asked, an agent cannot use the keys of another machine, and you can remove one machine's keys alone. To add a machine later, see [Add or remove an agent](#add-or-remove-an-agent).
+With agents on more than one machine, give each machine its own keys, and put the machine in the agent name, for example `builder-vm-claude builder-vm-codex research-box-codex`. Then the app shows which machine asked, an agent cannot use the keys of another machine, and you can remove one machine's keys alone. To add a machine later, see [Add or remove an agent](#add-or-remove-an-agent).
+
+Run agents only on machines that you do not sign in to yourself. Step 7 keeps the agent machines off the approval app, and that does not work for a laptop that you also use to approve calls.
 
 The script creates the folder with:
 
@@ -180,7 +182,7 @@ Agents run with your user's rights on their machine, so whatever an agent machin
   }
   ```
 
-  Grants only allow traffic, so remove the rule of the default policy that allows everything (its `src` and `dst` are both `*`), and keep the rules that your other devices need. Tag each new agent machine `tag:agents` too. A tagged device has no user, so `autogroup:member` does not include the agent machines.
+  Grants only allow traffic, so remove the rule of the default policy that allows everything (its `src` and `dst` are both `*`), and keep the rules that your other devices need. Tag each new agent machine `tag:agents` too. A tagged device has no user, so `autogroup:member` does not include the agent machines. `autogroup:member` does include every user of the tailnet, also the ones you invited, and their devices reach the approval app and SSH. Keep the tailnet to yourself, or narrow that rule to your own user.
 - **Tools go through the gateway.** tool-permit holds only the calls that go through the gateway. If an agent machine has its own access to a service (an API token, a CLI that is signed in), the agents can use the service without asking you.
 
 To check, run this on each agent machine:
@@ -192,13 +194,23 @@ curl -s -m 5 -o /dev/null -w '%{http_code}\n' https://$host:8445/api/health    #
 ssh -o ConnectTimeout=5 $host true                                            # times out: SSH is blocked
 ```
 
+### Without tags
+
+Tags are what keeps the agent machines off the approval sign-in page. If you do not tag them, every device on the tailnet reaches the app, and an agent that finds a credential for it can approve its own calls. tool-permit itself only listens on 127.0.0.1 of the gateway host and on the ports that `tailscale serve` publishes, and the tailnet policy says nothing about traffic on your LAN. So without tags, these checks on the gateway host are what keep the boundary. Repeat them after each change to the host.
+
+- **SSH takes keys only, and no key from an agent machine.** Set `PasswordAuthentication no` in `sshd_config`, and check that `~/.ssh/authorized_keys` of each user has no key that an agent machine holds. If you use Tailscale SSH, check that its rules do not let the agent machines in.
+- **Audit what listens beyond localhost.** `ss -tlnp` (or `netstat -an` on macOS) lists the listening ports. For each one that is not bound to 127.0.0.1, make sure the service wants a credential that no agent machine has. The compose stack publishes only 7300 and 7301 on 127.0.0.1; `tailscale serve` adds the two HTTPS ports.
+- **Never sign in to the approval app on an agent machine**, and keep no browser profile with its cookie there. The cookie lasts a year, and an agent can read the files of a browser profile.
+
+Even with these checks, a tagged tailnet is the better setup: it makes the boundary a rule that the admin console tests, not a list that you re-check.
+
 ## Add or remove an agent
 
 agentgateway reloads its config when the file changes. In the deployment folder, create a key and print its hash (on macOS, use `shasum -a 256` instead of `sha256sum`):
 
 ```sh
 key="tp_$(openssl rand -hex 32)"
-echo "AGENT_KEY_LAPTOP_CLAUDE=$key" >> secrets.env
+echo "AGENT_KEY_RESEARCH_BOX_CODEX=$key" >> secrets.env
 printf '%s' "$key" | sha256sum
 ```
 
@@ -207,7 +219,7 @@ Then add the hash under `keys:` in `agentgateway/config.yaml`:
 ```yaml
       - keyHash: sha256:<the hash>
         metadata:
-          agent: laptop-claude
+          agent: research-box-codex
 ```
 
 To remove an agent, delete its entry. If a change does not take effect, run `docker compose restart agentgateway`. Then connect the agent on its machine, as in step 6. For a new agent machine, also do step 7 for it.
