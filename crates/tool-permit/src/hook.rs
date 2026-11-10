@@ -942,7 +942,7 @@ mod tests {
         };
         let run = |request: McpRequest| {
             let hook = hook.clone();
-            async move { outcome(hook.check_request(Request::new(request)).await) }
+            async move { outcome(check(&hook, request).await) }
         };
         // inbox-triage: the tool call is allowed, the prompt is denied.
         assert_eq!(run(call_by("inbox-triage", "tools/call", tool)).await, None);
@@ -968,11 +968,16 @@ mod tests {
             let pending_before = hook.queue.pending().len();
             let asking = hook.clone();
             tokio::spawn(async move { asking.check_request(Request::new(request)).await });
-            loop {
-                if let Event::Created(_) = events.recv().await.unwrap() {
-                    break;
+            let created = async {
+                loop {
+                    if let Event::Created(_) = events.recv().await.unwrap() {
+                        break;
+                    }
                 }
-            }
+            };
+            tokio::time::timeout(SOON, created)
+                .await
+                .expect("the hook answered a call that it must hold");
             assert_eq!(hook.queue.pending().len(), pending_before + 1);
         }
     }

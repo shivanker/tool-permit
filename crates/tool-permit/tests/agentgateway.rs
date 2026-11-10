@@ -365,20 +365,26 @@ impl Harness {
             StreamableHttpClientTransportConfig::with_uri(self.mcp_url.clone()).auth_header(key);
         let transport = StreamableHttpClientTransport::from_config(config);
         let client = ClientConfig::default();
-        let connected = match handshake {
-            Handshake::Session => {
-                client
-                    .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
-                    .serve(transport)
-                    .await
-            }
-            Handshake::Sessionless => {
-                let lifecycle = ClientLifecycleMode::Discover {
-                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                };
-                client.serve_with_lifecycle(transport, lifecycle).await
+        let connecting = async {
+            match handshake {
+                Handshake::Session => {
+                    client
+                        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+                        .serve(transport)
+                        .await
+                }
+                Handshake::Sessionless => {
+                    let lifecycle = ClientLifecycleMode::Discover {
+                        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    };
+                    client.serve_with_lifecycle(transport, lifecycle).await
+                }
             }
         };
+        // The handshake passes without a card, so it must not wait.
+        let connected = timeout(SOON, connecting)
+            .await
+            .expect("the handshake was held or not answered");
         connected.map_err(|e| e.to_string())
     }
 
@@ -488,10 +494,10 @@ impl Raw {
         let mut last = (StatusCode::IM_A_TEAPOT, String::new());
         // The gateway can need a moment after it opens its port.
         for _ in 0..40 {
-            let response = self
-                .builder(initialize.to_string(), &[])
-                .send()
+            let request = self.builder(initialize.to_string(), &[]).send();
+            let response = timeout(SOON, request)
                 .await
+                .expect("the handshake was held or not answered")
                 .unwrap();
             let status = response.status();
             if status.is_success() {
