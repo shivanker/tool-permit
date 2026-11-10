@@ -25,11 +25,17 @@ if [[ -e "$DIR/compose.yaml" ]]; then
   echo "$DIR already has a deployment." >&2
   exit 1
 fi
+seen=" "
 for agent in "$@"; do
   if [[ ! "$agent" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
     echo "Bad agent name '$agent'. Use lowercase letters, digits and '-'." >&2
     exit 1
   fi
+  if [[ "$seen" == *" $agent "* ]]; then
+    echo "The agent name '$agent' appears twice." >&2
+    exit 1
+  fi
+  seen+="$agent "
 done
 
 random() { openssl rand -hex 32; }
@@ -61,7 +67,8 @@ owner_token=$(random)
 keys=""
 for agent in "$@"; do
   key="tp_$(random)"
-  keys+="      - keyHash: sha256:$(sha256 "$key")\n        metadata:\n          agent: $agent\n"
+  # Quoted, so that YAML reads a name such as 123 or true as text.
+  keys+="      - keyHash: sha256:$(sha256 "$key")\n        metadata:\n          agent: \"$agent\"\n"
   var="AGENT_KEY_$(echo "$agent" | tr 'a-z-' 'A-Z_')"
   echo "$var=$key" >> "$DIR/secrets.env"
 done
