@@ -16,6 +16,7 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
   - `tests/api.rs`: integration tests of the HTTP API.
   - `tests/policy_file.rs`: tests that a bad or missing policy file stops the binary at startup.
   - `tests/agentgateway.rs`: end-to-end tests against the pinned agentgateway.
+  - `tests/gateway_config.rs`: tests that the shipped gateway config sends every request to the gate and the hook, and that the test config (`tests/fixtures/agentgateway.yaml`) has the same policies.
 - `crates/demo-mail/`: an MCP server with a fake mailbox, for demos and tests.
 - `crates/e2e/`: end-to-end tests of the docker compose stack (run with `scripts/e2e.sh`).
 - `web/`: the approval app (React, TypeScript, Vite).
