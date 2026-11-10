@@ -1942,3 +1942,42 @@ async fn a_call_in_a_forged_session_is_held_and_names_the_server_that_runs_it() 
     assert_eq!(ran[0].body.as_ref().unwrap()["params"]["name"], "send");
     assert!(h.recorder.with_method("tools/call").is_empty());
 }
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_real_mcp_client_shows_the_reason_of_a_gate_denial() {
+    // The gate refuses with HTTP 403 and a JSON-RPC error in the body. A
+    // client that showed only the status would leave the agent without the
+    // owner's reason, and it might retry. This uses rmcp, the official Rust
+    // SDK; Claude Code and Codex use their own clients.
+    let policy = "[agents.inbox-triage]\n\"tools/list\" = \"deny\"";
+    let setup = Setup {
+        policy,
+        ..Setup::default()
+    };
+    let mut h = Harness::start_with("client-denial", setup).await;
+    let agent = h.connect(INBOX_TRIAGE_KEY).await.unwrap();
+
+    // Denied by a rule at the gate.
+    let error = agent.list_tools(None).await.unwrap_err().to_string();
+    assert!(error.contains("Do not retry this call"), "{error}");
+
+    // Denied by the owner at the gate: a completion request is held.
+    let peer = agent.peer().clone();
+    let complete = tokio::spawn(async move {
+        let params = serde_json::from_value(json!({
+            "ref": {"type": "ref/prompt", "name": "p"},
+            "argument": {"name": "a", "value": "b"},
+        }))
+        .unwrap();
+        peer.complete(params).await
+    });
+    let request = h.next_pending().await;
+    let deny = Decision::Deny {
+        reason: "no completions today".into(),
+    };
+    h.queue.decide(request.id, deny).unwrap();
+    let error = timeout(SOON, complete).await.unwrap().unwrap().unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("no completions today"), "{error}");
+}
