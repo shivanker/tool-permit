@@ -41,8 +41,8 @@ test('an empty string is marked, so it is not mistaken for no value', () => {
 })
 
 test('arguments that are not an object have no name', () => {
-  assert.equal(shownArgument({ key: null, kind: 'array', text: '[1]' }).label, '(all arguments)')
-  assert.equal(shownArgument({ key: '', kind: 'string', text: 'x' }).label, '(empty name)')
+  assert.equal(shownArgument({ key: null, kind: 'array', text: '[1]' }).label, '⟦all arguments⟧')
+  assert.equal(shownArgument({ key: '', kind: 'string', text: 'x' }).label, '⟦no name⟧')
   assert.equal(shownArgument({ key: 'to', kind: 'string', text: 'x' }).label, 'to')
 })
 
@@ -184,7 +184,7 @@ test('characters that cannot be seen are shown as their code points', () => {
   assert.equal(reveal('a\u202eb'), 'a⟦U+202E⟧b')
   assert.equal(reveal('\u{e0041}'), '⟦U+E0041⟧')
   assert.equal(reveal('tag\ufe0f'), 'tag⟦U+FE0F⟧')
-  assert.equal(reveal('line one\nline\ttwo'), 'line one\nline\ttwo')
+  assert.equal(reveal('line one\nline\ttwo'), 'line one\nline⟦U+0009⟧two')
   assert.equal(reveal('plain text, with ünïcode'), 'plain text, with ünïcode')
 })
 
@@ -219,4 +219,61 @@ test('a request with no result says why, and never that an approved call did not
   assert.match(approved, /an error/)
   const message: Action = { kind: 'message', method: 'tasks/update', params: '{}', extras: [], id: '1', part: null }
   assert.match(noResult({ ...request(message, null), status: 'approved' }), /does not see the answer/)
+})
+
+/** The pairs that looked the same on the card in a browser (2026-11-09). */
+test('values that differ never look the same', () => {
+  const pairs: [string, string][] = [
+    ['key\tpart', 'key part'],
+    ['a\tb', 'a       b'],
+    ['sam@example.com  ', 'sam@example.com'],
+    ['  sam@example.com', 'sam@example.com'],
+    ['note\n', 'note'],
+    ['paypal.com', 'p\u0430ypal.com'],
+    ['a\u200bb', 'a⟦U+200B⟧b'],
+    ['a\u00a0b', 'a b'],
+    ['\uff50aypal', 'paypal'],
+    ['\u{1d429}aypal', 'paypal'],
+  ]
+  for (const [one, other] of pairs) {
+    assert.notEqual(reveal(one), reveal(other), `${JSON.stringify(one)} and ${JSON.stringify(other)}`)
+  }
+})
+
+test('look-alike letters are shown in a word with Latin letters or in an address', () => {
+  assert.equal(reveal('p\u0430ypal.com'), 'p⟦U+0430⟧ypal.com')
+  assert.equal(reveal('boss@p\u0430ypal.com'), 'boss@p⟦U+0430⟧ypal.com')
+  // All Cyrillic, but shaped like an address.
+  assert.equal(reveal('\u0430\u0440\u0440.\u0441\u043e\u043c'), '⟦U+0430⟧⟦U+0440⟧⟦U+0440⟧.⟦U+0441⟧⟦U+043E⟧⟦U+043C⟧')
+  // A Greek omicron in a Latin word.
+  assert.equal(reveal('g\u03bfogle'), 'g⟦U+03BF⟧ogle')
+})
+
+test('text in other scripts stays readable', () => {
+  for (const text of [
+    'Привет, мир',
+    'кто-то',
+    'Γειά σου',
+    'नमस्ते दुनिया',
+    'こんにちは Gmailアカウント',
+    '{"body":"Привет мир"}',
+    'ünïcode café',
+  ]) {
+    assert.equal(reveal(text), text)
+  }
+})
+
+test('text cannot imitate a marker or a label', () => {
+  assert.equal(reveal('⟦U+200B⟧'), '⟦U+27E6⟧U+200B⟦U+27E7⟧')
+  const labelled = (key: string) => shownArgument({ key, kind: 'string', text: '' }).label
+  assert.notEqual(labelled('⟦no name⟧'), labelled(''))
+  assert.notEqual(labelled('(empty name)'), labelled(''))
+  assert.notEqual(labelled('key\tpart'), labelled('key part'))
+})
+
+test('spaces and line breaks at the edges are shown, and inside they stay', () => {
+  assert.equal(reveal(' a b \n'), '⟦U+0020⟧a b⟦U+0020⟧⟦U+000A⟧')
+  assert.equal(reveal('line one\nline two'), 'line one\nline two')
+  assert.equal(reveal('   '), '⟦U+0020⟧⟦U+0020⟧⟦U+0020⟧')
+  assert.equal(reveal(''), '')
 })

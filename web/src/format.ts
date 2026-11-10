@@ -25,19 +25,72 @@ export function target(request: ToolRequest): string {
 // line separators, and characters that look like blank space or change the
 // character before them without showing.
 const INVISIBLE =
-  /[\p{Cc}\p{Cf}\p{Variation_Selector}\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028\u2029\u2800\u3164\uffa0]/gu
+  /[\p{Cc}\p{Cf}\p{Variation_Selector}\u034f\u115f\u1160\u17b4\u17b5\u180e\u2028\u2029\u2800\u3164\uffa0]/u
+
+// The brackets of a marker. When the text itself has one, it is shown as a
+// code point too, so text can never look like a marker.
+const MARKER_BRACKET = /[\u27e6\u27e7]/u
+
+// Letters of the scripts that have letters that look like Latin ones, such
+// as the Cyrillic а in "pаypal.com".
+const LOOKALIKE = /[\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Cherokee}]/u
+
+// A word: letters, digits and the characters of addresses and names. In
+// raw JSON, the quotes split the keys from the values.
+const WORD = /([\p{L}\p{M}\p{N}@._\/:+%-]+)/u
+
+// A word in which look-alike letters are shown: it has Latin letters, or it
+// looks like an address (a letter or digit, then @ . / or :, then another).
+const ADDRESS_LIKE = /\p{Script=Latin}|[\p{L}\p{N}][@./:][\p{L}\p{N}]/u
+
+function marker(char: string): string {
+  const code = char.codePointAt(0)?.toString(16).toUpperCase().padStart(4, '0')
+  return `⟦U+${code}⟧`
+}
 
 /**
- * Shows the characters that the owner could not otherwise see, as their code
- * points. Two values that differ only by such a character must not look the
- * same, and bidirectional controls must not reorder what the owner reads.
+ * Shows the characters that the owner could not otherwise tell apart, as
+ * their code points, so two different values never look the same:
+ * - characters that show as nothing, or that reorder the text (bidirectional
+ *   controls must not reorder what the owner reads);
+ * - tabs, and spaces other than U+0020;
+ * - spaces and line breaks at the start or the end;
+ * - letters that are a styled form of another (fullwidth, mathematical);
+ * - in a word with Latin letters, or a word that looks like an address,
+ *   letters from scripts that have look-alikes of Latin letters;
+ * - the brackets of a marker, so that text cannot imitate one.
+ * Line breaks inside the text stay line breaks.
  */
 export function reveal(text: string): string {
-  return text.replace(INVISIBLE, (char) => {
-    if (char === '\n' || char === '\t') return char
-    const code = char.codePointAt(0)?.toString(16).toUpperCase().padStart(4, '0')
-    return `⟦U+${code}⟧`
-  })
+  const leading = /^\s*/u.exec(text)?.[0] ?? ''
+  const rest = text.slice(leading.length)
+  const trailing = /\s*$/u.exec(rest)?.[0] ?? ''
+  const middle = rest.slice(0, rest.length - trailing.length)
+  const shown = middle
+    .split(WORD)
+    .map((part, index) => {
+      // With a capture group, `split` puts the words at the odd indexes.
+      const lookalikes = index % 2 === 1 && ADDRESS_LIKE.test(part)
+      return [...part].map((char) => shownChar(char, lookalikes)).join('')
+    })
+    .join('')
+  return [...leading].map(marker).join('') + shown + [...trailing].map(marker).join('')
+}
+
+function shownChar(char: string, lookalikes: boolean): string {
+  if (char === ' ' || char === '\n') return char
+  if (/\s/u.test(char) || INVISIBLE.test(char) || MARKER_BRACKET.test(char)) return marker(char)
+  // A compatibility form, such as a fullwidth or bold letter. Compared with
+  // NFC, so that letters that only decompose (as in Devanagari) stay.
+  if (/[\p{L}\p{N}]/u.test(char) && char.normalize('NFKC') !== char.normalize('NFC')) {
+    return marker(char)
+  }
+  return lookalikes && LOOKALIKE.test(char) ? marker(char) : char
+}
+
+/** Whether `reveal` showed a character of this text as its code point. */
+export function hasCodePoint(text: string): boolean {
+  return /⟦U\+[0-9A-F]{4,6}⟧/.test(text)
 }
 
 function actionName(action: Action): string {
@@ -125,8 +178,9 @@ export interface Field {
  * agent can send.
  */
 export function shownArgument(argument: Argument): Field {
+  // These labels are markers, which no argument name can imitate.
   const label =
-    argument.key === null ? '(all arguments)' : argument.key === '' ? '(empty name)' : argument.key
+    argument.key === null ? '⟦all arguments⟧' : argument.key === '' ? '⟦no name⟧' : reveal(argument.key)
   if (argument.kind === 'string') {
     // An empty string has no text to see.
     return { label, text: argument.text, tag: argument.text === '' ? 'empty string' : null }
@@ -144,11 +198,8 @@ function plain(label: string, text: string, hint?: string): Field {
  * that tool-permit does not know. All of it is text, shown as text.
  */
 export function fieldsOf(action: Action): Field[] {
-  return rawFieldsOf(action).map((field) => ({
-    ...field,
-    label: reveal(field.label),
-    text: reveal(field.text),
-  }))
+  // The labels are tool-permit's own, or names that are revealed already.
+  return rawFieldsOf(action).map((field) => ({ ...field, text: reveal(field.text) }))
 }
 
 function rawFieldsOf(action: Action): Field[] {
@@ -172,7 +223,7 @@ function rawFieldsOf(action: Action): Field[] {
       }
       for (const extra of action.extras) {
         const place = extra.place === 'header' ? 'unknown header' : 'unknown _meta'
-        fields.push(plain(`${place} ${extra.name}`, extra.value))
+        fields.push(plain(`${place} ${reveal(extra.name)}`, extra.value))
       }
       return fields
     }

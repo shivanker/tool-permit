@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { api, type Status, type ToolRequest } from './api'
-import { ago, dateTime, fieldsOf, reveal, target } from './format'
+import { ago, dateTime, fieldsOf, hasCodePoint, reveal, target } from './format'
 import { linkTo } from './router'
 
 const BADGES: Record<Status, string> = {
@@ -98,24 +98,43 @@ function Arguments({ request }: { request: ToolRequest }) {
     )
   }
   const fields = fieldsOf(action)
-  if (fields.length === 0) return <p className="note">No arguments.</p>
+  const marked =
+    hasCodePoint(target(request)) ||
+    fields.some((field) => hasCodePoint(field.label) || hasCodePoint(field.text))
+  const note = marked ? (
+    <p className="error">
+      ⟦U+…⟧ marks a character that is invisible or looks like another. Check it before you
+      approve.
+    </p>
+  ) : null
+  if (fields.length === 0) {
+    return (
+      <>
+        <p className="note">No arguments.</p>
+        {note}
+      </>
+    )
+  }
   return (
-    <dl className="args">
-      {fields.map((field, index) => (
-        // Two lines can have the same label (two unknown headers with the same
-        // name cannot, but a label is not a key), so use the position.
-        <div key={index} className="arg">
-          <dt>
-            {field.label}
-            {field.hint ? <small className="hint">{field.hint}</small> : null}
-          </dt>
-          <dd>
-            {field.text}
-            {field.tag ? <span className="kind">{field.tag}</span> : null}
-          </dd>
-        </div>
-      ))}
-    </dl>
+    <>
+      <dl className="args">
+        {fields.map((field, index) => (
+          // Two lines can have the same label (two unknown headers with the
+          // same name cannot, but a label is not a key), so use the position.
+          <div key={index} className="arg">
+            <dt>
+              {field.label}
+              {field.hint ? <small className="hint">{field.hint}</small> : null}
+            </dt>
+            <dd>
+              {field.text}
+              {field.tag ? <span className="kind">{field.tag}</span> : null}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      {note}
+    </>
   )
 }
 

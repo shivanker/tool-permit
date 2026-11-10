@@ -231,3 +231,20 @@ test('Approve and Deny act on their own card', async () => {
   })
   expect(onChange).toHaveBeenCalledTimes(2)
 })
+
+test('a card with a character shown as its code point says what the marks mean', () => {
+  const plain = card(request(13, sendEmail))
+  expect(plain.textContent).not.toContain('marks a character')
+
+  const lookalike = card(
+    request(14, {
+      kind: 'call_tool',
+      tool: 'send_email',
+      arguments: [{ key: 'to', kind: 'string', text: 'boss@p\u0430ypal.com' }],
+      input_responses: null,
+      request_state: null,
+    }),
+  )
+  expect(lines(lookalike)).toEqual([['to', 'boss@p⟦U+0430⟧ypal.com']])
+  expect(lookalike.textContent).toContain('marks a character that is invisible or looks like another')
+})
