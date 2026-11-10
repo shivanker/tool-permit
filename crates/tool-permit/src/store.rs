@@ -34,6 +34,18 @@ pub struct SubscriptionKeys {
     pub auth: String,
 }
 
+/// Creates the file at `path` if it is missing, and makes it readable and
+/// writable by its owner only.
+fn make_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
 /// How far request IDs jump at each restart. It is far more requests than one
 /// run can create, given the limit on new requests in the queue.
 const ID_GAP_AFTER_RESTART: u64 = 1_000_000;
@@ -47,7 +59,13 @@ pub struct Store {
 impl Store {
     /// Opens the database at `path`. Creates it if it is missing, and
     /// updates its tables.
+    ///
+    /// The history holds every argument and result in plaintext, so the file
+    /// is readable by its owner only. SQLite gives its WAL and shared-memory
+    /// files the same permissions.
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
+        make_private(path)
+            .with_context(|| format!("cannot make the database {} private", path.display()))?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -325,6 +343,29 @@ mod tests {
         })
         .await
         .expect("the request was not saved")
+    }
+
+    #[tokio::test]
+    async fn the_database_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-permit.db");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let store = Store::open(&path).await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+        let id = hold(&queue, "send_email").await;
+        saved(&store, id, |_| true).await;
+        assert_eq!(mode(&path), 0o600);
+        let wal = dir.path().join("tool-permit.db-wal");
+        assert_eq!(mode(&wal), 0o600);
+        drop((queue, store));
+
+        // A database from an older version, readable by everyone, is made
+        // private when it opens.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Store::open(&path).await.unwrap();
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[tokio::test]
