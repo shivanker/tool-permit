@@ -107,7 +107,7 @@ The tables, in SQLite:
 - `push_subscriptions` (one for each device), `passkeys`
 - `audit_events` (append-only)
 
-A decision is final. The database clock controls expiry.
+A decision is final. tool-permit times each wait, and a decision also checks the wall clock, so a request older than the maximum wait cannot be approved, even after the host slept.
 
 ## Phone app
 

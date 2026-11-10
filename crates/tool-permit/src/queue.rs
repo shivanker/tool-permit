@@ -445,7 +445,21 @@ impl Queue {
 
     /// Records the owner's decision. A decision is final, so this fails if
     /// the request is not pending.
+    ///
+    /// `ask` times the wait with tokio's clock, which can stop while the host
+    /// sleeps. So a decision also checks the wall clock: a request older than
+    /// the maximum wait expires instead, and the decision fails.
     pub fn decide(&self, id: RequestId, decision: Decision) -> Result<(), DecideError> {
+        let too_old = {
+            let state = self.state();
+            let request = state.requests.get(&id).ok_or(DecideError::NotFound(id))?;
+            let age = SystemTime::now().duration_since(request.created);
+            request.status == Status::Pending && age.is_ok_and(|age| age >= self.inner.max_wait)
+        };
+        if too_old {
+            warn!(%id, "a decision came after the maximum wait, so the request expires");
+            let _ = self.finish(id, Status::Expired);
+        }
         self.finish(id, decision.into())
     }
 
@@ -685,6 +699,28 @@ mod tests {
             reason: "never delete".into(),
         };
         assert_eq!(asked.await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn a_decision_after_the_maximum_wait_by_the_wall_clock_fails() {
+        // As if the host slept: tokio's clock did not reach the end of the
+        // wait, but the wall clock did.
+        let queue = Queue::new(HOUR);
+        let mut events = queue.subscribe();
+        let asked = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.ask(call("send_email")).await }
+        });
+        let id = next_created(&mut events).await;
+        queue.state().requests.get_mut(&id).unwrap().created -= 2 * HOUR;
+
+        let late = queue.decide(id, Decision::Approve);
+        let expired = Err(DecideError::AlreadyFinal {
+            id,
+            status: Status::Expired,
+        });
+        assert_eq!(late, expired);
+        assert_eq!(asked.await.unwrap(), Status::Expired);
     }
 
     #[tokio::test]
