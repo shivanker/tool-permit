@@ -49,8 +49,15 @@ done
 
 # shellcheck disable=SC1091
 source "$WORK/deploy/secrets.env"
-E2E_API_URL=$API_URL \
-E2E_GATEWAY_URL="http://127.0.0.1:$TOOL_PERMIT_GATEWAY_PORT/mcp" \
-E2E_OWNER_TOKEN=$TOOL_PERMIT_OWNER_TOKEN \
-E2E_AGENT_KEY=$AGENT_KEY_E2E_AGENT \
-  cargo test --locked --package e2e
+run_tests() {
+  E2E_API_URL=$API_URL \
+  E2E_GATEWAY_URL="http://127.0.0.1:$TOOL_PERMIT_GATEWAY_PORT/mcp" \
+  E2E_OWNER_TOKEN=$TOOL_PERMIT_OWNER_TOKEN \
+  E2E_AGENT_KEY=$AGENT_KEY_E2E_AGENT \
+    cargo test --locked --package e2e "$@"
+}
+run_tests
+
+# With tool-permit stopped, the gateway must refuse everything.
+compose stop tool-permit > /dev/null 2>&1
+run_tests -- --ignored --exact nothing_passes_while_tool_permit_is_stopped

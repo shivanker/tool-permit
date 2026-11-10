@@ -105,6 +105,68 @@ impl Stack {
         .unwrap_or_else(|_| panic!("no held call with {marker:?}"))
     }
 
+    /// Waits until tool-permit holds a message (not a tool call) with this
+    /// method, whose params contain `marker`.
+    async fn held_message(&self, method: &str, marker: &str) -> Value {
+        timeout(SOON, async {
+            loop {
+                let pending = self
+                    .api(reqwest::Method::GET, "/api/requests?status=pending", None)
+                    .await;
+                let found = pending.as_array().unwrap().iter().find(|request| {
+                    let action = &request["action"];
+                    action["kind"] == "message"
+                        && action["method"] == method
+                        && action["params"]
+                            .as_str()
+                            .is_some_and(|p| p.contains(marker))
+                });
+                if let Some(request) = found {
+                    return request.clone();
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no held {method} with {marker:?}"))
+    }
+
+    /// A POST of one JSON-RPC message to agentgateway, as an agent, for
+    /// messages that the MCP client library does not send.
+    fn raw_post(&self, message: &Value, session: Option<&str>) -> reqwest::RequestBuilder {
+        let mut request = self
+            .http
+            .post(&self.gateway_url)
+            .bearer_auth(&self.agent_key)
+            .header("accept", "application/json, text/event-stream")
+            .json(message);
+        if let Some(session) = session {
+            request = request.header("mcp-session-id", session);
+        }
+        request
+    }
+
+    /// Starts an MCP session with raw HTTP. Returns the session ID.
+    async fn raw_session(&self) -> String {
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "e2e", "version": "0"},
+            },
+        });
+        let response = self.raw_post(&initialize, None).send().await.unwrap();
+        assert!(response.status().is_success(), "{response:?}");
+        let session = response.headers()["mcp-session-id"].to_str().unwrap();
+        let session = session.to_owned();
+        let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let response = self.raw_post(&initialized, Some(&session)).send().await;
+        let response = response.unwrap();
+        assert!(response.status().is_success(), "{response:?}");
+        session
+    }
+
     async fn decide(&self, id: &Value, decision: &str, body: Value) -> Value {
         let path = format!("/api/requests/{id}/{decision}");
         self.api(reqwest::Method::POST, &path, Some(body)).await
@@ -270,4 +332,63 @@ async fn the_image_serves_the_web_app() {
         let html = response.text().await.unwrap();
         assert!(html.contains("<div id=\"root\">"), "{path}: {html}");
     }
+}
+
+#[tokio::test]
+async fn a_held_task_update_waits_and_a_denial_gives_the_agent_the_reason() {
+    // The hook never sees `tasks/update`. Only the gate holds it, so this
+    // fails if the shipped gateway config does not send requests to the gate.
+    let stack = Stack::from_env();
+    let session = stack.raw_session().await;
+    let task = unique("task");
+    let update = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tasks/update",
+        "params": {"taskId": task, "inputResponses": {"q1": {"action": "accept"}}},
+    });
+    let held = tokio::spawn(stack.raw_post(&update, Some(&session)).send());
+
+    let request = stack.held_message("tasks/update", &task).await;
+    assert_eq!(request["agent"], "e2e-agent");
+    assert!(!held.is_finished());
+    let reason = json!({"reason": "not this task"});
+    let denied = stack.decide(&request["id"], "deny", reason).await;
+    assert_eq!(denied["status"], "denied");
+
+    let response = timeout(SOON, held).await.unwrap().unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["id"], 2);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Denied by the owner: not this task"),
+        "{message}"
+    );
+    assert!(message.contains("Do not retry this call"), "{message}");
+}
+
+/// `scripts/e2e.sh` runs this after the other tests, with the tool-permit
+/// container stopped.
+#[tokio::test]
+#[ignore = "scripts/e2e.sh runs it with tool-permit stopped"]
+async fn nothing_passes_while_tool_permit_is_stopped() {
+    // The gateway can take about 10 seconds to give up on the stopped
+    // container before it refuses a request.
+    const GIVE_UP: Duration = Duration::from_secs(60);
+    let stack = Stack::from_env();
+    // An MCP client cannot start a session...
+    let connected = timeout(GIVE_UP, stack.connect(&stack.agent_key)).await;
+    let connected = connected.expect("the gateway did not answer");
+    assert!(connected.is_err(), "a session started without tool-permit");
+
+    // ...and a tool call sent without one is refused too.
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "send_email", "arguments": {"to": "sam@example.com", "subject": "s", "body": "b"}},
+    });
+    let response = timeout(GIVE_UP, stack.raw_post(&call, None).send()).await;
+    let response = response.expect("the gateway did not answer").unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert!(!status.is_success(), "{status} {body}");
+    assert!(!body.contains("Sent"), "{body}");
 }
