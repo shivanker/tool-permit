@@ -64,7 +64,9 @@ impl Message {
         let agent = request.call.agent.as_deref().unwrap_or("An agent");
         let action = match &request.call.action {
             Action::CallTool { name, .. } => format!("use {}", shorten(name, 60)),
-            Action::ReadResource { uri, .. } => format!("read {}", shorten(uri, 60)),
+            // A URI can carry data, such as a message ID or a search, and
+            // the push service and the lock screen would see it.
+            Action::ReadResource { .. } => "read a resource".to_owned(),
             Action::GetPrompt { name, .. } => format!("get the prompt {}", shorten(name, 60)),
             Action::Message { method, extras, .. } => describe_message(method, extras),
         };
@@ -474,11 +476,11 @@ mod tests {
         );
         assert_eq!(
             text(Action::ReadResource {
-                uri: "mem://inbox/1".into(),
+                uri: "mail://search?q=hunter2".into(),
                 input_responses: input_responses.clone(),
                 request_state: request_state.clone(),
             }),
-            "inbox-triage wants to read mem://inbox/1"
+            "inbox-triage wants to read a resource"
         );
         assert_eq!(
             text(Action::GetPrompt {
