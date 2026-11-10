@@ -293,13 +293,29 @@ The deployment has its own copies of `compose.yaml`, `policy.toml` and the gatew
 
 - `compose.yaml` has no secrets, so copy `deploy/compose.yaml` over it. It pins the agentgateway version.
 - `policy.toml` has your rules, so keep yours. The comments at the top of `deploy/policy.toml` describe the current format.
-- `agentgateway/config.yaml` has the hashes of your agent keys, so merge by hand: take everything from `deploy/agentgateway/config.yaml` except the `keys:` list under `apiKey`, and keep your `keys:` list and your `targets`. `diff deploy/agentgateway/config.yaml ~/tool-permit-deploy/agentgateway/config.yaml` shows what differs.
+- `agentgateway/config.yaml` has the hashes of your agent keys, so merge by hand: take everything from `deploy/agentgateway/config.yaml` except the `keys:` list under `apiKey`, and keep your `keys:` list and your `targets`. `diff deploy/agentgateway/config.yaml ~/tool-permit-deploy/agentgateway/config.yaml` shows what differs. Then [check that the gate is on](#check-that-the-gate-is-on).
 
 **From a deployment made before the gate.** tool-permit now reads every message, not only tool calls, and a deployment from before 2026-11-09 lacks the files for it. tool-permit does not start without `policy.toml`, and the gateway sends nothing to the gate without the `extAuthz` block. Do these once:
 
 1. Copy `deploy/compose.yaml` over your `compose.yaml`, and `deploy/policy.toml` to `policy.toml` in the deployment folder.
 2. In `agentgateway/config.yaml`, under `mcp.policies`, add the `localRateLimit` and `extAuthz` blocks from `deploy/agentgateway/config.yaml`, and under `mcpGuardrails.processors[0].methods` add `"prompts/get": full` and `"tasks/*": response`.
-3. `docker compose up -d`, then check `docker compose logs tool-permit` for `policy_rules` in the start-up line, and run the check of step 6 with an agent.
+3. `docker compose up -d`, then check `docker compose logs tool-permit` for `policy_rules` in the start-up line, and [check that the gate is on](#check-that-the-gate-is-on).
+
+### Check that the gate is on
+
+Do this after every change to `agentgateway/config.yaml`. Without its `extAuthz` block, the gateway sends nothing to the gate, and nothing warns you: tool calls still wait for you, but `tasks/update`, replies and the other messages pass with no card. In the deployment folder on the gateway host:
+
+```sh
+KEY=$(grep -m 1 '^AGENT_KEY_' secrets.env | cut -d= -f2)
+curl -sS http://127.0.0.1:3917/mcp \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'X-Gate-Check: 1' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+```
+
+Use your `TOOL_PERMIT_GATEWAY_PORT` if you changed it. If the gate is on, `curl` waits, and the app shows a card for `ping` with the unknown header `x-gate-check`. Deny it, and `curl` prints the denial. If `curl` answers at once with anything else, the gate is off: compare the `mcp.policies` of your config with the one in `deploy/agentgateway/config.yaml`.
 
 **At each agentgateway upgrade**, follow the steps at the top of `scripts/fetch-agentgateway.sh`, and re-check the method and field lists in `crates/tool-permit/src/policy.rs` and `crates/tool-permit/src/gate.rs` against what the new version accepts. The policy cannot list what it has not seen: a new MCP method gets the built-in `deny`, a new notification gets `ask`. The same applies to a new version of Claude Code or Codex: a new `_meta` key or header shows up as an extra approval card on each call until it is added to the known list in `gate.rs`.
 

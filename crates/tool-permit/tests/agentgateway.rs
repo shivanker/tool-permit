@@ -2031,3 +2031,28 @@ async fn identity_headers_from_an_agent_never_reach_the_tool_server() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn the_gate_check_in_the_deploy_guide_makes_a_card() {
+    // docs/deploy.md tells the owner to send this after each change to the
+    // gateway config: with the gate on, it waits for a card; with the gate
+    // off, the gateway answers at once.
+    let mut h = Harness::start_recording("gate-check", "").await;
+    let agent = h.raw(INBOX_TRIAGE_KEY); // No session: the guide sends none.
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let check = agent.spawn_post(ping, &[("x-gate-check", "1")]);
+    let request = h.next_pending().await;
+    let Action::Message { method, extras, .. } = &request.call.action else {
+        panic!("expected a message, got {:?}", request.call.action);
+    };
+    assert_eq!(method, "ping");
+    assert_eq!(extras[0].name, "x-gate-check");
+    let deny = Decision::Deny {
+        reason: "gate check".into(),
+    };
+    h.queue.decide(request.id, deny).unwrap();
+    let (status, body) = answered(check).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(error_message(&body).contains("gate check"), "{body}");
+}
