@@ -94,6 +94,8 @@ tailscale serve --bg --https=8445 7300
 tailscale serve status   # shows the URL: https://<host>.<tailnet>.ts.net:8445
 ```
 
+Serve nothing else on this hostname, apart from the gateway in step 6. Browsers do not keep cookies apart by port, so every web service on `<host>.<tailnet>.ts.net` gets the app's session cookie from your browser, and the cookie works for a year. The gateway is safe to share it: it refuses a request without an agent key before it forwards anything.
+
 On the phone, with Tailscale on:
 
 1. **Open the app.** On iPhone, open the URL in Safari, tap Share, then **Add to Home Screen**, and open tool-permit from the Home Screen. iOS sends notifications only to web apps on the Home Screen, and the Home Screen app has its own sign-in. On Android, open the URL in Chrome.
@@ -200,7 +202,7 @@ ssh -o ConnectTimeout=5 $host true                                            # 
 Tags are what keeps the agent machines off the approval sign-in page. If you do not tag them, every device on the tailnet reaches the app, and an agent that finds a credential for it can approve its own calls. tool-permit itself only listens on 127.0.0.1 of the gateway host and on the ports that `tailscale serve` publishes, and the tailnet policy says nothing about traffic on your LAN. So without tags, these checks on the gateway host are what keep the boundary. Repeat them after each change to the host.
 
 - **SSH takes keys only, and no key from an agent machine.** Set `PasswordAuthentication no` in `sshd_config`, and check that `~/.ssh/authorized_keys` of each user has no key that an agent machine holds. If you use Tailscale SSH, check that its rules do not let the agent machines in.
-- **Audit what listens beyond localhost.** `ss -tlnp` (or `netstat -an` on macOS) lists the listening ports. For each one that is not bound to 127.0.0.1, make sure the service wants a credential that no agent machine has. The compose stack publishes only 7300 and 7301 on 127.0.0.1; `tailscale serve` adds the two HTTPS ports.
+- **Audit what listens beyond localhost.** `ss -tlnp` (or `netstat -an` on macOS) lists the listening ports. For each one that is not bound to 127.0.0.1, make sure the service wants a credential that no agent machine has. The compose stack publishes only 7300 (the app) and 3917 (the gateway) on 127.0.0.1; `tailscale serve` adds the two HTTPS ports.
 - **Never sign in to the approval app on an agent machine**, and keep no browser profile with its cookie there. The cookie lasts a year, and an agent can read the files of a browser profile.
 
 Even with these checks, a tagged tailnet is the better setup: it makes the boundary a rule that the admin console tests, not a list that you re-check.
@@ -227,10 +229,16 @@ To remove an agent, delete its entry. If a change does not take effect, run `doc
 
 ## Lost device, leaked key
 
-If a phone or a computer that was signed in to the app is lost, rotate the owner token. That is the only way to end its session: the session cookie lasts a year, and **Sign out** in the app clears the cookie of that browser only. Every session comes from the token, so a new token signs every device out. In the deployment folder, put a new token in `.env` and `secrets.env`, then run `docker compose up -d`, which restarts tool-permit with it. Sign in again on your devices with a sign-in code, as in step 5.
+If a phone or a computer that was signed in to the app is lost, rotate the owner token. That is the only way to end its session: the session cookie lasts a year, and **Sign out** in the app clears the cookie of that browser only. Every session comes from the token, so a new token signs every device out. In the deployment folder, put a new token in `.env` and `secrets.env`, then run `docker compose up -d`, which restarts tool-permit with it. Sign in again on your devices with a sign-in code, as in step 5. These commands do it, on Linux and on macOS:
 
 ```sh
-sed -i "s/^TOOL_PERMIT_OWNER_TOKEN=.*/TOOL_PERMIT_OWNER_TOKEN=$(openssl rand -hex 32)/" .env
+TOKEN=$(openssl rand -hex 32)
+for file in .env secrets.env; do
+  sed -i.bak "s/^TOOL_PERMIT_OWNER_TOKEN=.*/TOOL_PERMIT_OWNER_TOKEN=$TOKEN/" "$file"
+done
+rm .env.bak secrets.env.bak
+unset TOKEN
+docker compose up -d
 ```
 
 If an agent machine is lost or compromised, or an agent key shows up where it should not, replace every key that the machine ever held, as in [Add or remove an agent](#add-or-remove-an-agent): make a new key, put its hash in `agentgateway/config.yaml` in place of the old one, update `secrets.env`, and run `scripts/connect-agent.sh` again on the machine. The old key stops working when the gateway reloads the config. An agent machine should hold nothing else of this deployment; if it ever held the owner token or a sign-in code, rotate the token too.
