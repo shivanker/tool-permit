@@ -82,11 +82,17 @@ impl Server {
             let call = call(tool);
             async move { queue.ask(call).await }
         });
-        loop {
-            if let Event::Created(id) = events.recv().await.unwrap() {
-                return (id, task);
+        let created = async {
+            loop {
+                if let Event::Created(id) = events.recv().await.unwrap() {
+                    return id;
+                }
             }
-        }
+        };
+        let id = timeout(SOON, created)
+            .await
+            .expect("no request was created");
+        (id, task)
     }
 }
 

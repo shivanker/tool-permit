@@ -813,6 +813,8 @@ mod tests {
     use crate::queue::{Event, RequestId};
 
     const HOUR: Duration = Duration::from_secs(3600);
+    /// How long a test waits for something that must occur soon.
+    const SOON: Duration = Duration::from_secs(10);
     const API_KEY: &str = "Bearer key-top-secret-0123";
 
     /// The headers of an ordinary MCP request, as agentgateway sends them.
@@ -902,7 +904,16 @@ mod tests {
         )
     }
 
+    /// Runs a check that the gate must answer at once. If the gate holds the
+    /// message instead, the test fails after `SOON` rather than hanging.
     async fn run(gate: &Gate, request: CheckRequest) -> CheckResponse {
+        tokio::time::timeout(SOON, run_held(gate, request))
+            .await
+            .expect("the gate held a message that it must answer at once")
+    }
+
+    /// Runs a check, however long the gate holds it.
+    async fn run_held(gate: &Gate, request: CheckRequest) -> CheckResponse {
         gate.check(Request::new(request))
             .await
             .unwrap()
@@ -918,13 +929,19 @@ mod tests {
         let mut events = gate.queue.subscribe();
         let task = tokio::spawn({
             let gate = gate.clone();
-            async move { run(&gate, request).await }
+            async move { run_held(&gate, request).await }
         });
-        loop {
-            if let Event::Created(id) = events.recv().await.unwrap() {
-                return (task, id);
+        let created = async {
+            loop {
+                if let Event::Created(id) = events.recv().await.unwrap() {
+                    return id;
+                }
             }
-        }
+        };
+        let id = tokio::time::timeout(SOON, created)
+            .await
+            .expect("the gate answered a message that it must hold");
+        (task, id)
     }
 
     fn is_ok(response: &CheckResponse) -> bool {
@@ -1071,7 +1088,8 @@ mod tests {
             Arc::new(Policy::built_in()),
             Questions::new(),
         );
-        let response = run(&gate, post(&notification("notifications/progress", "{}"))).await;
+        let message = post(&notification("notifications/progress", "{}"));
+        let response = run_held(&gate, message).await;
         assert_refused(&response, "Not approved in time");
     }
 

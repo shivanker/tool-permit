@@ -372,6 +372,8 @@ mod tests {
     use crate::queue::{Decision, Event, RequestId};
 
     const HOUR: Duration = Duration::from_secs(3600);
+    /// How long a test waits for something that must occur soon.
+    const SOON: Duration = Duration::from_secs(10);
 
     fn metadata(fields: &[(&str, &str)]) -> Option<Struct> {
         let fields = fields.iter().map(|(key, value)| {
@@ -424,11 +426,29 @@ mod tests {
                 response.unwrap().into_inner()
             }
         });
-        loop {
-            if let Event::Created(id) = events.recv().await.unwrap() {
-                return (task, id);
+        let created = async {
+            loop {
+                if let Event::Created(id) = events.recv().await.unwrap() {
+                    return id;
+                }
             }
-        }
+        };
+        let id = tokio::time::timeout(SOON, created)
+            .await
+            .expect("the hook answered a call that it must hold");
+        (task, id)
+    }
+
+    /// Runs `check_request` for a call that the hook must answer at once. If
+    /// the hook holds the call instead, the test fails after `SOON` rather
+    /// than hanging.
+    async fn check(
+        hook: &Hook,
+        request: McpRequest,
+    ) -> Result<Response<McpRequestResult>, tonic::Status> {
+        tokio::time::timeout(SOON, hook.check_request(Request::new(request)))
+            .await
+            .expect("the hook held a call that it must answer at once")
     }
 
     fn refusal(result: McpRequestResult) -> (Code, String) {
@@ -491,6 +511,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn no_decision_denies_the_call_after_the_maximum_wait() {
         let hook = Hook::new(Queue::new(12 * HOUR), Arc::new(Policy::built_in()));
+        // The clock is paused, so tokio moves it to the end of the wait.
         let response = hook.check_request(Request::new(send_email())).await;
 
         let (code, reason) = refusal(response.unwrap().into_inner());
@@ -530,7 +551,7 @@ mod tests {
             other.method = method.into();
             other.mcp_request = None;
 
-            let response = hook.check_request(Request::new(other)).await.unwrap();
+            let response = check(&hook, other).await.unwrap();
             let (code, reason) = refusal(response.into_inner());
             assert_eq!(code, Code::Invalid, "{method}");
             assert!(reason.contains(method), "{reason}");
@@ -679,10 +700,7 @@ mod tests {
             ("params that are null", "prompts/get", "null"),
         ];
         for (what, method, params) in cases {
-            let response = hook
-                .check_request(Request::new(with_params(method, params)))
-                .await
-                .unwrap();
+            let response = check(&hook, with_params(method, params)).await.unwrap();
             let (code, reason) = refusal(response.into_inner());
             assert_eq!(code, Code::Invalid, "{what}: {params}");
             assert!(reason.contains(method), "{what}: {reason}");
@@ -690,7 +708,7 @@ mod tests {
         // A request without params at all is refused too.
         let mut bare = send_email();
         bare.mcp_request = None;
-        let response = hook.check_request(Request::new(bare)).await.unwrap();
+        let response = check(&hook, bare).await.unwrap();
         assert_eq!(refusal(response.into_inner()).0, Code::Invalid);
         assert!(hook.queue.recent(10).is_empty());
     }
@@ -734,7 +752,7 @@ mod tests {
         }
         let waiting = hook.queue.pending().len();
 
-        let response = hook.check_request(Request::new(send_email())).await;
+        let response = check(&hook, send_email()).await;
         let (code, reason) = refusal(response.unwrap().into_inner());
         assert_eq!(code, Code::PermissionDenied);
         assert!(reason.starts_with("Refused: too many requests"), "{reason}");
@@ -747,7 +765,7 @@ mod tests {
         let mut broken = send_email();
         broken.mcp_request = Some(b"not json".to_vec());
 
-        let response = hook.check_request(Request::new(broken)).await.unwrap();
+        let response = check(&hook, broken).await.unwrap();
         let (code, reason) = refusal(response.into_inner());
         assert_eq!(code, Code::Invalid);
         assert!(reason.contains("tools/call has invalid params"), "{reason}");
@@ -836,7 +854,7 @@ mod tests {
         let hook = hook_with("[agents.inbox-triage]\n\"tools/call\" = \"allow\"");
 
         // Nobody waits: the answer comes at once.
-        let response = hook.check_request(Request::new(send_email())).await;
+        let response = check(&hook, send_email()).await;
         assert!(is_pass(response.unwrap().get_ref()));
 
         // The call is on record: approved, with the rule, and no owner.
@@ -861,7 +879,7 @@ mod tests {
         let hook = hook_with("[defaults]\n\"resources/read\" = \"deny\"");
         let read = with_params("resources/read", r#"{"uri":"mem://a"}"#);
 
-        let response = hook.check_request(Request::new(read)).await.unwrap();
+        let response = check(&hook, read).await.unwrap();
         let (code, reason) = refusal(response.into_inner());
         assert_eq!(code, Code::PermissionDenied);
         assert_eq!(
@@ -1036,9 +1054,7 @@ mod tests {
         hook.check_response(Request::new(input_required("state-1")))
             .await
             .unwrap();
-        hook.check_request(Request::new(retry("state-1")))
-            .await
-            .unwrap();
+        check(&hook, retry("state-1")).await.unwrap();
         let recorded = hook.queue.recent(1).remove(0);
         assert_eq!(recorded.status, Status::Approved);
         assert_eq!(recorded.call.question.as_deref(), Some(QUESTIONS));
