@@ -118,6 +118,116 @@ async fn json(response: reqwest::Response) -> Value {
     response.json().await.unwrap()
 }
 
+/// Every route of the approval API that only the owner may use: all of
+/// them except health, sign-in and sign-out. A route added to the router
+/// must be added here too.
+fn owner_routes(id: RequestId) -> Vec<(reqwest::Method, String, Option<Value>)> {
+    use reqwest::Method;
+    let device =
+        json!({"endpoint": "https://push.example.com/1", "keys": {"p256dh": "x", "auth": "y"}});
+    vec![
+        (Method::GET, "/api/session".into(), None),
+        (Method::POST, "/api/sign-in-codes".into(), Some(json!({}))),
+        (Method::GET, "/api/requests".into(), None),
+        (Method::GET, "/api/requests?status=pending".into(), None),
+        (Method::GET, format!("/api/requests/{id}"), None),
+        (
+            Method::POST,
+            format!("/api/requests/{id}/approve"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/requests/{id}/deny"),
+            Some(json!({"reason": "no"})),
+        ),
+        (Method::GET, "/api/events".into(), None),
+        (Method::GET, "/api/push".into(), None),
+        (Method::POST, "/api/push/subscriptions".into(), Some(device)),
+        (
+            Method::DELETE,
+            "/api/push/subscriptions".into(),
+            Some(json!({"endpoint": "https://push.example.com/1"})),
+        ),
+        (Method::POST, "/api/push/test".into(), Some(json!({}))),
+    ]
+}
+
+#[tokio::test]
+async fn every_owner_route_refuses_anyone_else() {
+    let server = Server::start().await;
+    let (id, task) = server.hold("send_email").await;
+
+    // The session of another deployment: a valid session, for another token.
+    let other = OwnerToken::new("another-owner-token-0123456789").unwrap();
+    let other_session = format!("tool_permit_session={}", other.session());
+    let not_the_owner: [(&str, Option<(&str, String)>); 7] = [
+        ("no credentials", None),
+        (
+            "a wrong bearer token",
+            Some(("authorization", "Bearer not-the-owner-token-0123".into())),
+        ),
+        (
+            "an agent key",
+            Some((
+                "authorization",
+                "Bearer tp_0123456789abcdef0123456789abcdef".into(),
+            )),
+        ),
+        (
+            "the token without Bearer",
+            Some(("authorization", TOKEN.into())),
+        ),
+        (
+            "a wrong session cookie",
+            Some(("cookie", "tool_permit_session=wrong".into())),
+        ),
+        (
+            "another deployment's session",
+            Some(("cookie", other_session)),
+        ),
+        (
+            "an empty session cookie",
+            Some(("cookie", "tool_permit_session=".into())),
+        ),
+    ];
+    for (method, path, body) in owner_routes(id) {
+        for (who, credential) in &not_the_owner {
+            let mut request = server.http.request(method.clone(), server.url(&path));
+            if let Some((name, value)) = credential {
+                request = request.header(*name, value);
+            }
+            if let Some(body) = &body {
+                request = request.json(body);
+            }
+            let response = timeout(SOON, request.send()).await.unwrap().unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} with {who}"
+            );
+        }
+    }
+
+    // None of the refused decisions changed the request.
+    assert_eq!(server.queue.get(id).unwrap().status, Status::Pending);
+    assert!(!task.is_finished());
+
+    // The owner, with the token or with the session cookie, gets in.
+    let session = format!(
+        "tool_permit_session={}",
+        OwnerToken::new(TOKEN).unwrap().session()
+    );
+    let with_cookie = server
+        .http
+        .get(server.url("/api/session"))
+        .header(COOKIE, session);
+    let with_cookie = with_cookie.send().await.unwrap();
+    assert_eq!(with_cookie.status(), StatusCode::NO_CONTENT);
+    let with_token = server.get("/api/session").send().await.unwrap();
+    assert_eq!(with_token.status(), StatusCode::NO_CONTENT);
+}
+
 #[tokio::test]
 async fn the_api_needs_the_owner() {
     let server = Server::start().await;
