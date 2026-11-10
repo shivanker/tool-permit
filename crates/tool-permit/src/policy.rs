@@ -130,7 +130,9 @@ const BUILT_IN: &[(&str, Outcome)] = &[
     (key::CLOSE_SESSION, Outcome::Allow),
     // Messages that are unusual.
     (key::REPLY, Outcome::Ask),
-    (key::REPEAT_INITIALIZE, Outcome::Ask),
+    // Approving it would move the calls still waiting in the session to a
+    // new connection to the tool server. Real clients do not send it.
+    (key::REPEAT_INITIALIZE, Outcome::Deny),
     (key::UNKNOWN_META, Outcome::Ask),
     (key::UNKNOWN_HEADER, Outcome::Ask),
 ];
@@ -376,7 +378,7 @@ mod tests {
             (Outcome::Allow, ":stream"),
             (Outcome::Allow, ":close-session"),
             (Outcome::Ask, ":reply"),
-            (Outcome::Ask, ":repeat-initialize"),
+            (Outcome::Deny, ":repeat-initialize"),
             (Outcome::Ask, ":unknown-meta"),
             (Outcome::Ask, ":unknown-header"),
             // Other notifications are held.

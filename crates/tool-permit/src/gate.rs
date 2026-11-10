@@ -1257,10 +1257,24 @@ mod tests {
     // ---- Extras -------------------------------------------------------------
 
     #[tokio::test]
-    async fn a_second_initialize_waits() {
+    async fn a_second_initialize_is_refused_and_recorded() {
         let gate = gate_with("");
         let initialize = request("initialize", r#"{"protocolVersion":"2025-11-25"}"#);
         // `post` sends a session header, so this is the second initialize.
+        let response = run(&gate, post(&initialize)).await;
+        assert_refused(&response, r#"built-in.":repeat-initialize" = "deny""#);
+        let recorded = gate.queue.recent(10);
+        assert_eq!(recorded.len(), 1);
+        let Action::Message { method, .. } = &recorded[0].call.action else {
+            panic!("expected a message");
+        };
+        assert_eq!(method, ":repeat-initialize");
+    }
+
+    #[tokio::test]
+    async fn a_second_initialize_waits_if_a_rule_asks() {
+        let gate = gate_with("[agents.inbox-triage]\n\":repeat-initialize\" = \"ask\"");
+        let initialize = request("initialize", r#"{"protocolVersion":"2025-11-25"}"#);
         let (task, id) = hold(&gate, post(&initialize)).await;
         let Action::Message { method, .. } = gate.queue.get(id).unwrap().call.action else {
             panic!("expected a message");

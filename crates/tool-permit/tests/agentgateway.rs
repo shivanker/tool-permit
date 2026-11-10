@@ -1085,7 +1085,7 @@ async fn a_body_over_the_limit_never_reaches_the_tool_server() {
 
 #[tokio::test]
 #[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
-async fn an_unknown_header_an_unknown_meta_key_and_a_second_initialize_each_create_a_request() {
+async fn an_unknown_header_and_meta_key_create_a_request_and_a_second_initialize_is_refused() {
     let mut h = Harness::start_recording("gate-extras", "").await;
     let mut agent = h.raw(INBOX_TRIAGE_KEY);
     agent.handshake().await;
@@ -1161,19 +1161,13 @@ async fn an_unknown_header_an_unknown_meta_key_and_a_second_initialize_each_crea
             "clientInfo": {"name": "other", "version": "9"},
         }),
     );
-    let call = agent.spawn_post(again.to_string(), &[]);
-    let request = h.next_pending().await;
-    let Action::Message { method, .. } = &request.call.action else {
-        panic!("expected a message, got {:?}", request.call.action);
-    };
-    assert_eq!(method, ":repeat-initialize");
-    let deny = Decision::Deny {
-        reason: "no".into(),
-    };
-    h.queue.decide(request.id, deny).unwrap();
-    let (status, _) = answered(call).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = agent.post(again.to_string(), &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let rule = r#"built-in.":repeat-initialize" = "deny""#;
+    assert!(error_message(&body).contains(rule), "{body}");
     assert_eq!(h.recorder.with_method("initialize").len(), initializes);
+    let refused = &h.queue.recent(1)[0];
+    assert_eq!(refused.rule.as_deref(), Some(rule));
 }
 
 #[tokio::test]

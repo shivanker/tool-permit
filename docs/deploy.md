@@ -272,7 +272,7 @@ The built-in rules, from `BUILT_IN` in `crates/tool-permit/src/policy.rs`:
 | `:stream` | allow | An HTTP GET: the agent opens the stream of messages from the tool server. |
 | `:close-session` | allow | An HTTP DELETE: the agent closes its session. |
 | `:reply` | ask | A JSON-RPC result or error with no method: the agent answers a question of the tool server. |
-| `:repeat-initialize` | ask | An `initialize` on a session that already exists. |
+| `:repeat-initialize` | deny | An `initialize` on a session that already exists. Approving one would move the calls still waiting in that session to a new connection to the tool server. Claude Code and Codex do not send it. |
 | `:unknown-meta` | ask | A `_meta` key that tool-permit does not know. The known ones are listed in `crates/tool-permit/src/gate.rs`. |
 | `:unknown-header` | ask | An HTTP header that tool-permit does not know. The known ones are listed in `crates/tool-permit/src/gate.rs`. |
 | any other `notifications/...` | ask | A notification that tool-permit does not know. |
