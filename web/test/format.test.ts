@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Action, Argument, ToolRequest } from '../src/api.ts'
-import { fieldsOf, reveal, shownArgument, target } from '../src/format.ts'
+import { fieldsOf, noResult, reveal, shownArgument, target } from '../src/format.ts'
 
 function argument(kind: Argument['kind'], text: string): Argument {
   return { key: 'a', kind, text }
@@ -199,4 +199,24 @@ test('fields and names show invisible characters', () => {
   assert.equal(field.label, 'to⟦U+200B⟧')
   assert.equal(field.text, 'a⟦U+202E⟧b')
   assert.equal(target(request(action, null)), 'send⟦U+200B⟧_email')
+})
+
+test('a request with no result says why, and never that an approved call did nothing', () => {
+  const call: Action = {
+    kind: 'call_tool',
+    tool: 'send_email',
+    arguments: [],
+    input_responses: null,
+    request_state: null,
+  }
+  const base = request(call, 'gmail')
+  assert.equal(noResult({ ...base, status: 'pending' }), 'The call waits for your decision.')
+  for (const status of ['denied', 'expired', 'abandoned'] as const) {
+    assert.equal(noResult({ ...base, status }), 'The tool did not run.')
+  }
+  const approved = noResult({ ...base, status: 'approved' })
+  assert.match(approved, /^No result recorded\./)
+  assert.match(approved, /an error/)
+  const message: Action = { kind: 'message', method: 'tasks/update', params: '{}', extras: [], id: '1', part: null }
+  assert.match(noResult({ ...request(message, null), status: 'approved' }), /does not see the answer/)
 })

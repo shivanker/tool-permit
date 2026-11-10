@@ -82,6 +82,25 @@ export function dateTime(time: string): string {
   })
 }
 
+/**
+ * Why a request has no result. agentgateway gives tool-permit the result of
+ * a call only when it is a success, so "approved with no result" can mean
+ * that the call failed: the history must not suggest that it is still
+ * running, or that it did nothing.
+ */
+export function noResult(request: ToolRequest): string {
+  if (request.status === 'pending') return 'The call waits for your decision.'
+  if (request.status !== 'approved') return 'The tool did not run.'
+  if (request.action.kind === 'message') {
+    return 'tool-permit does not see the answer to a message like this one.'
+  }
+  return (
+    'No result recorded. The tool may not have answered yet, or the answer was an error ' +
+    'or over 2 MiB: agentgateway gives tool-permit only successful results, so the agent ' +
+    'got that answer, and it is not recorded here.'
+  )
+}
+
 /** A JSON value as readable text: strings as they are, other values as JSON. */
 export function show(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)

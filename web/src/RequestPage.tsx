@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, type ToolRequest } from './api'
-import { dateTime, show } from './format'
+import { dateTime, noResult, show } from './format'
 import { RequestCard } from './RequestCard'
 
 /** One request with its full details. A notification opens this page. */
@@ -54,9 +54,7 @@ export function RequestPage({
       </dl>
       <h2 className="sec">Result</h2>
       {request.result === null ? (
-        <p className="note">
-          {request.status === 'approved' ? 'No result yet.' : 'The tool did not run.'}
-        </p>
+        <p className="note">{noResult(request)}</p>
       ) : (
         <Result result={request.result} />
       )}
