@@ -1982,3 +1982,52 @@ async fn a_real_mcp_client_shows_the_reason_of_a_gate_denial() {
     let error = error.to_string();
     assert!(error.contains("no completions today"), "{error}");
 }
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn identity_headers_from_an_agent_never_reach_the_tool_server() {
+    let mut h = Harness::start_recording("identity-headers", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let identity = [
+        ("tailscale-user-login", "owner@example.com"),
+        ("tailscale-user-name", "The Owner"),
+        (
+            "tailscale-user-profile-pic",
+            "https://example.com/owner.png",
+        ),
+        (
+            "tailscale-headers-info",
+            "https://tailscale.com/s/serve-headers",
+        ),
+        ("x-forwarded-for", "100.64.0.1"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-host", "gateway.example.ts.net"),
+    ];
+
+    // A message that passes at once, and a call that the owner approves.
+    let list = rpc(31, "tools/list", json!({}));
+    let (status, body) = agent.post(list.to_string(), &identity).await;
+    assert!(status.is_success(), "{status} {body}");
+    let call = rpc(32, "tools/call", json!({"name": "send", "arguments": {}}));
+    let call = agent.spawn_post(call.to_string(), &identity);
+    let request = h.next_pending().await;
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    let (status, body) = answered(call).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let seen = h.recorder.all();
+    assert!(
+        seen.iter()
+            .any(|s| s.body.as_ref().is_some_and(|b| b["method"] == "tools/call"))
+    );
+    for request in seen {
+        for (name, _) in identity {
+            assert!(
+                !request.headers.contains_key(name),
+                "{name} reached the tool server: {:?}",
+                request.headers
+            );
+        }
+    }
+}

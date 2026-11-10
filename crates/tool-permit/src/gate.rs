@@ -134,9 +134,12 @@ const LOG_LEVEL_META: &str = "io.modelcontextprotocol/logLevel";
 /// sends. Any other header is an extra.
 ///
 /// The names are exact on purpose. A tool server behind a proxy can trust a
-/// header such as `x-forwarded-user` or `tailscale-user-login`, so an agent
-/// that sends one must not get it through unseen. `cookie` is not on the list
-/// either.
+/// header that names the caller, so an agent that sends one must not get it
+/// through unseen. The ones that `tailscale serve` and common proxies add
+/// (`tailscale-user-*`, `x-forwarded-*`) are on the list, so that they do not
+/// make a card for every call, and the gateway config removes them before any
+/// tool server sees them (`requestHeaderModifier`). Any other, such as
+/// `x-forwarded-user`, is an extra. `cookie` is not on the list either.
 ///
 /// `authorization` is not on the list: agentgateway removes the API key, and
 /// the gate drops any `authorization` header before it looks at the others.

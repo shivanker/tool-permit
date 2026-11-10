@@ -32,6 +32,19 @@ mcp:
           name: authorization
           prefix: 'Bearer '
       keys: [] # AGENT KEYS
+    # A proxy in front of the gateway, such as `tailscale serve`, adds these
+    # headers to say who is calling. A tool server must never see them: an
+    # agent that sends them straight to the gateway could claim to be
+    # someone else to a tool server that trusts them.
+    requestHeaderModifier:
+      remove:
+      - tailscale-user-login
+      - tailscale-user-name
+      - tailscale-user-profile-pic
+      - tailscale-headers-info
+      - x-forwarded-for
+      - x-forwarded-proto
+      - x-forwarded-host
     # Each agent can send about 2 requests a second, in bursts of up to 120.
     # A request over the limit gets an MCP error. The gateway applies this
     # after the gate, so it does not limit what the gate holds; tool-permit

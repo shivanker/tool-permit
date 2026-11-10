@@ -29,6 +29,19 @@ mcp:
       - key: key-research-bot
         metadata:
           agent: research-bot
+    # A proxy in front of the gateway, such as `tailscale serve`, adds these
+    # headers to say who is calling. A tool server must never see them: an
+    # agent that sends them straight to the gateway could claim to be
+    # someone else to a tool server that trusts them.
+    requestHeaderModifier:
+      remove:
+      - tailscale-user-login
+      - tailscale-user-name
+      - tailscale-user-profile-pic
+      - tailscale-headers-info
+      - x-forwarded-for
+      - x-forwarded-proto
+      - x-forwarded-host
     # {RATE_LIMIT}
     # Every HTTP request goes to the gate in tool-permit, after the key
     # check. The gate reads the message, and holds it until the owner
