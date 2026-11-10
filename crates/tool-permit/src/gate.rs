@@ -22,9 +22,10 @@
 //! one that is not UTF-8, is not one JSON object, has a repeated key at any
 //! depth, or has keys that no JSON-RPC message has.
 //!
-//! The agent's API key arrives in the `authorization` header. The gate
-//! drops that header before it reads anything else, so the key is never
-//! stored or logged.
+//! agentgateway removes the agent's API key (the `authorization` header)
+//! after its key check, so the gate does not get it. If an `authorization`
+//! header still arrives, for example a second one, the gate drops it before
+//! it reads anything else, so it is never stored or logged.
 //!
 //! The agentgateway config for the gate is in `deploy/agentgateway/config.yaml`:
 //!
@@ -133,8 +134,10 @@ const LOG_LEVEL_META: &str = "io.modelcontextprotocol/logLevel";
 /// header such as `x-forwarded-user` or `tailscale-user-login`, so an agent
 /// that sends one must not get it through unseen. `cookie` is not on the list
 /// either.
-const KNOWN_HEADERS: [&str; 29] = [
-    "authorization",
+///
+/// `authorization` is not on the list: agentgateway removes the API key, and
+/// the gate drops any `authorization` header before it looks at the others.
+const KNOWN_HEADERS: [&str; 28] = [
     "host",
     "content-type",
     "content-length",
@@ -1555,9 +1558,20 @@ mod tests {
 
     #[test]
     fn the_api_key_is_dropped_before_the_headers_are_checked() {
-        let incoming = read(post(&request("ping", "{}"))).unwrap();
-        assert!(!incoming.unknown_header);
-        assert!(incoming.extras.is_empty());
+        // `authorization` is not a known header, so if the gate kept it, it
+        // would be an extra, with its value.
+        assert!(!is_known_header("authorization"));
+        let body = request("ping", "{}");
+        let mut upper = headers(&[]);
+        let key = upper.remove("authorization").unwrap();
+        assert_eq!(key, API_KEY);
+        upper.insert("Authorization".into(), key);
+        for headers in [headers(&[]), upper] {
+            let check = check_with("POST", headers, body.as_bytes(), Some("inbox-triage"));
+            let incoming = read(check).unwrap();
+            assert!(!incoming.unknown_header);
+            assert!(incoming.extras.is_empty());
+        }
     }
 
     // ---- The policy ---------------------------------------------------------
