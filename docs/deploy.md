@@ -31,7 +31,7 @@ cd ~/tool-permit
 
 ## 2. Get the image
 
-After each push to `main`, CI tests the image and publishes it as `ghcr.io/shivanker/tool-permit:main`, for linux/amd64 only. Choose one:
+After each push to `main`, CI runs all the tests, then tests the docker compose stack with the new image, and only then publishes it as `ghcr.io/shivanker/tool-permit:main`, for linux/amd64 only. Choose one:
 
 - **Pull it.** While the repo is private, the image is private too. Log in with a GitHub [personal access token (classic)](https://github.com/settings/tokens) that has the `read:packages` scope. `docker compose up` then pulls the image.
 

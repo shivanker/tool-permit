@@ -57,8 +57,11 @@ jobs:
       - run: npm run build
 
   # Builds the image, tests the docker compose stack with it, and on main
-  # pushes it to ghcr.io/shivanker/tool-permit.
+  # pushes it to ghcr.io/shivanker/tool-permit. Deployments pull that image,
+  # so it waits for the Rust and web jobs: a commit that fails them is never
+  # published.
   image:
+    needs: [rust, web]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
