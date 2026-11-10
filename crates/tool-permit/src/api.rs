@@ -36,6 +36,10 @@ use crate::web;
 
 /// How long a session cookie lasts.
 const SESSION_MAX_AGE: Duration = Duration::from_secs(365 * 24 * 3600);
+/// How many sign-ins tool-permit checks at the same time. A wrong guess
+/// keeps its place for a second, so this also caps wrong guesses at about
+/// this many a second, from everyone together.
+pub const SIGN_IN_SLOTS: usize = 4;
 /// The default number of requests in a list.
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
@@ -47,6 +51,7 @@ struct App {
     push: Push,
     owner: Arc<OwnerToken>,
     codes: Arc<SignInCodes>,
+    sign_in_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// The routes of the API and the web app.
@@ -57,6 +62,7 @@ pub fn router(queue: Queue, store: Store, push: Push, owner: OwnerToken) -> Rout
         push,
         owner: Arc::new(owner),
         codes: Arc::new(SignInCodes::new(CODE_LIFETIME)),
+        sign_in_slots: Arc::new(tokio::sync::Semaphore::new(SIGN_IN_SLOTS)),
     };
     let owner_only = Router::new()
         .route("/api/session", get(session))
@@ -97,13 +103,20 @@ struct Login {
 }
 
 async fn login(State(app): State<App>, Json(login): Json<Login>) -> Response {
+    // A slot first, before the check: a guess that has to wait for its
+    // answer cannot run in parallel with many others.
+    let Ok(_slot) = app.sign_in_slots.clone().try_acquire_owned() else {
+        warn!("a sign-in was refused: too many at the same time");
+        let message = "Too many sign-ins at the same time. Try again in a few seconds.";
+        return ApiError::new(StatusCode::TOO_MANY_REQUESTS, message).into_response();
+    };
     let how = if app.owner.matches_token(&login.token) {
         "the owner token"
     } else if app.codes.redeem(&login.token) {
         "a sign-in code"
     } else {
         warn!("a sign-in used a wrong token or code");
-        // Slow down guessing. Each wrong guess costs the caller a second.
+        // Slow down guessing. A wrong guess keeps its slot for a second.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let message = "Wrong token or code.";
         return ApiError::new(StatusCode::UNAUTHORIZED, message).into_response();

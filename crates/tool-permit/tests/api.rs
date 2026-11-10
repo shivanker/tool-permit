@@ -250,6 +250,42 @@ async fn the_api_needs_the_owner() {
 }
 
 #[tokio::test]
+async fn wrong_sign_ins_cannot_run_in_parallel() {
+    let server = Server::start().await;
+    let login = |token: &str| {
+        server
+            .http
+            .post(server.url("/api/login"))
+            .json(&json!({ "token": token }))
+    };
+
+    // Twenty wrong guesses, wrong codes and wrong tokens, all at once.
+    let mut guesses = tokio::task::JoinSet::new();
+    for n in 0..20 {
+        let guess = login(if n % 2 == 0 {
+            "ABCD-EFGH"
+        } else {
+            "wrong-token-0123456789"
+        });
+        guesses.spawn(async move { guess.send().await.unwrap().status() });
+    }
+    let statuses = timeout(SOON, guesses.join_all()).await.unwrap();
+    let checked = statuses.iter().filter(|s| **s == StatusCode::UNAUTHORIZED);
+    let refused = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS);
+    let (checked, refused) = (checked.count(), refused.count());
+    assert_eq!(checked + refused, 20, "{statuses:?}");
+    // Only a few were checked; the others were refused without a check.
+    assert!(checked <= api::SIGN_IN_SLOTS, "{statuses:?}");
+
+    // The slots free up after a second, and the owner gets in.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let owner = login(TOKEN).send().await.unwrap();
+    assert_eq!(owner.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn signing_in_sets_a_session_cookie() {
     let server = Server::start().await;
     let login = |token: &str| {
