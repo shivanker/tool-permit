@@ -38,7 +38,9 @@ use serde::Deserialize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
-    /// Let the message through, and record nothing.
+    /// Let the message through. A built-in rule records nothing, because
+    /// it allows only protocol chatter; a rule in the policy file records
+    /// the message, with the rule.
     Allow,
     /// Hold the message until the owner approves it.
     Ask,
@@ -300,6 +302,11 @@ impl Verdict {
             outcome,
             rule: format!("{table}.{} = {:?}", toml_string(key), outcome.name()),
         }
+    }
+
+    /// Whether a built-in rule gave the outcome, not the policy file.
+    pub fn is_built_in(&self) -> bool {
+        self.rule.starts_with("built-in.")
     }
 }
 

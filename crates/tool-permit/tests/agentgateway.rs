@@ -1237,11 +1237,18 @@ async fn a_policy_file_changes_a_row_for_one_agent() {
     let update = rpc(41, "tasks/update", answers).to_string();
     let cancel = rpc(42, "tasks/cancel", json!({"taskId": "t-1"})).to_string();
 
-    // A row that asks by default is allowed for this agent: no request.
+    // A row that asks by default is allowed for this agent: nobody waits,
+    // and the message is recorded as approved, with the rule.
     let (status, body) = inbox.post(update.clone(), &[]).await;
     assert!(status.is_success(), "{status} {body}");
     assert_eq!(h.recorder.with_method("tasks/update").len(), 1);
-    assert!(h.queue.recent(10).is_empty());
+    let recorded = h.queue.recent(10);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].status, Status::Approved);
+    assert_eq!(
+        recorded[0].rule.as_deref(),
+        Some(r#"agents.inbox-triage."tasks/update" = "allow""#)
+    );
 
     // A row that is denied for this agent is refused at once, with the rule,
     // and recorded as a denied request.
@@ -1253,7 +1260,7 @@ async fn a_policy_file_changes_a_row_for_one_agent() {
     );
     assert!(h.recorder.with_method("tasks/cancel").is_empty());
     let recorded = h.queue.recent(10);
-    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded.len(), 2);
     assert!(matches!(recorded[0].status, Status::Denied { .. }));
     assert_eq!(
         recorded[0].rule.as_deref(),

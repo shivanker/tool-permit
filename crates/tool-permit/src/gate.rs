@@ -12,8 +12,11 @@
 //! For each HTTP request the gate reads the message strictly, works out its
 //! key (see [`crate::policy`]), and asks the policy what to do:
 //!
-//! - `allow`: answer OK at once. Nothing is recorded, because it is protocol
-//!   chatter.
+//! - `allow`: answer OK at once. If a built-in rule allows the message,
+//!   nothing is recorded, because the built-in rules allow only protocol
+//!   chatter. If a rule in the policy file allows it, the message is
+//!   recorded as approved, with the rule, as the hook records the calls
+//!   that a rule allows.
 //! - `ask`: hold the request in the queue until the owner decides.
 //! - `deny`: record a finished, denied request and refuse at once.
 //!
@@ -219,6 +222,12 @@ impl Gate {
         if incoming.unknown_header {
             verdicts.push(policy.decide(agent, key::UNKNOWN_HEADER));
         }
+        // A rule in the policy file that lets the message through. The
+        // owner chose to skip the card, so the message goes in the history.
+        let file_rule = verdicts
+            .iter()
+            .find(|verdict| !verdict.is_built_in())
+            .map(|verdict| verdict.rule.clone());
         let Some(decisive) = strictest(verdicts) else {
             return Reply::Allow; // The hook holds it, and it has no extras.
         };
@@ -235,7 +244,20 @@ impl Gate {
             self.questions.for_task(scope, task)
         });
         match decisive.outcome {
-            Outcome::Allow => Reply::Allow,
+            Outcome::Allow => {
+                let Some(rule) = file_rule else {
+                    return Reply::Allow;
+                };
+                // Every message that a rule lets through must be in the
+                // history, so one that cannot be recorded cannot pass.
+                if let Err(limit) = self.queue.admit(agent) {
+                    let message = over_limit_message(&limit);
+                    return Reply::Deny { id, message };
+                }
+                self.queue
+                    .record_decided(incoming.into_call(question), Decision::Approve, rule);
+                Reply::Allow
+            }
             Outcome::Deny => {
                 let message = denied_by_rule_message(&decisive.rule);
                 // The rule says why. The owner gave no reason.
@@ -1624,10 +1646,68 @@ mod tests {
         assert!(is_ok(&run(&gate, post(&update)).await));
         let reply = r#"{"jsonrpc":"2.0","id":5,"result":{}}"#;
         assert!(is_ok(&run(&gate, post(reply)).await));
+
+        // Both are in the history, approved by their rules, newest first.
+        let recorded = gate.queue.recent(10);
+        let rules: Vec<_> = recorded.iter().map(|r| r.rule.as_deref()).collect();
+        assert_eq!(
+            rules,
+            [
+                Some(r#"agents.inbox-triage.":reply" = "allow""#),
+                Some(r#"defaults."tasks/*" = "allow""#),
+            ]
+        );
+        assert!(recorded.iter().all(|r| r.status == Status::Approved));
+        let Action::Message { method, params, .. } = &recorded[1].call.action else {
+            panic!("expected a message, got {:?}", recorded[1].call.action);
+        };
+        assert_eq!(method, "tasks/update");
+        assert_eq!(params.as_deref(), Some(r#"{"taskId":"t"}"#));
+
         // For another agent, the reply still waits.
         let other = check_with("POST", headers(&[]), reply.as_bytes(), Some("research-bot"));
         let (_task, id) = hold(&gate, other).await;
         assert_eq!(gate.queue.get(id).unwrap().status, Status::Pending);
+    }
+
+    #[tokio::test]
+    async fn built_in_chatter_is_not_recorded_but_a_rule_that_allows_is() {
+        let gate = gate_with("[defaults]\n\":unknown-header\" = \"allow\"");
+        // A built-in rule allows `ping`, and it leaves no trace.
+        assert!(is_ok(&run(&gate, post(&request("ping", "{}"))).await));
+        assert!(gate.queue.recent(10).is_empty());
+        // The owner's rule allows the unknown header, so the message is
+        // recorded, with the header and the rule.
+        let message = post_with(&[("x-extra", "1")], &request("ping", "{}"));
+        assert!(is_ok(&run(&gate, message).await));
+        let recorded = gate.queue.recent(10);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].status, Status::Approved);
+        let rule = r#"defaults.":unknown-header" = "allow""#;
+        assert_eq!(recorded[0].rule.as_deref(), Some(rule));
+        let Action::Message { extras, .. } = &recorded[0].call.action else {
+            panic!("expected a message, got {:?}", recorded[0].call.action);
+        };
+        assert_eq!(extras[0].name, "x-extra");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_a_rule_allows_is_refused_when_it_cannot_be_recorded() {
+        let gate = gate_with("[defaults]\n\"tasks/update\" = \"allow\"");
+        let update = request("tasks/update", r#"{"taskId":"t"}"#);
+        let passed = {
+            let mut passed = 0;
+            for _ in 0..200 {
+                if is_ok(&run(&gate, post(&update)).await) {
+                    passed += 1;
+                }
+            }
+            passed
+        };
+        // The clock is paused, so the budget does not refill: exactly the
+        // budget passes, and each one that passed is in the history.
+        assert_eq!(passed, 120);
+        assert_eq!(gate.queue.recent(1000).len(), 120);
     }
 
     #[tokio::test]
