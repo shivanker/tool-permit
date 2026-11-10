@@ -78,7 +78,8 @@ awk -v keys="$keys" '
   /keys: \[\] # AGENT KEYS/ { sub(/ \[\] # AGENT KEYS/, ""); print; printf "%s", keys; next }
   { print }
 ' "$REPO/deploy/agentgateway/config.yaml" > "$DIR/agentgateway/config.yaml"
-# agentgateway runs as another user, and the config has no secrets.
+# agentgateway runs as another user, and the config has no secrets. Tool
+# credentials go elsewhere (docs/deploy.md, "Tool credentials").
 chmod 755 "$DIR/agentgateway"
 chmod 644 "$DIR/agentgateway/config.yaml" "$DIR/compose.yaml" "$DIR/policy.toml"
 

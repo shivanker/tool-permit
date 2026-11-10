@@ -86,7 +86,7 @@ flowchart LR
 | Agent key | The agent machine, in the agent's config. The gateway host keeps only a SHA-256 hash in `agentgateway/config.yaml`, and the plaintext in `secrets.env`. | Every agent on that machine. The gate receives it in a gRPC header on each request and drops it before it reads anything else; it is never stored or logged. |
 | Owner token | `.env` and `secrets.env` in the deployment folder, and the environment of the tool-permit container. | Whoever can read the deployment folder or exec into the container. Agents never. |
 | Session cookie | The browser profile of each device that signed in. `HttpOnly`, `Secure`, `SameSite=Strict`, a year long. | That browser. Every session is derived from the owner token, so rotating the token ends all of them. |
-| Tool credentials | `agentgateway/config.yaml`, or wherever a tool server keeps them. | agentgateway and the tool server. Agents see only tool names and results. |
+| Tool credentials | The tool server's own container (an env file of mode 600, or its own volume), or `tools.env` (mode 600) passed to agentgateway's environment; never `agentgateway/config.yaml`, which every user on the gateway host can read. See [deploy.md](deploy.md#tool-credentials). | The tool server, and agentgateway if it sends them. Whoever has root or Docker access on the gateway host. Agents see only tool names and results. |
 | History | The SQLite database in the `data` volume: every request, decision and result, in plaintext. | Whoever can read the volume or a backup of it. |
 
 ## Guarantees, and what proves them

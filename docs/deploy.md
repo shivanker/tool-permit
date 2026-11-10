@@ -237,7 +237,34 @@ If an agent machine is lost or compromised, or an agent key shows up where it sh
 
 ## Add tool servers
 
-Agents see only the tools behind the gateway. Add each MCP server as an entry under `targets` in `agentgateway/config.yaml`, like `demo-mail`. agentgateway runs in Docker, so `127.0.0.1` in its config is the container, not the host. With more than one target, agentgateway puts the target name in front of each tool name. For servers that need credentials, or that run as a command, see the [agentgateway docs](https://agentgateway.dev/docs/).
+Agents see only the tools behind the gateway. Add each MCP server as an entry under `targets` in `agentgateway/config.yaml`, like `demo-mail`, then [check that the gate is on](#check-that-the-gate-is-on). agentgateway runs in Docker, so `127.0.0.1` in its config is the container, not the host. With more than one target, agentgateway puts the target name in front of each tool name. For servers that run as a command, see the [agentgateway docs](https://agentgateway.dev/docs/).
+
+**Choosing an email server.** Check which MCP methods it answers. If it shows messages as MCP resources, `resources/list` gives an agent the list of your messages with no card, because the built-in rules allow the lists. Then set `"resources/list" = "ask"` in `policy.toml`.
+
+### Tool credentials
+
+Keep tool credentials, such as an OAuth token or an API key, out of `agentgateway/config.yaml`. That file is readable by every user on the gateway host (mode 644), because agentgateway runs as another user in its container, and upgrades merge it by hand. Put them in files that only you can read, and add them to the stack in `compose.override.yaml`, next to `compose.yaml`. Docker Compose reads that file too, and upgrades leave it alone (they replace `compose.yaml`).
+
+- **A tool server in its own container**, such as a self-hosted email server, keeps its credentials itself. Give its service an `env_file` or a volume of its own, and the gateway never sees them:
+
+  ```yaml
+  # compose.override.yaml
+  services:
+    gmail-mcp:
+      image: <the server's image>
+      env_file: gmail.env   # chmod 600 gmail.env
+  ```
+
+- **If the gateway must send a credential**, for example an API key in a header to a hosted server, put it in `tools.env` (`umask 077`, then write `GMAIL_TOKEN=...` to it), pass that file to agentgateway, and write `${GMAIL_TOKEN}` in `agentgateway/config.yaml`. agentgateway replaces `${NAME}` with the variable when it reads its config, and refuses a config with a variable that is not set.
+
+  ```yaml
+  # compose.override.yaml
+  services:
+    agentgateway:
+      env_file: tools.env
+  ```
+
+Never give a tool credential to the `tool-permit` service: it needs none. Anyone with root or Docker access on the gateway host can read a container's environment (`docker inspect`), as they can read the deployment folder.
 
 To remove the demo mailbox, delete its target, and in `compose.yaml` delete the `demo-mail` service and the `demo-mail` entry under `depends_on`.
 
@@ -321,7 +348,7 @@ Use your `TOOL_PERMIT_GATEWAY_PORT` if you changed it. If the gate is on, `curl`
 
 ## Back up and move
 
-The `tool-permit_data` volume has the request history (`tool-permit.db`, with its `-wal` and `-shm` files) and the key for push notifications (`vapid-private-key`). With a new push key, turn notifications off and on again on each device. The deployment folder has the owner token and the agent keys.
+The `tool-permit_data` volume has the request history (`tool-permit.db`, with its `-wal` and `-shm` files) and the key for push notifications (`vapid-private-key`). With a new push key, turn notifications off and on again on each device. The deployment folder has the owner token and the agent keys, and any tool credentials and `compose.override.yaml` that you added.
 
 To back up, stop the stack first:
 
