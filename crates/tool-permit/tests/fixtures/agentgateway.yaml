@@ -74,3 +74,4 @@ mcp:
   - name: gmail
     mcp:
       host: http://127.0.0.1:{UPSTREAM_PORT}/mcp
+  # {MORE_TARGETS}

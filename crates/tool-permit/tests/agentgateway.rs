@@ -255,6 +255,10 @@ struct Setup {
     tool_permit_up: bool,
     /// The `localRateLimit` policy for the gateway config, if any.
     rate_limit: &'static str,
+    /// Whether the gateway has a second tool server, `drive`, served by
+    /// `Harness::second`. With two, agentgateway puts the target name in
+    /// front of each tool name.
+    second_target: bool,
 }
 
 impl Default for Setup {
@@ -265,6 +269,7 @@ impl Default for Setup {
             policy: "",
             tool_permit_up: true,
             rate_limit: "",
+            second_target: false,
         }
     }
 }
@@ -274,6 +279,8 @@ struct Harness {
     events: broadcast::Receiver<Event>,
     executed: Executed,
     recorder: Recorder,
+    /// The recording tool server of the second target, if the setup has one.
+    second: Recorder,
     mcp_url: String,
     _gateway: Child,
 }
@@ -316,13 +323,27 @@ impl Harness {
             drop(hook_listener); // Nothing listens on the port now.
         }
 
-        let (gateway, gateway_port) =
-            start_gateway(test, hook_port, upstream_port, setup.rate_limit).await;
+        let second = Recorder::default();
+        let more_targets = if setup.second_target {
+            let port = second.serve().await;
+            format!("- name: drive\n    mcp:\n      host: http://127.0.0.1:{port}/mcp")
+        } else {
+            String::new()
+        };
+        let (gateway, gateway_port) = start_gateway(
+            test,
+            hook_port,
+            upstream_port,
+            setup.rate_limit,
+            &more_targets,
+        )
+        .await;
         Self {
             queue,
             events,
             executed,
             recorder,
+            second,
             mcp_url: format!("http://127.0.0.1:{gateway_port}/mcp"),
             _gateway: gateway,
         }
@@ -407,13 +428,15 @@ async fn start_gateway(
     hook_port: u16,
     upstream_port: u16,
     rate_limit: &str,
+    more_targets: &str,
 ) -> (Child, u16) {
     let gateway_port = free_port();
     let config = include_str!("fixtures/agentgateway.yaml")
         .replace("{GATEWAY_PORT}", &gateway_port.to_string())
         .replace("{HOOK_PORT}", &hook_port.to_string())
         .replace("{UPSTREAM_PORT}", &upstream_port.to_string())
-        .replace("    # {RATE_LIMIT}", rate_limit);
+        .replace("    # {RATE_LIMIT}", rate_limit)
+        .replace("# {MORE_TARGETS}", more_targets);
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let config_path = dir.join(format!("agentgateway-{test}.yaml"));
     std::fs::write(&config_path, config).unwrap();
@@ -1335,7 +1358,8 @@ async fn when_tool_permit_stops_nothing_more_reaches_the_tool_server() {
         .spawn()
         .expect("cannot start tool-permit");
     wait_for_port(hook_port).await;
-    let (_gateway, gateway_port) = start_gateway("gate-stops", hook_port, upstream_port, "").await;
+    let (_gateway, gateway_port) =
+        start_gateway("gate-stops", hook_port, upstream_port, "", "").await;
 
     let mut agent = Raw::new(
         &format!("http://127.0.0.1:{gateway_port}/mcp"),
@@ -1806,4 +1830,115 @@ async fn a_request_id_that_the_gateway_cannot_read_never_reaches_the_tool_server
     for (id, (status, body)) in answers {
         assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
     }
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_call_that_the_gateway_cannot_read_never_reaches_the_tool_server() {
+    // The gate leaves the three hook methods to the hook, and the hook sees
+    // only what the gateway could read. So the gateway must refuse a call
+    // whose params it cannot read, rather than pass it on some other way.
+    let h = Harness::start_recording("unreadable-calls", "").await;
+    let mut raw = h.raw(INBOX_TRIAGE_KEY);
+    raw.handshake().await;
+    let cases = [
+        (
+            "a tool name that is a number",
+            "tools/call",
+            json!({"name": 5, "arguments": {}}),
+        ),
+        ("no tool name", "tools/call", json!({"arguments": {}})),
+        (
+            "arguments that are a list",
+            "tools/call",
+            json!({"name": "send", "arguments": [1, 2]}),
+        ),
+        (
+            "arguments that are text",
+            "tools/call",
+            json!({"name": "send", "arguments": "x"}),
+        ),
+        (
+            "a URI that is a number",
+            "resources/read",
+            json!({"uri": 5}),
+        ),
+        (
+            "a prompt name that is a list",
+            "prompts/get",
+            json!({"name": ["a"]}),
+        ),
+    ];
+    for (id, (what, method, params)) in (100..).zip(cases) {
+        let (status, body) = raw.post(rpc(id, method, params).to_string(), &[]).await;
+        assert!(!body.contains(r#""result""#), "{what}: {status} {body}");
+    }
+    // No params at all.
+    let bare = json!({"jsonrpc": "2.0", "id": 200, "method": "tools/call"});
+    let (status, body) = raw.post(bare.to_string(), &[]).await;
+    assert!(!body.contains(r#""result""#), "no params: {status} {body}");
+
+    for method in ["tools/call", "resources/read", "prompts/get"] {
+        assert!(h.recorder.with_method(method).is_empty(), "{method}");
+    }
+    assert!(h.queue.pending().is_empty());
+}
+
+/// An MCP session ID as agentgateway makes them: base64 of a JSON object
+/// that names each target and the tool server's own session ID.
+fn forged_session(sessions: &[(&str, &str)]) -> String {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    let targets: Vec<Value> = sessions
+        .iter()
+        .map(|(target, session)| json!({"t": target, "s": session}))
+        .collect();
+    let session = json!({"t": "mcp", "s": targets});
+    Base64UrlUnpadded::encode_string(session.to_string().as_bytes())
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_call_in_a_forged_session_is_held_and_names_the_server_that_runs_it() {
+    let setup = Setup {
+        backend: Backend::Recorder,
+        second_target: true,
+        ..Setup::default()
+    };
+    let mut h = Harness::start_with("forged-session", setup).await;
+
+    // A session ID that agentgateway never made: no `initialize` was sent.
+    let mut raw = h.raw(INBOX_TRIAGE_KEY);
+    raw.session = Some(forged_session(&[
+        ("gmail", "made-up-1"),
+        ("drive", "made-up-2"),
+    ]));
+    let call = rpc(
+        1,
+        "tools/call",
+        json!({"name": "drive_send", "arguments": {"to": "x"}}),
+    );
+    let call = raw.spawn_post(call.to_string(), &[]);
+
+    let request = h.next_pending().await;
+    assert_eq!(request.call.agent.as_deref(), Some("inbox-triage"));
+    assert_eq!(request.call.server.as_deref(), Some("drive"));
+    let Action::CallTool {
+        name, arguments, ..
+    } = &request.call.action
+    else {
+        panic!("expected a tool call, got {:?}", request.call.action);
+    };
+    assert_eq!((name.as_str(), arguments), ("send", &json!({"to": "x"})));
+    assert!(h.recorder.with_method("tools/call").is_empty());
+    assert!(h.second.with_method("tools/call").is_empty());
+
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    let (status, body) = answered(call).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    // The call ran on the server that the card named, and only there.
+    let ran = h.second.with_method("tools/call");
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].body.as_ref().unwrap()["params"]["name"], "send");
+    assert!(h.recorder.with_method("tools/call").is_empty());
 }
