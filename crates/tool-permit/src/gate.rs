@@ -441,6 +441,10 @@ impl Incoming {
                 id: (!self.id.is_null()).then(|| self.id.to_string()),
                 part: self.part.map(str::to_owned),
                 session: self.session,
+                // The queue cuts the record of a refusal short.
+                params_size: None,
+                id_size: None,
+                extras_omitted: 0,
             },
             correlation: None,
             question,
@@ -581,6 +585,7 @@ fn unknown_headers(headers: &BTreeMap<String, String>) -> Vec<Extra> {
             } else {
                 value.clone()
             },
+            full_size: None,
         })
         .collect()
 }
@@ -767,6 +772,7 @@ fn scan_meta(meta: Option<&Value>, incoming: &mut Incoming) {
             place: Place::Meta,
             name: name.to_owned(),
             value: value.to_string(),
+            full_size: None,
         });
     }
 }
@@ -1103,6 +1109,9 @@ mod tests {
                 id: Some("7".into()),
                 part: None,
                 session: Some("session-1".into()),
+                params_size: None,
+                id_size: None,
+                extras_omitted: 0,
             }
         );
         assert!(!task.is_finished());
@@ -1382,6 +1391,7 @@ mod tests {
             place: Place::Meta,
             name: "x-secret".into(),
             value: r#"{"a":[1]}"#.into(),
+            full_size: None,
         };
         assert_eq!(extras, [expected]);
         gate.queue.decide(id, Decision::Approve).unwrap();
@@ -1456,6 +1466,118 @@ mod tests {
             assert!(!is_ok(&run(&gate, post_with(&[], &body)).await));
         }
         assert_eq!(gate.queue.recent(1000).len(), 120);
+    }
+
+    /// The size of the text that the history keeps of a request.
+    fn recorded_bytes(request: &crate::queue::Request) -> usize {
+        let call = &request.call;
+        let texts = [&call.agent, &call.server, &call.question, &request.rule];
+        serde_json::to_string(&call.action).unwrap().len()
+            + texts
+                .iter()
+                .filter_map(|t| t.as_ref())
+                .map(String::len)
+                .sum::<usize>()
+    }
+
+    #[tokio::test]
+    async fn refused_messages_are_recorded_short_whatever_makes_them_big() {
+        // Just under the biggest body, with room for the rest of the message.
+        let long = "a".repeat(MAX_BODY_BYTES - 200);
+        let many_keys: Vec<_> = (0..150_000).map(|n| format!(r#""k{n}":1"#)).collect();
+        let many_keys = format!(r#"{{"_meta":{{{}}}}}"#, many_keys.join(","));
+        let bodies = [
+            (
+                "params",
+                request("no/such-method", &format!(r#"{{"data":"{long}"}}"#)),
+            ),
+            (
+                "a string id",
+                format!(r#"{{"jsonrpc":"2.0","id":"{long}","method":"no/such-method"}}"#),
+            ),
+            (
+                "the value of an unknown _meta key",
+                request(
+                    "no/such-method",
+                    &format!(r#"{{"_meta":{{"x":"{long}"}}}}"#),
+                ),
+            ),
+            (
+                "the name of an unknown _meta key",
+                request("no/such-method", &format!(r#"{{"_meta":{{"{long}":1}}}}"#)),
+            ),
+            (
+                "many unknown _meta keys",
+                request("no/such-method", &many_keys),
+            ),
+            (
+                "the result of a reply",
+                format!(r#"{{"jsonrpc":"2.0","id":5,"result":{{"data":"{long}"}}}}"#),
+            ),
+            (
+                "the error of a reply",
+                format!(r#"{{"jsonrpc":"2.0","id":5,"error":{{"data":"{long}"}}}}"#),
+            ),
+        ];
+        // A header of this size would not pass the gateway, but the gate does
+        // not count on that.
+        let header = "h".repeat(100_000);
+        let headers: [(&str, &str); 2] = [("x-extra", &header), ("mcp-session-id", &header)];
+        for (what, body) in bodies {
+            assert!(body.len() <= MAX_BODY_BYTES, "{what}: {}", body.len());
+            let gate = gate_with("[defaults]\n\":reply\" = \"deny\"\n\":unknown-meta\" = \"deny\"");
+            let count = 10;
+            for _ in 0..count {
+                let response = run(&gate, post_with(&headers, &body)).await;
+                assert_refused(&response, "= \"deny\"");
+            }
+            let recorded = gate.queue.recent(1000);
+            assert_eq!(recorded.len(), count, "{what}");
+            let total: usize = recorded.iter().map(recorded_bytes).sum();
+            assert!(total < count * 16 * 1024, "{what}: {total} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_big_message_that_waits_or_that_a_rule_allows_is_recorded_whole() {
+        let long = "a".repeat(100_000);
+        let params = format!(r#"{{"data":"{long}","_meta":{{"x-key":"{long}"}}}}"#);
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"{long}","method":"tasks/update","params":{params}}}"#
+        );
+        let headers: [(&str, &str); 2] = [("x-extra", &long), ("mcp-session-id", &long)];
+        let extra = |place, name: &str, value: String| Extra {
+            place,
+            name: name.into(),
+            value,
+            full_size: None,
+        };
+        let whole = Action::Message {
+            method: "tasks/update".into(),
+            params: Some(params.clone()),
+            extras: vec![
+                extra(Place::Meta, "x-key", format!(r#""{long}""#)),
+                extra(Place::Header, "x-extra", long.clone()),
+            ],
+            id: Some(format!(r#""{long}""#)),
+            part: None,
+            session: Some(long.clone()),
+            params_size: None,
+            id_size: None,
+            extras_omitted: 0,
+        };
+
+        let asks = gate_with("");
+        let (_task, id) = hold(&asks, post_with(&headers, &body)).await;
+        assert!(asks.queue.get(id).unwrap().call.action == whole);
+
+        let allows = gate_with(
+            "[defaults]\n\"tasks/update\" = \"allow\"\n\":unknown-meta\" = \"allow\"\n\":unknown-header\" = \"allow\"",
+        );
+        assert!(is_ok(&run(&allows, post_with(&headers, &body)).await));
+        let recorded = allows.queue.recent(10).remove(0);
+        assert_eq!(recorded.status, Status::Approved);
+        assert!(recorded.call.action == whole);
     }
 
     #[tokio::test]
@@ -1562,6 +1684,7 @@ mod tests {
             place: Place::Header,
             name: "x-hidden".into(),
             value: "data".into(),
+            full_size: None,
         };
         assert_eq!(extras, [expected]);
         gate.queue.decide(id, Decision::Approve).unwrap();
@@ -1594,6 +1717,7 @@ mod tests {
                 place: Place::Header,
                 name: name.into(),
                 value: value.into(),
+                full_size: None,
             };
             assert_eq!(extras, [expected], "{name}");
         }

@@ -138,7 +138,13 @@ function Arguments({ request }: { request: ToolRequest }) {
   )
 }
 
-const KNOWN_KINDS: string[] = ['call_tool', 'read_resource', 'get_prompt', 'message']
+const KNOWN_KINDS: string[] = [
+  'call_tool',
+  'read_resource',
+  'get_prompt',
+  'message',
+  'shortened_call',
+]
 
 function Decision({ request, onChange }: { request: ToolRequest; onChange: () => void }) {
   const [denying, setDenying] = useState(false)

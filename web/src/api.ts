@@ -10,6 +10,11 @@ export interface Extra {
   name: string
   /** The header value, or the `_meta` value as JSON text. */
   value: string
+  /**
+   * The size in bytes of the whole name and value, if a rule refused the
+   * message and `name` and `value` have only the start of them.
+   */
+  full_size: number | null
 }
 
 /** The JSON type of an argument value. */
@@ -64,6 +69,26 @@ export type Action =
       id: string | null
       /** For a reply: result or error. */
       part: string | null
+      /**
+       * The size in bytes of the whole `params`, if a rule refused the message
+       * and `params` has only the start of it.
+       */
+      params_size: number | null
+      /** The same for `id`. */
+      id_size: number | null
+      /** How many unknown entries a refused message had besides `extras`. */
+      extras_omitted: number
+    }
+  | {
+      /** A call that a rule refused, with params too big to keep. */
+      kind: 'shortened_call'
+      method: string
+      /** The tool or prompt name, if it was short enough to keep whole. */
+      name: string | null
+      /** The start of the params as JSON text. */
+      params: string
+      /** The size in bytes of the whole of that JSON text. */
+      params_size: number
     }
 
 /** A tool call that an agent made, as the API shows it. */

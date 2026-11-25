@@ -58,6 +58,8 @@ A call that the gate holds for an extra and that the hook then holds for its met
 
 `Queue::admit` caps each agent at about 50 pending requests, and gives each agent a budget of 120 new requests that refills at 2 a second. Over a limit, the gate and the hook refuse the message without recording it. The gateway has its own `localRateLimit` with the same numbers, but it applies it after the gate, so it cannot stop a flood of messages that the gate holds or records. The limits are in the queue because the queue is what a flood fills: each pending request is a notification on the owner's phone, and each recorded request is a row in the history.
 
+The limits count requests, not bytes, and a rule that refuses makes no card, so the queue shortens the record of every request that a rule refuses (`refused.rs`). It keeps the first 4 KiB of the `params`, `result` or `error`, and the size of the whole. It keeps the start of a long JSON-RPC `id` and of the first unknown headers and `_meta` entries, and counts the others. It leaves out a session ID or a tool server's question over 1 KiB. A tool call, resource read or prompt request with params over 4 KiB is recorded as the start of its params, as text. The record of a request that waits for the owner, or that a rule allows, is complete.
+
 ### The gateway config check
 
 The gate and the hook rely on each other: the gate lets through the calls that the hook holds, and the hook sees nothing else. Both rely on the gateway config, which a deployment keeps as its own copy and the owner edits by hand. So tool-permit reads that file (`--gateway-config`, set in the compose stack) before each message, and compares its `mcp.policies` with the ones of the config that it was built with (`src/gateway_config.rs`). While they differ, the gate and the hook refuse everything without recording it, and the app shows what differs. `tool-permit check-config` runs the same check from the command line. [docs/trust.md](trust.md#limits-chosen-not-to-fix) says what the check cannot see.
@@ -102,7 +104,7 @@ agentgateway cannot send MCP progress notifications while it waits for the hook.
 
 The tables, in SQLite (`crates/tool-permit/migrations/`):
 
-- `requests`: one row for each request. The agent, the server, the action as JSON, the session, the status (pending, approved, denied, expired or abandoned), the owner's reason, the rule that decided (if a rule did), the tool server's question (if tool-permit saw one), the times, and the tool result.
+- `requests`: one row for each request. The agent, the server, the action as JSON (shortened if a rule refused it), the session, the status (pending, approved, denied, expired or abandoned), the owner's reason, the rule that decided (if a rule did), the tool server's question (if tool-permit saw one), the times, and the tool result.
 - `push_subscriptions`: one for each device that gets notifications.
 
 Agents and their keys are in the agentgateway config, and the method policy is in its own file. Planned, not built: a catalog of the tools that the servers report, "remember this decision" rules, and an append-only audit log.

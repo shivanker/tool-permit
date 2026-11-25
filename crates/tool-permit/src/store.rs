@@ -503,6 +503,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shortened_record_survives_the_store() {
+        let store = Store::in_memory().await.unwrap();
+        let queue = store.start_queue(HOUR).await.unwrap();
+        let big = Call {
+            action: Action::CallTool {
+                name: "send_email".into(),
+                arguments: json!({"body": "a".repeat(100_000)}),
+                input_responses: None,
+                request_state: None,
+            },
+            ..call("unused")
+        };
+        let reason = String::new();
+        let id = queue.record_decided(big, Decision::Deny { reason }, "built-in");
+
+        let saved = saved(&store, id, |_| true).await;
+        assert_eq!(saved.call, queue.get(id).unwrap().call);
+        assert!(matches!(saved.call.action, Action::ShortenedCall { .. }));
+    }
+
+    #[tokio::test]
     async fn pending_requests_are_abandoned_at_the_next_start() {
         let store = Store::in_memory().await.unwrap();
         let queue = store.start_queue(HOUR).await.unwrap();

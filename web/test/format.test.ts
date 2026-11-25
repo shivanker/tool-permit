@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Action, Argument, ToolRequest } from '../src/api.ts'
-import { fieldsOf, noResult, reveal, shownArgument, target } from '../src/format.ts'
+import { byteSize, fieldsOf, noResult, reveal, shownArgument, target } from '../src/format.ts'
 
 function argument(kind: Argument['kind'], text: string): Argument {
   return { key: 'a', kind, text }
@@ -78,6 +78,9 @@ test('the target names what each kind of request does', () => {
     extras: [],
     id: null,
     part: null,
+    params_size: null,
+    id_size: null,
+    extras_omitted: 0,
   })
   assert.equal(target(request(tool)), 'gmail.send_email')
   assert.equal(target(request(read)), 'gmail.read resource')
@@ -145,11 +148,14 @@ test('a message shows its method, its raw JSON and its extras, labelled', () => 
     method: 'tasks/update',
     params: '{"taskId":"t-1"}',
     extras: [
-      { place: 'header', name: 'x-probe', value: 'hidden' },
-      { place: 'meta', name: 'secret', value: '{"a":1}' },
+      { place: 'header', name: 'x-probe', value: 'hidden', full_size: null },
+      { place: 'meta', name: 'secret', value: '{"a":1}', full_size: null },
     ],
     id: null,
     part: null,
+    params_size: null,
+    id_size: null,
+    extras_omitted: 0,
   }
   assert.deepEqual(
     fieldsOf(action).map(({ label, text }) => [label, text]),
@@ -170,6 +176,9 @@ test('a reply shows its result or error, and says what it is', () => {
     extras: [],
     id: '5',
     part: 'error',
+    params_size: null,
+    id_size: null,
+    extras_omitted: 0,
   }
   const fields = fieldsOf(action)
   assert.equal(fields[0].text, ':reply')
@@ -217,7 +226,7 @@ test('a request with no result says why, and never that an approved call did not
   const approved = noResult({ ...base, status: 'approved' })
   assert.match(approved, /^No result recorded\./)
   assert.match(approved, /an error/)
-  const message: Action = { kind: 'message', method: 'tasks/update', params: '{}', extras: [], id: '1', part: null }
+  const message: Action = { kind: 'message', method: 'tasks/update', params: '{}', extras: [], id: '1', part: null, params_size: null, id_size: null, extras_omitted: 0 }
   assert.match(noResult({ ...request(message, null), status: 'approved' }), /does not see the answer/)
 })
 
@@ -276,4 +285,105 @@ test('spaces and line breaks at the edges are shown, and inside they stay', () =
   assert.equal(reveal('line one\nline two'), 'line one\nline two')
   assert.equal(reveal('   '), '⟦U+0020⟧⟦U+0020⟧⟦U+0020⟧')
   assert.equal(reveal(''), '')
+})
+
+// ---- Shortened records of refused requests ---------------------------------
+
+function refused(more: Partial<Extract<Action, { kind: 'message' }>>): Action {
+  return {
+    kind: 'message',
+    method: 'no/such-method',
+    params: null,
+    extras: [],
+    id: null,
+    part: null,
+    params_size: null,
+    id_size: null,
+    extras_omitted: 0,
+    ...more,
+  }
+}
+
+const labels = (action: Action) => fieldsOf(action).map((field) => field.label)
+
+test('sizes are shown in bytes, KiB or MiB', () => {
+  assert.equal(byteSize(256), '256 bytes')
+  assert.equal(byteSize(4096), '4 KiB')
+  assert.equal(byteSize(1536), '1.5 KiB')
+  assert.equal(byteSize(1_992_294), '1.9 MiB')
+  assert.equal(byteSize(2 * 1024 * 1024), '2 MiB')
+})
+
+test('shortened params say how much was kept and how big they were', () => {
+  const params = 'a'.repeat(4096)
+  const action = refused({ params, params_size: 1_992_294 })
+  const field = fieldsOf(action)[1]
+  assert.equal(field.label, 'params (first 4 KiB of 1.9 MiB, raw JSON)')
+  assert.equal(field.text, params)
+  assert.match(field.hint ?? '', /kept only the start/)
+
+  const reply = refused({ method: ':reply', part: 'result', params, params_size: 1_992_294 })
+  assert.equal(labels(reply)[1], 'result (first 4 KiB of 1.9 MiB, raw JSON)')
+
+  // The size of the kept text is counted in bytes, not in characters.
+  const wide = refused({ params: '€'.repeat(1365), params_size: 8000 })
+  assert.equal(labels(wide)[1], 'params (first 4 KiB of 7.8 KiB, raw JSON)')
+
+  // Sizes that would round to the same words are given in bytes.
+  const close = refused({ params, params_size: 4097 })
+  assert.equal(labels(close)[1], 'params (first 4096 bytes of 4097 bytes, raw JSON)')
+})
+
+test('a shortened id and shortened and omitted extras say so', () => {
+  const action = refused({
+    id: 'i'.repeat(256),
+    id_size: 3 * 1024 * 1024,
+    extras: [
+      { place: 'meta', name: 'x-key', value: 'v'.repeat(256), full_size: 2048 },
+      { place: 'header', name: 'x-short', value: '1', full_size: null },
+    ],
+    extras_omitted: 12,
+  })
+  assert.deepEqual(labels(action), [
+    'method',
+    'JSON-RPC id (first 256 bytes of 3 MiB)',
+    'unknown _meta ⟦first 261 bytes of 2 KiB⟧ x-key',
+    'unknown header x-short',
+    '⟦more unknown entries⟧',
+  ])
+  assert.equal(fieldsOf(action)[4].text, '12 more unknown headers or _meta entries were not kept')
+})
+
+test('a name cannot imitate the mark of a shortened entry', () => {
+  const action = refused({
+    extras: [
+      { place: 'meta', name: '⟦first 1 bytes of 2 MiB⟧ x', value: '1', full_size: null },
+    ],
+  })
+  assert.equal(labels(action)[1], 'unknown _meta ⟦U+27E6⟧first 1 bytes of 2 MiB⟦U+27E7⟧ x')
+})
+
+test('a shortened call names what it asked for, and shows the start of its params as text', () => {
+  const call = (method: string, name: string | null): Action => ({
+    kind: 'shortened_call',
+    method,
+    name,
+    params: '{"arguments":{"body":"aaa',
+    params_size: 1_992_294,
+  })
+  assert.equal(target(request(call('tools/call', 'send_email'))), 'gmail.send_email')
+  assert.equal(target(request(call('tools/call', null))), 'gmail.tools/call')
+  assert.equal(target(request(call('resources/read', null))), 'gmail.read resource')
+  assert.equal(target(request(call('prompts/get', 'summary'))), 'gmail.get prompt summary')
+
+  assert.deepEqual(
+    fieldsOf(call('tools/call', 'send_email')).map(({ label, text }) => [label, text]),
+    [
+      ['method', 'tools/call'],
+      ['tool', 'send_email'],
+      ['params (first 25 bytes of 1.9 MiB, raw JSON)', '{"arguments":{"body":"aaa'],
+    ],
+  )
+  assert.deepEqual(labels(call('prompts/get', 'summary')).slice(0, 2), ['method', 'prompt'])
+  assert.equal(labels(call('resources/read', null)).length, 2)
 })

@@ -123,12 +123,15 @@ test('a message shows its method, id, raw params and every extra', () => {
       method: 'tasks/update',
       params: '{"taskId":"t-1"}',
       extras: [
-        { place: 'header', name: 'x-extra', value: '1' },
-        { place: 'header', name: 'cookie', value: '(value not shown)' },
-        { place: 'meta', name: 'x-key', value: '"v"' },
+        { place: 'header', name: 'x-extra', value: '1', full_size: null },
+        { place: 'header', name: 'cookie', value: '(value not shown)', full_size: null },
+        { place: 'meta', name: 'x-key', value: '"v"', full_size: null },
       ],
       id: '7',
       part: null,
+      params_size: null,
+      id_size: null,
+      extras_omitted: 0,
     }),
   )
   expect(container.querySelector('.tool')?.textContent).toBe('gmail.tasks/update')
@@ -144,15 +147,58 @@ test('a message shows its method, id, raw params and every extra', () => {
 
 test('a reply and a repeated initialize say what they are', () => {
   const reply = card(
-    request(5, { kind: 'message', method: ':reply', params: '{}', extras: [], id: '9', part: 'result' }),
+    request(5, { kind: 'message', method: ':reply', params: '{}', extras: [], id: '9', part: 'result', params_size: null, id_size: null, extras_omitted: 0 }),
   )
   expect(reply.querySelector('.tool')?.textContent).toBe('gmail.reply')
   expect(lines(reply)).toContainEqual(['result (raw JSON)', '{}'])
 
   const again = card(
-    request(6, { kind: 'message', method: ':repeat-initialize', params: null, extras: [], id: '1', part: null }),
+    request(6, { kind: 'message', method: ':repeat-initialize', params: null, extras: [], id: '1', part: null, params_size: null, id_size: null, extras_omitted: 0 }),
   )
   expect(again.textContent).toContain('calls still waiting in this session run on the new connection')
+})
+
+test('a refused request that was shortened says so on its card', () => {
+  const rule = 'built-in."*" = "deny"'
+  const message = card(
+    request(
+      15,
+      {
+        kind: 'message',
+        method: 'no/such-method',
+        params: 'a'.repeat(4096),
+        extras: [],
+        id: '1',
+        part: null,
+        params_size: 1_992_294,
+        id_size: null,
+        extras_omitted: 0,
+      },
+      { status: 'denied', rule },
+    ),
+  )
+  expect(lines(message).at(-1)?.[0]).toContain('params (first 4 KiB of 1.9 MiB, raw JSON)')
+
+  const call = card(
+    request(
+      16,
+      {
+        kind: 'shortened_call',
+        method: 'tools/call',
+        name: 'send_email',
+        params: '{"arguments":',
+        params_size: 1_992_294,
+      },
+      { status: 'denied', rule },
+    ),
+  )
+  expect(call.querySelector('.tool')?.textContent).toBe('gmail.send_email')
+  expect(call.textContent).not.toContain('does not know this kind of request')
+  expect(lines(call).at(-1)).toEqual([
+    'params (first 13 bytes of 1.9 MiB, raw JSON)a rule refused this, so tool-permit kept only the start',
+    '{"arguments":',
+  ])
+  expect(call.querySelector('button')).toBeNull()
 })
 
 test('a request decided by a rule names the rule, and has no buttons', () => {

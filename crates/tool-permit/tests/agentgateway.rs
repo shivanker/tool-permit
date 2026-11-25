@@ -1131,6 +1131,7 @@ async fn an_unknown_header_and_meta_key_create_a_request_and_a_second_initialize
         place: Place::Header,
         name: "x-probe-a".into(),
         value: "hidden".into(),
+        full_size: None,
     };
     let Action::Message {
         method,
@@ -1177,6 +1178,7 @@ async fn an_unknown_header_and_meta_key_create_a_request_and_a_second_initialize
         place: Place::Meta,
         name: "x-secret".into(),
         value: r#""v""#.into(),
+        full_size: None,
     };
     assert_eq!(extras, &[meta]);
     h.queue.decide(request.id, Decision::Approve).unwrap();

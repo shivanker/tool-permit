@@ -69,6 +69,8 @@ impl Message {
             Action::ReadResource { .. } => "read a resource".to_owned(),
             Action::GetPrompt { name, .. } => format!("get the prompt {}", shorten(name, 60)),
             Action::Message { method, extras, .. } => describe_message(method, extras),
+            // Only a refused call is shortened, and it sends no notification.
+            Action::ShortenedCall { method, .. } => format!("send {method}"),
         };
         let server = match &request.call.server {
             Some(server) => format!(" on {server}"),
@@ -444,6 +446,9 @@ mod tests {
             method: "tasks/update".into(),
             params: Some(r#"{"inputResponses":{"password":"hunter2"}}"#.into()),
             extras: vec![],
+            params_size: None,
+            id_size: None,
+            extras_omitted: 0,
         };
         let message = Message::for_request(&request);
         assert_eq!(message.title, "inbox-triage wants to send tasks/update");
@@ -499,6 +504,9 @@ mod tests {
             id: None,
             part: None,
             session: None,
+            params_size: None,
+            id_size: None,
+            extras_omitted: 0,
         };
         let titles = [
             ("tasks/update", "send tasks/update"),
@@ -521,6 +529,7 @@ mod tests {
             place,
             name: name.into(),
             value: "hunter2".into(),
+            full_size: None,
         };
         let title = |extras: Vec<Extra>| {
             let mut request = request(9);
@@ -532,6 +541,9 @@ mod tests {
                 id: None,
                 part: None,
                 session: None,
+                params_size: None,
+                id_size: None,
+                extras_omitted: 0,
             };
             Message::for_request(&request).title
         };

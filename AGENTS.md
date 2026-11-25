@@ -6,6 +6,7 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
 
 - `crates/tool-permit/`: the Rust core (one binary).
   - `src/queue.rs`: the approval queue (pending requests, decisions, results).
+  - `src/refused.rs`: what the history keeps of a message that a rule refused (a short record).
   - `src/hook.rs`: the agentgateway ExtMcp hook (gRPC).
   - `src/gate.rs`: the gate, an ext_authz service (gRPC, same port as the hook) that reads every message and applies the policy.
   - `src/api.rs`, `src/auth.rs`: the HTTP API of the approval app, and the owner token.

@@ -501,6 +501,15 @@ enum ActionView {
         extras: Vec<Extra>,
         id: Option<String>,
         part: Option<String>,
+        params_size: Option<u64>,
+        id_size: Option<u64>,
+        extras_omitted: u64,
+    },
+    ShortenedCall {
+        method: String,
+        name: Option<String>,
+        params: String,
+        params_size: u64,
     },
 }
 
@@ -545,6 +554,9 @@ impl From<&Request> for RequestView {
                 extras,
                 id,
                 part,
+                params_size,
+                id_size,
+                extras_omitted,
                 ..
             } => ActionView::Message {
                 method: method.clone(),
@@ -552,6 +564,20 @@ impl From<&Request> for RequestView {
                 extras: extras.clone(),
                 id: id.clone(),
                 part: part.clone(),
+                params_size: *params_size,
+                id_size: *id_size,
+                extras_omitted: *extras_omitted,
+            },
+            Action::ShortenedCall {
+                method,
+                name,
+                params,
+                params_size,
+            } => ActionView::ShortenedCall {
+                method: method.clone(),
+                name: name.clone(),
+                params: params.clone(),
+                params_size: *params_size,
             },
         };
         Self {

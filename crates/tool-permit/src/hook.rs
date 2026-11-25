@@ -949,6 +949,90 @@ mod tests {
         assert!(hook.queue.pending().is_empty());
     }
 
+    /// Calls of 2 MiB: one for each part of a call that can be that big.
+    fn big_calls() -> Vec<McpRequest> {
+        let long = "a".repeat(2 * 1024 * 1024);
+        let answers = format!(r#"{{"name":"t","inputResponses":{{"q":"{long}"}}}}"#);
+        [
+            (
+                "tools/call",
+                format!(r#"{{"name":"t","arguments":{{"body":"{long}"}}}}"#),
+            ),
+            ("tools/call", format!(r#"{{"name":"{long}"}}"#)),
+            ("tools/call", answers),
+            (
+                "tools/call",
+                format!(r#"{{"name":"t","requestState":"{long}"}}"#),
+            ),
+            ("resources/read", format!(r#"{{"uri":"{long}"}}"#)),
+            (
+                "prompts/get",
+                format!(r#"{{"name":"p","arguments":{{"topic":"{long}"}}}}"#),
+            ),
+        ]
+        .into_iter()
+        .map(|(method, params)| {
+            let mut request = with_params(method, &params);
+            // The agent chooses its session ID header.
+            request.metadata_context = metadata(&[
+                ("agent", "inbox-triage"),
+                ("session", &long),
+                ("started", "t"),
+            ]);
+            request
+        })
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn a_big_call_that_a_rule_denies_is_recorded_short() {
+        let hook = hook_with(
+            "[defaults]\n\"tools/call\" = \"deny\"\n\"resources/read\" = \"deny\"\n\"prompts/get\" = \"deny\"",
+        );
+        let calls = big_calls();
+        let count = calls.len() * 5;
+        for _ in 0..5 {
+            for request in &calls {
+                let response = check(&hook, request.clone()).await.unwrap();
+                let (code, _) = refusal(response.into_inner());
+                assert_eq!(code, Code::PermissionDenied);
+            }
+        }
+        let recorded = hook.queue.recent(1000);
+        assert_eq!(recorded.len(), count);
+        let mut total = 0;
+        for request in recorded {
+            let call = &request.call;
+            let Action::ShortenedCall { params_size, .. } = &call.action else {
+                panic!("expected a shortened call, got {}", call.action.summary());
+            };
+            assert!(*params_size > 2 * 1024 * 1024);
+            total += serde_json::to_string(&call.action).unwrap().len();
+            let session = call.correlation.as_ref().and_then(|c| c.session.as_ref());
+            total += session.map_or(0, String::len);
+        }
+        assert!(total < count * 16 * 1024, "{total} bytes");
+    }
+
+    #[tokio::test]
+    async fn a_big_call_that_waits_or_that_a_rule_allows_is_recorded_whole() {
+        let asks = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()));
+        let allows = hook_with(
+            "[defaults]\n\"tools/call\" = \"allow\"\n\"resources/read\" = \"allow\"\n\"prompts/get\" = \"allow\"",
+        );
+        for request in big_calls() {
+            let whole = parse_call(&request).unwrap();
+
+            let (_task, id) = hold(&asks, request.clone()).await;
+            assert!(asks.queue.get(id).unwrap().call == whole);
+
+            assert!(is_pass(check(&allows, request).await.unwrap().get_ref()));
+            let recorded = allows.queue.recent(1).remove(0);
+            assert_eq!(recorded.status, Status::Approved);
+            assert!(recorded.call == whole);
+        }
+    }
+
     #[tokio::test]
     async fn a_rule_that_asks_leaves_the_decision_to_the_owner() {
         let hook = hook_with("[defaults]\n\"tools/call\" = \"ask\"");

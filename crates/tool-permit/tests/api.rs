@@ -666,10 +666,14 @@ async fn a_message_request_shows_its_method_params_and_extras() {
                 place: Place::Header,
                 name: "x-extra".into(),
                 value: "value".into(),
+                full_size: None,
             }],
             id: None,
             part: None,
             session: None,
+            params_size: None,
+            id_size: None,
+            extras_omitted: 0,
         },
         correlation: None,
     };
@@ -684,15 +688,90 @@ async fn a_message_request_shows_its_method_params_and_extras() {
             "kind": "message",
             "method": "tasks/update",
             "params": r#"{"taskId": "t-1"}"#,
-            "extras": [{"place": "header", "name": "x-extra", "value": "value"}],
+            "extras": [
+                {"place": "header", "name": "x-extra", "value": "value", "full_size": null}
+            ],
             "id": null,
             "part": null,
+            "params_size": null,
+            "id_size": null,
+            "extras_omitted": 0,
         })
     );
     assert_eq!(shown["status"], "denied");
     // A rule decided it, so the owner gave no reason.
     assert_eq!(shown["reason"], "");
     assert_eq!(shown["rule"], rule);
+}
+
+#[tokio::test]
+async fn a_refused_request_that_was_too_big_says_what_was_left_out() {
+    let server = Server::start().await;
+    let long = "a".repeat(100_000);
+    let refused = |action| {
+        let deny = Decision::Deny {
+            reason: String::new(),
+        };
+        let call = Call {
+            action,
+            ..call("unused")
+        };
+        server.queue.record_decided(call, deny, "built-in")
+    };
+
+    let id = refused(Action::CallTool {
+        name: "send_email".into(),
+        arguments: json!({ "body": long }),
+        input_responses: None,
+        request_state: None,
+    });
+    let shown = server.get(&format!("/api/requests/{id}")).send().await;
+    let shown = json(shown.unwrap()).await;
+    let whole = format!(r#"{{"name":"send_email","arguments":{{"body":"{long}"}}}}"#);
+    assert_eq!(
+        shown["action"],
+        json!({
+            "kind": "shortened_call",
+            "method": "tools/call",
+            "name": "send_email",
+            "params": whole[..4096],
+            "params_size": whole.len(),
+        })
+    );
+
+    let id = refused(Action::Message {
+        method: "no/such-method".into(),
+        params: Some(long.clone()),
+        extras: vec![
+            Extra {
+                place: Place::Meta,
+                name: "x-key".into(),
+                value: long.clone(),
+                full_size: None,
+            };
+            20
+        ],
+        id: Some(long.clone()),
+        part: None,
+        session: None,
+        params_size: None,
+        id_size: None,
+        extras_omitted: 0,
+    });
+    let shown = server.get(&format!("/api/requests/{id}")).send().await;
+    let action = json(shown.unwrap()).await["action"].take();
+    assert_eq!(action["params"], long[..4096]);
+    assert_eq!(action["params_size"], 100_000);
+    assert_eq!(action["id"], long[..256]);
+    assert_eq!(action["id_size"], 100_000);
+    assert_eq!(action["extras"][0]["value"], long[..256]);
+    assert_eq!(action["extras"][0]["full_size"], 100_005);
+    let kept = action["extras"].as_array().unwrap().len();
+    assert_eq!(action["extras_omitted"], 20 - kept);
+
+    // The history reads both from the store, too.
+    let all = server.get("/api/requests").send().await.unwrap();
+    assert_eq!(json(all).await.as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]

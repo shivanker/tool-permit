@@ -15,6 +15,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use crate::refused;
+
 /// How long a queue with a journal keeps a finished request in memory. A
 /// tool result that arrives later is not recorded.
 const KEEP_FINISHED: Duration = Duration::from_secs(3600);
@@ -119,6 +121,29 @@ pub enum Action {
         /// The MCP session, from the `mcp-session-id` header.
         #[serde(default)]
         session: Option<String>,
+        /// The size in bytes of the whole `params`, if a rule refused the
+        /// message and `params` has only the start of it (see `refused.rs`).
+        #[serde(default)]
+        params_size: Option<u64>,
+        /// The same for `id`.
+        #[serde(default)]
+        id_size: Option<u64>,
+        /// How many unknown entries a refused message had besides `extras`.
+        #[serde(default)]
+        extras_omitted: u64,
+    },
+    /// A `tools/call`, `resources/read` or `prompts/get` that a rule refused,
+    /// when its params are too big to keep (see `refused.rs`). It has only the
+    /// start of them, as text, so that nothing cut can pass for a real name or
+    /// argument.
+    ShortenedCall {
+        method: String,
+        /// The tool or prompt name, if it is short enough to keep whole.
+        name: Option<String>,
+        /// The start of the params as JSON text.
+        params: String,
+        /// The size in bytes of the whole of that JSON text.
+        params_size: u64,
     },
 }
 
@@ -134,8 +159,23 @@ impl Action {
             Action::GetPrompt {
                 name, arguments, ..
             } => format!("get_prompt {name} ({} argument bytes)", size(arguments)),
-            Action::Message { method, extras, .. } => {
-                format!("message {method} (extras: {})", extras.len())
+            Action::Message {
+                method,
+                extras,
+                extras_omitted,
+                ..
+            } => {
+                let extras = extras.len() as u64 + extras_omitted;
+                format!("message {method} (extras: {extras})")
+            }
+            Action::ShortenedCall {
+                method,
+                name,
+                params_size,
+                ..
+            } => {
+                let name = name.as_deref().unwrap_or("(name not kept)");
+                format!("shortened {method} {name} ({params_size} param bytes)")
             }
         }
     }
@@ -159,6 +199,10 @@ pub struct Extra {
     pub name: String,
     /// The header value, or the `_meta` value as JSON text.
     pub value: String,
+    /// The size in bytes of the whole name and value, if a rule refused the
+    /// message and `name` and `value` have only the start of them.
+    #[serde(default)]
+    pub full_size: Option<u64>,
 }
 
 /// Where an [`Extra`] is.
@@ -431,12 +475,19 @@ impl Queue {
     /// If the decision is `Approve` and the call has a correlation, the
     /// tool result is recorded with the request, as for a call that the owner
     /// approved.
+    ///
+    /// A call that the rule refused is recorded shortened (see `refused.rs`).
+    /// One that it allowed is recorded whole.
     pub fn record_decided(
         &self,
         call: Call,
         decision: Decision,
         rule: impl Into<String>,
     ) -> RequestId {
+        let call = match decision {
+            Decision::Deny { .. } => refused::shorten(call),
+            Decision::Approve => call,
+        };
         let mut state = self.state();
         let id = self.insert(&mut state, call, decision.into(), Some(rule.into()));
         let _ = self.inner.events.send(Event::Finished(id));
@@ -894,10 +945,14 @@ mod tests {
                     place: Place::Header,
                     name: "x-extra".into(),
                     value: "value".into(),
+                    full_size: None,
                 }],
                 id: None,
                 part: None,
                 session: None,
+                params_size: None,
+                id_size: None,
+                extras_omitted: 0,
             },
             correlation: None,
         }
@@ -996,7 +1051,67 @@ mod tests {
                 id: None,
                 part: None,
                 session: None,
+                params_size: None,
+                id_size: None,
+                extras_omitted: 0,
             }
+        );
+    }
+
+    #[test]
+    fn a_message_row_from_before_shortened_records_still_loads() {
+        // A row as the version before `params_size` saved it.
+        let old = r#"{"kind":"message","method":"tasks/update","params":"{}","extras":[{"place":"header","name":"x-extra","value":"1"}],"id":"7","part":null,"session":"s-1"}"#;
+        assert_eq!(
+            serde_json::from_str::<Action>(old).unwrap(),
+            Action::Message {
+                method: "tasks/update".into(),
+                params: Some("{}".into()),
+                extras: vec![Extra {
+                    place: Place::Header,
+                    name: "x-extra".into(),
+                    value: "1".into(),
+                    full_size: None,
+                }],
+                id: Some("7".into()),
+                part: None,
+                session: Some("s-1".into()),
+                params_size: None,
+                id_size: None,
+                extras_omitted: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_record_of_a_refusal_is_shortened() {
+        let queue = Queue::new(HOUR);
+        let big = Call {
+            action: Action::CallTool {
+                name: "send_email".into(),
+                arguments: json!({"body": "a".repeat(100_000)}),
+                input_responses: None,
+                request_state: None,
+            },
+            ..call("send_email")
+        };
+        let get = |id| queue.get(id).unwrap().call;
+
+        let allowed = queue.record_decided(big.clone(), Decision::Approve, "rule");
+        assert_eq!(get(allowed), big);
+
+        let (held, _decided) = queue.create(big.clone());
+        let reason = "no".to_owned();
+        queue.decide(held, Decision::Deny { reason }).unwrap();
+        assert_eq!(get(held), big, "the owner saw it, so it stays whole");
+
+        let reason = String::new();
+        let refused = queue.record_decided(big, Decision::Deny { reason }, "rule");
+        let action = get(refused).action;
+        assert!(
+            matches!(action, Action::ShortenedCall { .. }),
+            "{}",
+            action.summary()
         );
     }
 

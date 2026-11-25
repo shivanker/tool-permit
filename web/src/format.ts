@@ -103,6 +103,10 @@ function actionName(action: Action): string {
       return `get prompt ${action.name}`
     case 'message':
       return SPECIAL_KEYS[action.method]?.name ?? action.method
+    case 'shortened_call':
+      if (action.method === 'resources/read') return 'read resource'
+      if (action.name === null) return action.method
+      return action.method === 'prompts/get' ? `get prompt ${action.name}` : action.name
     default:
       // A kind that this version of the app does not know.
       return unknownKind(action)
@@ -158,6 +162,26 @@ export function noResult(request: ToolRequest): string {
 export function show(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 }
+
+/** A size such as "256 bytes", "4 KiB" or "1.9 MiB". */
+export function byteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} bytes`
+  const [value, unit] =
+    bytes < 1024 * 1024 ? [bytes / 1024, 'KiB'] : [bytes / (1024 * 1024), 'MiB']
+  return `${Number(value.toFixed(1))} ${unit}`
+}
+
+/** How much of a text tool-permit kept, such as "first 4 KiB of 1.9 MiB". */
+function firstOf(kept: string, fullSize: number): string {
+  const keptSize = new TextEncoder().encode(kept).length
+  const [part, whole] = [byteSize(keptSize), byteSize(fullSize)]
+  // Two sizes that round to the same words would look like nothing was cut.
+  return part === whole
+    ? `first ${keptSize} bytes of ${fullSize} bytes`
+    : `first ${part} of ${whole}`
+}
+
+const CUT = 'a rule refused this, so tool-permit kept only the start'
 
 /** One labelled line on the card. */
 export interface Field {
@@ -216,15 +240,51 @@ function rawFieldsOf(action: Action): Field[] {
       ]
     case 'message': {
       const fields = [plain('method', action.method, SPECIAL_KEYS[action.method]?.hint)]
-      if (action.id !== null) fields.push(plain('JSON-RPC id', action.id))
+      if (action.id !== null) {
+        const size = action.id_size
+        fields.push(
+          size === null
+            ? plain('JSON-RPC id', action.id)
+            : plain(`JSON-RPC id (${firstOf(action.id, size)})`, action.id, CUT),
+        )
+      }
       if (action.params !== null) {
         const what = action.method === ':reply' ? (action.part ?? 'result or error') : 'params'
-        fields.push(plain(`${what} (raw JSON)`, action.params))
+        const size = action.params_size
+        fields.push(
+          size === null
+            ? plain(`${what} (raw JSON)`, action.params)
+            : plain(`${what} (${firstOf(action.params, size)}, raw JSON)`, action.params, CUT),
+        )
       }
       for (const extra of action.extras) {
         const place = extra.place === 'header' ? 'unknown header' : 'unknown _meta'
-        fields.push(plain(`${place} ${reveal(extra.name)}`, extra.value))
+        if (extra.full_size === null) {
+          fields.push(plain(`${place} ${reveal(extra.name)}`, extra.value))
+        } else {
+          // A marker, which no name can imitate, before the name.
+          const cut = `⟦${firstOf(extra.name + extra.value, extra.full_size)}⟧`
+          fields.push(plain(`${place} ${cut} ${reveal(extra.name)}`, extra.value, CUT))
+        }
       }
+      if (action.extras_omitted > 0) {
+        fields.push(
+          plain(
+            '⟦more unknown entries⟧',
+            `${action.extras_omitted} more unknown headers or _meta entries were not kept`,
+            'a rule refused this message, so tool-permit kept only the first ones',
+          ),
+        )
+      }
+      return fields
+    }
+    case 'shortened_call': {
+      const fields = [plain('method', action.method)]
+      if (action.name !== null) {
+        fields.push(plain(action.method === 'prompts/get' ? 'prompt' : 'tool', action.name))
+      }
+      const label = `params (${firstOf(action.params, action.params_size)}, raw JSON)`
+      fields.push(plain(label, action.params, CUT))
       return fields
     }
     default:
