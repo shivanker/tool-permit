@@ -57,6 +57,28 @@ run_tests() {
     cargo test --locked --package e2e "$@"
 }
 run_tests
+# The command of the deploy guide, in the image.
+compose exec -T tool-permit tool-permit check-config
+
+# With the hook block gone from the gateway config, as a hand edit could
+# leave it, tool-permit must refuse everything. Both programs read the file
+# again by themselves.
+CONFIG="$WORK/deploy/agentgateway/config.yaml"
+cp "$CONFIG" "$WORK/config.yaml.whole"
+python3 - "$CONFIG" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+start = text.index("    mcpGuardrails:\n")
+end = text.index("  targets:\n")
+open(path, "w").write(text[:start] + text[end:])
+PY
+run_tests -- --ignored --exact nothing_passes_while_the_gateway_config_lacks_the_hook_block
+if compose exec -T tool-permit tool-permit check-config; then
+  echo "check-config passed a gateway config without the hook block" >&2
+  exit 1
+fi
+cp "$WORK/config.yaml.whole" "$CONFIG"
 
 # With tool-permit stopped, the gateway must refuse everything.
 compose stop tool-permit > /dev/null 2>&1

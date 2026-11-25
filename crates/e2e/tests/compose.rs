@@ -366,6 +366,56 @@ async fn a_held_task_update_waits_and_a_denial_gives_the_agent_the_reason() {
     assert!(message.contains("Do not retry this call"), "{message}");
 }
 
+#[tokio::test]
+async fn tool_permit_watches_the_gateway_config_and_it_passes() {
+    // The other tests show that messages pass with the check on.
+    let stack = Stack::from_env();
+    let status = stack
+        .api(reqwest::Method::GET, "/api/gateway-config", None)
+        .await;
+    assert_eq!(status, json!({"checked": true, "problems": []}));
+}
+
+/// `scripts/e2e.sh` runs this after the other tests, with the hook block
+/// (`mcpGuardrails`) taken out of the gateway config of the deployment.
+/// Without the check, tool calls would run with no card.
+#[tokio::test]
+#[ignore = "scripts/e2e.sh runs it with the hook block gone from the gateway config"]
+async fn nothing_passes_while_the_gateway_config_lacks_the_hook_block() {
+    let stack = Stack::from_env();
+    let status = stack
+        .api(reqwest::Method::GET, "/api/gateway-config", None)
+        .await;
+    assert_eq!(
+        status,
+        json!({"checked": true, "problems": ["`mcp.policies.mcpGuardrails` is missing"]})
+    );
+
+    // An MCP client cannot start a session...
+    let connected = timeout(SOON, stack.connect(&stack.agent_key)).await;
+    let connected = connected.expect("the gateway did not answer");
+    assert!(connected.is_err(), "a session started with a broken config");
+
+    // ...and a tool call sent without one is refused by the gate.
+    let marker = unique("no-hook");
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "send_email", "arguments": {"to": "sam@example.com", "subject": marker, "body": "b"}},
+    });
+    let response = timeout(SOON, stack.raw_post(&call, None).send()).await;
+    let response = response.expect("the gateway did not answer").unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("fails its check"), "{body}");
+
+    // No card, and nothing in the history.
+    let all = stack
+        .api(reqwest::Method::GET, "/api/requests?limit=1000", None)
+        .await;
+    assert!(!all.to_string().contains(&marker), "{all}");
+}
+
 /// `scripts/e2e.sh` runs this after the other tests, with the tool-permit
 /// container stopped.
 #[tokio::test]

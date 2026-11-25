@@ -2089,6 +2089,77 @@ async fn the_gate_check_in_the_deploy_guide_makes_a_card() {
     assert!(error_message(&body).contains("gate check"), "{body}");
 }
 
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn the_hook_check_in_the_deploy_guide_makes_a_card() {
+    // docs/deploy.md tells the owner to send this too: `initialize`, then a
+    // call of a tool that no tool server has. With the hook on, the call
+    // waits for a card; with the hook block missing from the gateway config,
+    // the gateway answers at once. The gateway gives the hook a call only in
+    // a session, so the guide starts one.
+    //
+    // The name `hook_check` works with one tool server and with several.
+    // With several, the gateway reads a name as `<target>_<tool>`, and
+    // refuses a name without `_` before the hook sees it.
+    for second_target in [false, true] {
+        let setup = Setup {
+            backend: Backend::Recorder,
+            second_target,
+            ..Setup::default()
+        };
+        let mut h = Harness::start_with(&format!("hook-check-{second_target}"), setup).await;
+        let mut agent = h.raw(INBOX_TRIAGE_KEY);
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"hook-check","version":"0"}}}"#;
+        let mut session = None;
+        // The gateway can need a moment after it opens its port.
+        for _ in 0..40 {
+            let response = timeout(SOON, agent.builder(initialize, &[]).send());
+            let response = response.await.expect("initialize was held").unwrap();
+            if response.status().is_success() {
+                let id = response
+                    .headers()
+                    .get("mcp-session-id")
+                    .expect("no session ID");
+                session = Some(id.to_str().unwrap().to_owned());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        agent.session = Some(session.expect("initialize failed"));
+
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hook_check","arguments":{}}}"#;
+        let check = agent.spawn_post(call, &[]);
+        let request = h.next_pending().await;
+        let Action::CallTool { name, .. } = &request.call.action else {
+            panic!("expected a tool call, got {:?}", request.call.action);
+        };
+        let server = request.call.server.as_deref();
+        let expected = if second_target {
+            ("check", Some("hook"))
+        } else {
+            ("hook_check", Some("gmail"))
+        };
+        assert_eq!((name.as_str(), server), expected);
+        let deny = Decision::Deny {
+            reason: "hook check".into(),
+        };
+        h.queue.decide(request.id, deny).unwrap();
+        let (status, body) = answered(check).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("Denied by the owner: hook check"), "{body}");
+        // Nothing reached a tool server.
+        for recorder in [&h.recorder, &h.second] {
+            let seen = recorder.all();
+            assert!(
+                !seen
+                    .iter()
+                    .any(|s| s.body.as_ref().is_some_and(|b| b["method"] == "tools/call")),
+                "{seen:?}"
+            );
+        }
+    }
+}
+
 /// A rate limit that no test reaches. The config check wants the block.
 const WIDE_RATE_LIMIT: &str = "    localRateLimit:
     - maxTokens: 10000

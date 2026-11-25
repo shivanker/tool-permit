@@ -247,7 +247,7 @@ If an agent machine is lost or compromised, or an agent key shows up where it sh
 
 ## Add tool servers
 
-Agents see only the tools behind the gateway. Add each MCP server as an entry under `targets` in `agentgateway/config.yaml`, like `demo-mail`, then [check that the gate is on](#check-that-the-gate-is-on). agentgateway runs in Docker, so `127.0.0.1` in its config is the container, not the host. With more than one target, agentgateway puts the target name in front of each tool name. For servers that run as a command, see the [agentgateway docs](https://agentgateway.dev/docs/).
+Agents see only the tools behind the gateway. Add each MCP server as an entry under `targets` in `agentgateway/config.yaml`, like `demo-mail`, then [check the gateway config](#check-the-gateway-config). agentgateway runs in Docker, so `127.0.0.1` in its config is the container, not the host. With more than one target, agentgateway puts the target name in front of each tool name. For servers that run as a command, see the [agentgateway docs](https://agentgateway.dev/docs/).
 
 **Choosing an email server.** Check which MCP methods it answers. If it shows messages as MCP resources, `resources/list` gives an agent the list of your messages with no card, because the built-in rules allow the lists. Then set `"resources/list" = "ask"` in `policy.toml`.
 
@@ -330,29 +330,68 @@ The deployment has its own copies of `compose.yaml`, `policy.toml` and the gatew
 
 - `compose.yaml` has no secrets, so copy `deploy/compose.yaml` over it. It pins the agentgateway version.
 - `policy.toml` has your rules, so keep yours. The comments at the top of `deploy/policy.toml` describe the current format.
-- `agentgateway/config.yaml` has the hashes of your agent keys, so merge by hand: take everything from `deploy/agentgateway/config.yaml` except the `keys:` list under `apiKey`, and keep your `keys:` list and your `targets`. `diff deploy/agentgateway/config.yaml ~/tool-permit-deploy/agentgateway/config.yaml` shows what differs. Then [check that the gate is on](#check-that-the-gate-is-on).
+- `agentgateway/config.yaml` has the hashes of your agent keys, so merge by hand: take everything from `deploy/agentgateway/config.yaml` except the `keys:` list under `apiKey`, and keep your `keys:` list and your `targets`. `diff deploy/agentgateway/config.yaml ~/tool-permit-deploy/agentgateway/config.yaml` shows what differs. Then [check the gateway config](#check-the-gateway-config). A new tool-permit checks your file against the config that it ships with, so after an upgrade that changed the policies, tool-permit refuses every message until you have merged them. The app says what is missing.
 
 **From a deployment made before the gate.** tool-permit now reads every message, not only tool calls, and a deployment from before 2026-11-09 lacks the files for it. tool-permit does not start without `policy.toml`, and the gateway sends nothing to the gate without the `extAuthz` block. Do these once:
 
 1. Copy `deploy/compose.yaml` over your `compose.yaml`, and `deploy/policy.toml` to `policy.toml` in the deployment folder.
-2. In `agentgateway/config.yaml`, under `mcp.policies`, add the `localRateLimit` and `extAuthz` blocks from `deploy/agentgateway/config.yaml`, and under `mcpGuardrails.processors[0].methods` add `"prompts/get": full` and `"tasks/*": response`.
-3. `docker compose up -d`, then check `docker compose logs tool-permit` for `policy_rules` in the start-up line, and [check that the gate is on](#check-that-the-gate-is-on).
+2. In `agentgateway/config.yaml`, under `mcp.policies`, add the `requestHeaderModifier`, `localRateLimit` and `extAuthz` blocks from `deploy/agentgateway/config.yaml`, and under `mcpGuardrails.processors[0].methods` add `"prompts/get": full` and `"tasks/*": response`.
+3. `docker compose up -d`, then check `docker compose logs tool-permit` for `policy_rules` in the start-up line, and [check the gateway config](#check-the-gateway-config). The check lists each block that is still missing.
 
-### Check that the gate is on
+### Check the gateway config
 
-Do this after every change to `agentgateway/config.yaml`. Without its `extAuthz` block, the gateway sends nothing to the gate, and nothing warns you: tool calls still wait for you, but `tasks/update`, replies and the other messages pass with no card. In the deployment folder on the gateway host:
+tool-permit sees a message only if the gateway sends it. Two blocks under `mcp.policies` in `agentgateway/config.yaml` do that: `extAuthz` sends every message to the gate, and `mcpGuardrails` sends each tool call, resource read and prompt request to the hook. The gate leaves those calls to the hook. So if a hand edit loses the `mcpGuardrails` block, tool calls run with no card, and if it loses `extAuthz`, `tasks/update`, replies and the other messages pass with no card. The gateway itself says nothing about a missing block.
+
+**tool-permit checks the file itself.** The compose stack gives tool-permit a read-only view of `agentgateway/config.yaml` (`TOOL_PERMIT_GATEWAY_CONFIG`). Before each message, tool-permit compares the `mcp.policies` of the file with the ones in the config that it ships with. While they differ, it refuses every message, the agent gets an error that says so, and the app shows a notice with what is wrong. When you repair the file, messages pass again; nothing needs a restart. These may differ from the shipped config:
+
+- your `keys:` list and your `targets`;
+- the numbers of `localRateLimit`;
+- the `host` of the gate and of the hook;
+- the `requestTimeout` of the gate and of the hook, and `config.mcp.sessionTtl`, which must each be longer than `TOOL_PERMIT_MAX_WAIT`.
+
+Anything else under `mcp.policies` must be as shipped, and a key that is written twice fails. The check does not read the rest of the file: if you add another listener or route to the gateway yourself, nothing checks it.
+
+To run the same check by hand, in the deployment folder on the gateway host:
+
+```sh
+docker compose exec tool-permit tool-permit check-config
+```
+
+It prints `OK`, or one line for each problem. Before the stack is up, use `docker compose run --rm --no-deps tool-permit check-config`.
+
+The check has two limits. It reads the file, not what the gateway has loaded: a gateway that could not read a new file can keep running the old one. And if both blocks are gone, tool-permit gets no message that it could refuse, and only the notice in the app tells you. So after a change to `agentgateway/config.yaml`, also send two messages through the gateway:
 
 ```sh
 KEY=$(grep -m 1 '^AGENT_KEY_' secrets.env | cut -d= -f2)
-curl -sS http://127.0.0.1:3917/mcp \
+URL=http://127.0.0.1:3917/mcp
+
+# 1. The gate: a ping with a header that tool-permit does not know.
+curl -sS $URL \
   -H "Authorization: Bearer $KEY" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -H 'X-Gate-Check: 1' \
   -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+
+# 2. The hook: start a session, then call a tool that does not exist.
+SESSION=$(curl -sS -o /dev/null -D - $URL \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"hook-check","version":"0"}}}' \
+  | tr -d '\r' | awk 'tolower($1) == "mcp-session-id:" { print $2 }')
+curl -sS $URL \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H "Mcp-Session-Id: $SESSION" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hook_check","arguments":{}}}'
 ```
 
-Use your `TOOL_PERMIT_GATEWAY_PORT` if you changed it. If the gate is on, `curl` waits, and the app shows a card for `ping` with the unknown header `x-gate-check`. Deny it, and `curl` prints the denial. If `curl` answers at once with anything else, the gate is off: compare the `mcp.policies` of your config with the one in `deploy/agentgateway/config.yaml`.
+Use your `TOOL_PERMIT_GATEWAY_PORT` if you changed it. Each of the two must wait, and the app must show a card for it: a `ping` with the unknown header `x-gate-check`, then a call of the tool `hook_check` (with more than one tool server, the card says tool `check` on the server `hook`). Deny each card, and `curl` prints the denial. If one of them answers at once instead:
+
+- with "fails its check", tool-permit found the problem itself: the app and `check-config` list it;
+- with anything else, the gateway did not send the message to tool-permit. Compare the `mcp.policies` of your config with the one in `deploy/agentgateway/config.yaml`, and restart the gateway (`docker compose restart agentgateway`) so that it reads the file again.
 
 **At each agentgateway upgrade**, follow the steps at the top of `scripts/fetch-agentgateway.sh`, and re-check the method and field lists in `crates/tool-permit/src/policy.rs` and `crates/tool-permit/src/gate.rs` against what the new version accepts. The policy cannot list what it has not seen: a new MCP method gets the built-in `deny`, a new notification gets `ask`. The same applies to a new version of Claude Code or Codex: a new `_meta` key or header shows up as an extra approval card on each call until it is added to the known list in `gate.rs`.
 
@@ -406,6 +445,6 @@ On each agent machine, run `claude mcp remove --scope user tool-permit`, and del
   ```
 
   It prints 200 for a valid key, and 401 for a wrong one.
-- **Every call fails at once.** tool-permit is down, so the gateway denies each call. Check `docker compose ps` and `docker compose logs tool-permit`.
+- **Every call fails at once.** If the error says that the agentgateway config fails its check, open the app: a notice lists what is wrong with `agentgateway/config.yaml` ([Check the gateway config](#check-the-gateway-config)). Otherwise tool-permit is down, so the gateway denies each call. Check `docker compose ps` and `docker compose logs tool-permit`.
 - **No notification arrives.** On iPhone, open the app from the Home Screen, and check Settings, Notifications, tool-permit. In the app, **Send a test** says how many devices got the test. If the app says notifications are blocked, allow them in the browser's settings for the site.
 - **The phone cannot open the app.** Turn on Tailscale on the phone, and check `tailscale serve status` on the gateway host.

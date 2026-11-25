@@ -58,6 +58,10 @@ A call that the gate holds for an extra and that the hook then holds for its met
 
 `Queue::admit` caps each agent at about 50 pending requests, and gives each agent a budget of 120 new requests that refills at 2 a second. Over a limit, the gate and the hook refuse the message without recording it. The gateway has its own `localRateLimit` with the same numbers, but it applies it after the gate, so it cannot stop a flood of messages that the gate holds or records. The limits are in the queue because the queue is what a flood fills: each pending request is a notification on the owner's phone, and each recorded request is a row in the history.
 
+### The gateway config check
+
+The gate and the hook rely on each other: the gate lets through the calls that the hook holds, and the hook sees nothing else. Both rely on the gateway config, which a deployment keeps as its own copy and the owner edits by hand. So tool-permit reads that file (`--gateway-config`, set in the compose stack) before each message, and compares its `mcp.policies` with the ones of the config that it was built with (`src/gateway_config.rs`). While they differ, the gate and the hook refuse everything without recording it, and the app shows what differs. `tool-permit check-config` runs the same check from the command line. [docs/trust.md](trust.md#limits-chosen-not-to-fix) says what the check cannot see.
+
 ## Life of a call
 
 1. The agent calls a tool with its API key. agentgateway authenticates the agent and attaches the key's metadata (the agent name).
