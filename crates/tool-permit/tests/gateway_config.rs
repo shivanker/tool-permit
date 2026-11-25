@@ -1,56 +1,43 @@
 //! The end-to-end tests run agentgateway with `tests/fixtures/agentgateway.yaml`.
-//! These tests check that it has the same policies as the shipped config,
-//! `deploy/agentgateway/config.yaml`, so that the end-to-end tests test the
-//! shipped settings. Without the `extAuthz` policy, agentgateway would send
-//! nothing to the gate, and nothing else would notice.
+//! These tests check that it passes the check that tool-permit runs on the
+//! config of a deployment (`src/gateway_config.rs`), so that the end-to-end
+//! tests test the shipped policies. Without the `extAuthz` policy,
+//! agentgateway would send nothing to the gate, and nothing else would
+//! notice. They also pin the settings of the shipped config that the
+//! guarantees rest on.
+
+use std::time::Duration;
 
 use serde_json::{Value, json};
+use tool_permit::gateway_config::{self, SHIPPED};
 
-const SHIPPED: &str = include_str!("../../../deploy/agentgateway/config.yaml");
 const FIXTURE: &str = include_str!("fixtures/agentgateway.yaml");
 
 fn parse(text: &str) -> Value {
-    // The fixture has placeholders for ports, which the tests fill in.
-    let text = text
-        .replace("{GATEWAY_PORT}", "1")
-        .replace("{HOOK_PORT}", "2")
-        .replace("{UPSTREAM_PORT}", "3");
-    serde_yaml_ng::from_str(&text).unwrap()
-}
-
-/// The `mcp.policies` of a config, without what may differ between the
-/// shipped config and the tests: the agent keys, the addresses of
-/// tool-permit, the timeouts (which follow the maximum wait), and the rate
-/// limit (which the tests add only where they test it).
-fn comparable_policies(config: &Value) -> Value {
-    let mut policies = config["mcp"]["policies"].clone();
-    let map = policies.as_object_mut().unwrap();
-    map.remove("localRateLimit");
-    map["apiKey"].as_object_mut().unwrap().remove("keys");
-    let ext_authz = map["extAuthz"].as_object_mut().unwrap();
-    ext_authz.remove("host");
-    ext_authz["policies"]["http"]
-        .as_object_mut()
-        .unwrap()
-        .remove("requestTimeout");
-    for processor in map["mcpGuardrails"]["processors"].as_array_mut().unwrap() {
-        let processor = processor.as_object_mut().unwrap();
-        processor.remove("host");
-        processor["policies"]["http"]
-            .as_object_mut()
-            .unwrap()
-            .remove("requestTimeout");
-    }
-    policies
+    serde_yaml_ng::from_str(text).unwrap()
 }
 
 #[test]
 fn the_tests_use_the_shipped_policies() {
-    let shipped = comparable_policies(&parse(SHIPPED));
-    let fixture = comparable_policies(&parse(FIXTURE));
+    // The fixture has placeholders, which the tests fill in. Its timeouts
+    // are for the maximum wait of the tests, at most an hour. The tests add
+    // a rate limit only where they test it.
+    let fixture = FIXTURE
+        .replace("{GATEWAY_PORT}", "1")
+        .replace("{HOOK_PORT}", "2")
+        .replace("{UPSTREAM_PORT}", "3")
+        .replace(
+            "    # {RATE_LIMIT}",
+            "    localRateLimit:\n    - maxTokens: 1\n      tokensPerFill: 1\n      \
+             fillInterval: 1s\n      key: apiKey.agent",
+        );
+    assert_ne!(fixture, FIXTURE.replace("{GATEWAY_PORT}", "1"));
+    let hour = Duration::from_secs(3600);
     assert_eq!(
-        shipped, fixture,
-        "deploy/agentgateway/config.yaml and tests/fixtures/agentgateway.yaml must have the same mcp.policies"
+        gateway_config::problems(&fixture, hour),
+        [] as [&str; 0],
+        "tests/fixtures/agentgateway.yaml must have the mcp.policies of \
+         deploy/agentgateway/config.yaml"
     );
 }
 

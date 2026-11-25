@@ -1,5 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use tool_permit::auth::OwnerToken;
 use tool_permit::policy::Policy;
 use tool_permit::push::Push;
 use tool_permit::store::Store;
-use tool_permit::{api, hook};
+use tool_permit::{api, gateway_config, hook};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -78,6 +78,14 @@ enum Command {
     /// device, such as a phone. Asks the tool-permit that runs at
     /// --http-addr, with the owner token.
     SignInCode,
+    /// Check an agentgateway config file against the config that ships with
+    /// this tool-permit: that every MCP request goes to the gate and the
+    /// hook, and fails closed. Prints what is wrong, and fails if anything
+    /// is.
+    CheckConfig {
+        /// The file to check, or `-` for standard input.
+        file: PathBuf,
+    },
 }
 
 impl Args {
@@ -105,8 +113,10 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
-    if let Some(Command::SignInCode) = args.command {
-        return print_sign_in_code(&args).await;
+    match &args.command {
+        Some(Command::SignInCode) => return print_sign_in_code(&args).await,
+        Some(Command::CheckConfig { file }) => return check_config(&args, file),
+        None => {}
     }
     let owner = args.owner_token()?;
     let policy = match &args.policy_file {
@@ -164,6 +174,35 @@ async fn print_sign_in_code(args: &Args) -> anyhow::Result<()> {
         created["code"].as_str().unwrap_or("?")
     );
     Ok(())
+}
+
+/// Checks a gateway config file, and prints the result.
+fn check_config(args: &Args, file: &Path) -> anyhow::Result<()> {
+    let (name, text) = if file == Path::new("-") {
+        let text = std::io::read_to_string(std::io::stdin());
+        (
+            "standard input".to_owned(),
+            text.context("cannot read standard input")?,
+        )
+    } else {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("cannot read {}", file.display()))?;
+        (file.display().to_string(), text)
+    };
+    let problems = gateway_config::problems(&text, args.max_wait);
+    if problems.is_empty() {
+        println!(
+            "{name}: OK. It sends every MCP request to the gate and the hook, as the shipped \
+             config does."
+        );
+        return Ok(());
+    }
+    println!("{name}: {} problem(s)", problems.len());
+    for problem in &problems {
+        println!("- {problem}");
+    }
+    println!("Compare `mcp.policies` with deploy/agentgateway/config.yaml.");
+    bail!("the gateway config fails the check")
 }
 
 async fn bind(addr: SocketAddr, name: &str) -> anyhow::Result<TcpListener> {

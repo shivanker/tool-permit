@@ -11,13 +11,14 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
   - `src/api.rs`, `src/auth.rs`: the HTTP API of the approval app, and the owner token.
   - `src/web.rs`: serves the web app from `web/dist` (embedded in release builds).
   - `proto/agentgateway/`: unchanged copies of the agentgateway hook protocol (`ext_mcp.proto`) and Envoy's external authorization protocol (`ext_authz.proto`, `shared_envoy.proto`).
+  - `src/gateway_config.rs`: the check of a deployment's agentgateway config against the shipped one. `tool-permit check-config` runs it.
   - `src/policy.rs`: the method policy (which MCP messages are allowed, held or denied) and its TOML file.
   - `src/questions.rs`: a bounded memory of the tool server's questions (`inputRequests`), to show next to the agent's answer.
   - `tests/api.rs`: integration tests of the HTTP API.
   - `tests/policy_file.rs`: tests that a bad or missing policy file stops the binary at startup.
   - `tests/deploy_script.rs`: tests of `scripts/new-deployment.sh` (file modes, key hashes, agent names).
   - `tests/agentgateway.rs`: end-to-end tests against the pinned agentgateway.
-  - `tests/gateway_config.rs`: tests that the shipped gateway config sends every request to the gate and the hook, and that the test config (`tests/fixtures/agentgateway.yaml`) has the same policies.
+  - `tests/gateway_config.rs`: tests that the shipped gateway config sends every request to the gate and the hook, and that the test config (`tests/fixtures/agentgateway.yaml`) passes the same check as a deployment.
 - `crates/demo-mail/`: an MCP server with a fake mailbox, for demos and tests.
 - `crates/e2e/`: end-to-end tests of the docker compose stack (run with `scripts/e2e.sh`).
 - `web/`: the approval app (React, TypeScript, Vite).

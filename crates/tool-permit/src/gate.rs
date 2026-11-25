@@ -762,13 +762,19 @@ fn scan_meta(meta: Option<&Value>, incoming: &mut Incoming) {
 /// depth. serde_json keeps the last of two equal keys without a word, and
 /// another parser can keep the first. A repeated key is how two parsers read
 /// two different messages from the same bytes.
-struct Strict(Value);
+///
+/// It reads any format of serde: [`crate::gateway_config`] reads YAML with
+/// it.
+pub(crate) struct Strict(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for Strict {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(StrictVisitor).map(Strict)
     }
 }
+
+/// The error of [`Strict`] for a repeated key.
+pub(crate) const REPEATED_KEY: &str = "an object has the same key twice";
 
 struct StrictVisitor;
 
@@ -821,7 +827,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
         let mut object = Map::new();
         while let Some(key) = map.next_key::<String>()? {
             if object.contains_key(&key) {
-                return Err(de::Error::custom("an object has the same key twice"));
+                return Err(de::Error::custom(REPEATED_KEY));
             }
             let Strict(value) = map.next_value()?;
             object.insert(key, value);

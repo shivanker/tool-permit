@@ -18,6 +18,9 @@ FROM rust:1.98-slim-trixie AS core
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# tool-permit checks a deployment's gateway config against this one, which
+# the build puts in the binary.
+COPY deploy/agentgateway/config.yaml deploy/agentgateway/config.yaml
 # A release build embeds web/dist in the binary.
 COPY --from=web /src/web/dist web/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

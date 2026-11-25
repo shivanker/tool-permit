@@ -26,6 +26,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 # is the number that the agent sent. Do not use `arbitrary_precision`: it
 # breaks untagged enums in rmcp.
 serde_json = { version = "1.0.154", features = ["raw_value", "float_roundtrip"] }
+# Reads the agentgateway config, to check it (see src/gateway_config.rs).
+serde_yaml_ng = "0.10.0"
 sha2 = "0.11.1"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
 subtle = "2.6.1"
@@ -47,6 +49,5 @@ tonic-prost-build = "0.14.6"
 demo-mail = { path = "../demo-mail" }
 reqwest = { version = "0.13.5", features = ["json"] }
 rmcp = { version = "3.5.1", features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
-serde_yaml_ng = "0.10.0"
 tempfile = "3.27.0"
 tokio = { version = "1.53.3", features = ["test-util", "macros", "rt-multi-thread", "process"] }
