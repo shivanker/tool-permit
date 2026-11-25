@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, followChanges, type ToolRequest } from './api'
+import { GatewayConfigBanner } from './GatewayConfig'
+import { useGatewayConfigProblems } from './gatewayConfig'
 import { History } from './History'
 import { Login } from './Login'
 import { NotificationsBanner, NotificationsSettings } from './Notifications'
@@ -48,6 +50,7 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
   const route = parseRoute(usePath())
   const now = useNow()
   const push = usePush()
+  const gatewayConfigProblems = useGatewayConfigProblems()
   const [pending, setPending] = useState<ToolRequest[]>([])
   const [recent, setRecent] = useState<ToolRequest[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -154,6 +157,7 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
         </div>
       </nav>
       {offline ? <p className="offline">Cannot reach tool-permit. Retrying…</p> : null}
+      <GatewayConfigBanner problems={gatewayConfigProblems} />
       {page}
       <footer className="foot">
         <NotificationsSettings push={push} />

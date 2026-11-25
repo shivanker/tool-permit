@@ -136,6 +136,8 @@ export const api = {
   pushTest: () => call<{ sent: number }>('POST', '/api/push/test', {}),
   signInCode: () =>
     call<{ code: string; expires_in_seconds: number }>('POST', '/api/sign-in-codes', {}),
+  gatewayConfig: () =>
+    call<{ checked: boolean; problems: string[] }>('GET', '/api/gateway-config'),
 }
 
 const RECONNECT_MS = 5_000
