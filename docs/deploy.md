@@ -152,6 +152,23 @@ To connect by hand instead:
   tool_timeout_sec = 43500
   ```
 
+**An agent that stops waiting early.** While a call waits for you, the gateway sends the agent nothing, not even the response headers. Some agents stop after a short time without headers, whatever tool timeout you give them. Antigravity stops after 60 seconds, with `http2: timeout awaiting response headers`. Connect such an agent through `scripts/stdio-bridge.py`. The agent starts the script as a local MCP server, and the script holds the connection to the gateway for as long as the call waits. When the agent cancels the call or stops, the script closes the connection, and the request shows as abandoned in the app. The script needs Python 3.8 or later, and it gets the key from the environment.
+
+- **Antigravity**, in `~/.gemini/config/mcp_config.json` (an Antigravity that another app bundles keeps this file in a folder of that app). The file holds the key, so run `chmod 600` on it:
+
+  ```json
+  {
+    "mcpServers": {
+      "tool-permit": {
+        "command": "python3",
+        "args": ["<path to tool-permit>/scripts/stdio-bridge.py", "https://<host>.<tailnet>.ts.net:3918/mcp"],
+        "env": { "TOOL_PERMIT_KEY": "<AGENT_KEY_ANTIGRAVITY>" },
+        "timeoutSeconds": 43500
+      }
+    }
+  }
+  ```
+
 **Check it.** `claude mcp list` shows `tool-permit: ... - ✔ Connected`. Start a new agent session and ask: "Search the demo mailbox for invoice." The call shows in the app, and your phone gets a notification. Approve it, and the agent gets 2 emails.
 
 ## 7. Keep the agents out of the gateway host

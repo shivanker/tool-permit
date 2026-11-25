@@ -97,8 +97,11 @@ Each layer must wait at least as long as the tool-permit maximum wait. Then the 
 | agentgateway hook | `failureMode` on the processor | `failClosed` | `failClosed`, set in the config anyway |
 | Claude Code | `MCP_TOOL_TIMEOUT` (milliseconds) | varies | more than the maximum wait |
 | Codex | `tool_timeout_sec` in the MCP server config | varies | more than the maximum wait |
+| Antigravity | `timeoutSeconds` in the MCP server config, and `scripts/stdio-bridge.py` | 60 s for the response headers, which no setting changes | more than the maximum wait |
 
-agentgateway cannot send MCP progress notifications while it waits for the hook. Some clients cannot wait 12 hours. For these clients, a later version can answer "queued for approval, retry later" and approve the identical retry.
+agentgateway cannot send MCP progress notifications while it waits for the hook, and it sends no response headers either. A client that stops after a fixed time without headers, as Antigravity does, connects through `scripts/stdio-bridge.py`: a local stdio MCP server that passes each message to the gateway and waits for the answer without a limit. When the client cancels a call or stops the script, the script closes the connection of the call, so the request becomes abandoned as with a direct connection.
+
+Some clients cannot wait 12 hours. For these clients, a later version can answer "queued for approval, retry later" and approve the identical retry.
 
 ## Data model
 
