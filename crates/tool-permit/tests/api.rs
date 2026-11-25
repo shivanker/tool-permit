@@ -45,7 +45,7 @@ impl Server {
 
     /// Starts a server that watches a gateway config file.
     async fn with_gateway_config(path: &std::path::Path) -> Self {
-        let watch = Watch::new(path, HOUR);
+        let watch = Watch::with_settle(path, HOUR, Duration::ZERO);
         Self::start_with(Store::in_memory().await.unwrap(), Some(watch)).await
     }
 

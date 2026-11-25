@@ -266,6 +266,8 @@ struct Setup {
     /// Whether tool-permit watches the gateway config, and refuses
     /// everything while the file fails its check.
     watch_gateway_config: bool,
+    /// How long tool-permit refuses after a change of the gateway config.
+    settle: Duration,
 }
 
 impl Default for Setup {
@@ -279,6 +281,7 @@ impl Default for Setup {
             second_target: false,
             hook_block: true,
             watch_gateway_config: false,
+            settle: Duration::ZERO,
         }
     }
 }
@@ -327,9 +330,9 @@ impl Harness {
         let hook_port = hook_listener.local_addr().unwrap().port();
         if setup.tool_permit_up {
             let policy = Arc::new(Policy::parse(setup.policy).unwrap());
-            let watch = setup
-                .watch_gateway_config
-                .then(|| Watch::new(gateway_config_path(test), setup.max_wait));
+            let watch = setup.watch_gateway_config.then(|| {
+                Watch::with_settle(gateway_config_path(test), setup.max_wait, setup.settle)
+            });
             tokio::spawn(hook::serve(hook_listener, queue.clone(), policy, watch));
         } else {
             drop(hook_listener); // Nothing listens on the port now.
@@ -2288,4 +2291,88 @@ async fn a_flood_of_big_refused_messages_leaves_small_records() {
         before,
         "a refused message reached the tool server"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_repaired_config_lets_no_call_through_before_the_gateway_has_loaded_it() {
+    // The owner repairs a config that lost the hook block. tool-permit reads
+    // the repaired file with the next message, but the gateway loads it a
+    // moment later, and until then it sends no call to the hook. So
+    // tool-permit keeps refusing for a while after the change. Without that
+    // wait, the call below runs with no card.
+    let setup = Setup {
+        backend: Backend::Recorder,
+        hook_block: false,
+        rate_limit: WIDE_RATE_LIMIT,
+        watch_gateway_config: true,
+        settle: Duration::from_secs(2),
+        ..Setup::default()
+    };
+    let mut h = Harness::start_with("repaired", setup).await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    let initialize = rpc(1, "initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "raw", "version": "0"}})).to_string();
+    let call = rpc(
+        2,
+        "tools/call",
+        json!({"name": "send_email", "arguments": {}}),
+    )
+    .to_string();
+    // The gateway is up, and tool-permit refuses.
+    let mut answer = (StatusCode::IM_A_TEAPOT, String::new());
+    for _ in 0..40 {
+        answer = agent.post(initialize.clone(), &[]).await;
+        if answer.0 == StatusCode::FORBIDDEN {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        error_message(&answer.1).contains("fails its check"),
+        "{answer:?}"
+    );
+
+    // The repair: the hook block goes back in, as in the test config.
+    let path = gateway_config_path("repaired");
+    let broken = std::fs::read_to_string(&path).unwrap();
+    let port = broken.split("host: 127.0.0.1:").nth(1).unwrap();
+    let port = port.split_whitespace().next().unwrap();
+    let fixture = include_str!("fixtures/agentgateway.yaml");
+    let block = &fixture
+        [fixture.find("    mcpGuardrails:\n").unwrap()..fixture.find("  targets:\n").unwrap()];
+    let block = block.replace("{HOOK_PORT}", port);
+    let repaired = broken.replace("  targets:\n", &format!("{block}  targets:\n"));
+    assert_ne!(repaired, broken);
+    std::fs::write(&path, repaired).unwrap();
+
+    // At once, and again and again: start a session, then call the tool.
+    let saw_a_call = |recorder: &Recorder| {
+        let seen = recorder.all();
+        seen.iter()
+            .any(|s| s.body.as_ref().is_some_and(|b| b["method"] == "tools/call"))
+    };
+    let mut refused = 0;
+    let held = loop {
+        let response = agent.builder(initialize.clone(), &[]).send().await.unwrap();
+        if response.status() == StatusCode::FORBIDDEN {
+            let body = response.text().await.unwrap();
+            assert!(error_message(&body).contains("Try again in"), "{body}");
+            refused += 1;
+            assert!(refused < 400, "tool-permit never let a message through");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        assert!(response.status().is_success(), "{response:?}");
+        let session = response.headers().get("mcp-session-id").unwrap();
+        agent.session = Some(session.to_str().unwrap().to_owned());
+        break agent.spawn_post(call.clone(), &[]);
+    };
+    assert!(refused > 0, "tool-permit did not wait after the change");
+    // The call waits for the owner, and has not reached the tool server.
+    let request = h.next_pending().await;
+    assert!(!saw_a_call(&h.recorder));
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    let (status, body) = answered(held).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(saw_a_call(&h.recorder));
 }

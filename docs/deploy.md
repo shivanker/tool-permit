@@ -342,7 +342,7 @@ The deployment has its own copies of `compose.yaml`, `policy.toml` and the gatew
 
 tool-permit sees a message only if the gateway sends it. Two blocks under `mcp.policies` in `agentgateway/config.yaml` do that: `extAuthz` sends every message to the gate, and `mcpGuardrails` sends each tool call, resource read and prompt request to the hook. The gate leaves those calls to the hook. So if a hand edit loses the `mcpGuardrails` block, tool calls run with no card, and if it loses `extAuthz`, `tasks/update`, replies and the other messages pass with no card. The gateway itself says nothing about a missing block.
 
-**tool-permit checks the file itself.** The compose stack gives tool-permit a read-only view of `agentgateway/config.yaml` (`TOOL_PERMIT_GATEWAY_CONFIG`). Before each message, tool-permit compares the `mcp.policies` of the file with the ones in the config that it ships with. While they differ, it refuses every message, the agent gets an error that says so, and the app shows a notice with what is wrong. When you repair the file, messages pass again; nothing needs a restart. These may differ from the shipped config:
+**tool-permit checks the file itself.** The compose stack gives tool-permit a read-only view of `agentgateway/config.yaml` (`TOOL_PERMIT_GATEWAY_CONFIG`). Before each message, tool-permit compares the `mcp.policies` of the file with the ones in the config that it ships with. While they differ, it refuses every message, the agent gets an error that says so, and the app shows a notice with what is wrong. When you repair the file, messages pass again 5 seconds later; nothing needs a restart. The wait is there because the gateway loads a changed file a moment after tool-permit can read it, and until then it still runs the old one. The same 5 seconds follow every change of the file and every start of tool-permit; during them an agent gets an error that says to try again. These may differ from the shipped config:
 
 - your `keys:` list and your `targets`;
 - the numbers of `localRateLimit`;
@@ -359,7 +359,7 @@ docker compose exec tool-permit tool-permit check-config
 
 It prints `OK`, or one line for each problem. Before the stack is up, use `docker compose run --rm --no-deps tool-permit check-config`.
 
-The check has two limits. It reads the file, not what the gateway has loaded: a gateway that could not read a new file can keep running the old one. And if both blocks are gone, tool-permit gets no message that it could refuse, and only the notice in the app tells you. So after a change to `agentgateway/config.yaml`, also send two messages through the gateway:
+The check has two limits. It reads the file, not what the gateway has loaded: the 5 seconds cover a gateway that loads a changed file as usual, but a gateway that could not read the new file, or did not notice the change, keeps running the old one. And if both blocks are gone, tool-permit gets no message that it could refuse, and only the notice in the app tells you. So after a change to `agentgateway/config.yaml`, also send two messages through the gateway:
 
 ```sh
 KEY=$(grep -m 1 '^AGENT_KEY_' secrets.env | cut -d= -f2)

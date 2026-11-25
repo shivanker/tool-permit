@@ -311,11 +311,13 @@ impl Authorization for Gate {
     ) -> Result<Response<CheckResponse>, tonic::Status> {
         // Never log the request: it holds the agent's API key.
         let reply = match read(request.into_inner()) {
-            Ok(incoming) if gateway_config::fails(self.gateway_config.as_ref()) => Reply::Deny {
-                id: incoming.id,
-                message: gateway_config::refused(),
+            Ok(incoming) => match gateway_config::refusal(self.gateway_config.as_ref()) {
+                Some(message) => Reply::Deny {
+                    id: incoming.id,
+                    message,
+                },
+                None => self.decide(incoming).await,
             },
-            Ok(incoming) => self.decide(incoming).await,
             Err(refusal) => {
                 warn!(reason = %refusal.reason, "refused a message that tool-permit cannot read");
                 Reply::Deny {
@@ -1293,7 +1295,7 @@ mod tests {
     async fn the_gate_refuses_everything_while_the_gateway_config_fails_its_check() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("config.yaml");
-        let watch = Watch::new(&path, HOUR);
+        let watch = Watch::with_settle(&path, HOUR, Duration::ZERO);
         let gate = gate_with("").with_gateway_config(Some(watch));
         // A message that the gate allows, and one that it leaves to the hook.
         let ping = request("ping", "{}");
@@ -1316,7 +1318,8 @@ mod tests {
                 // The answer has the id of the message, and no detail.
                 let (_, body) = refusal(&response);
                 assert_eq!(body["id"], 7);
-                assert_eq!(body["error"]["message"], gateway_config::refused());
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains("The owner sees why"), "{message}");
             }
         }
         // Nothing is recorded: no card, and no history to fill.
@@ -1330,6 +1333,27 @@ mod tests {
         // And breaks it again.
         std::fs::write(&path, without_hook).unwrap();
         assert_refused(&run(&gate, post(&call)).await, "fails its check");
+    }
+
+    #[tokio::test]
+    async fn the_gate_refuses_everything_while_the_gateway_loads_a_changed_config() {
+        // The file passes, but it is new: the gateway may still run the one
+        // before it, which can be the one without the hook.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.yaml");
+        std::fs::write(&path, gateway_config::SHIPPED).unwrap();
+        let gate = gate_with("").with_gateway_config(Some(Watch::new(&path, HOUR)));
+        let call = request("tools/call", r#"{"name":"send_email","arguments":{}}"#);
+        for body in [&request("ping", "{}"), &call] {
+            let (status, body) = refusal(&run(&gate, post(body)).await);
+            assert_eq!(status, 403);
+            assert_eq!(body["id"], 7);
+            let message = body["error"]["message"].as_str().unwrap();
+            // The agent may try again: this is over in seconds.
+            assert!(message.contains("Try again in 5 s."), "{message}");
+            assert!(!message.contains("Do not retry"), "{message}");
+        }
+        assert!(gate.queue.recent(10).is_empty());
     }
 
     #[tokio::test]

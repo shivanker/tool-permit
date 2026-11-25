@@ -62,7 +62,7 @@ The limits count requests, not bytes, and a rule that refuses makes no card, so 
 
 ### The gateway config check
 
-The gate and the hook rely on each other: the gate lets through the calls that the hook holds, and the hook sees nothing else. Both rely on the gateway config, which a deployment keeps as its own copy and the owner edits by hand. So tool-permit reads that file (`--gateway-config`, set in the compose stack) before each message, and compares its `mcp.policies` with the ones of the config that it was built with (`src/gateway_config.rs`). While they differ, the gate and the hook refuse everything without recording it, and the app shows what differs. `tool-permit check-config` runs the same check from the command line. [docs/trust.md](trust.md#limits-chosen-not-to-fix) says what the check cannot see.
+The gate and the hook rely on each other: the gate lets through the calls that the hook holds, and the hook sees nothing else. Both rely on the gateway config, which a deployment keeps as its own copy and the owner edits by hand. So tool-permit reads that file (`--gateway-config`, set in the compose stack) before each message, and compares its `mcp.policies` with the ones of the config that it was built with (`src/gateway_config.rs`). While they differ, the gate and the hook refuse everything without recording it, and the app shows what differs. They also refuse for 5 seconds after every change of the file, because the gateway loads a changed file a moment after tool-permit can read it. `tool-permit check-config` runs the same check from the command line. [docs/trust.md](trust.md#limits-chosen-not-to-fix) says what the check cannot see.
 
 ## Life of a call
 

@@ -121,8 +121,7 @@ impl ExtMcp for Hook {
         request: Request<McpRequest>,
     ) -> Result<Response<McpRequestResult>, tonic::Status> {
         let request = request.into_inner();
-        if gateway_config::fails(self.gateway_config.as_ref()) {
-            let reason = gateway_config::refused();
+        if let Some(reason) = gateway_config::refusal(self.gateway_config.as_ref()) {
             return Ok(Response::new(refuse(Code::PermissionDenied, reason)));
         }
         let call = match parse_call(&request) {
@@ -485,7 +484,7 @@ mod tests {
     async fn the_hook_refuses_every_call_while_the_gateway_config_fails_its_check() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("config.yaml");
-        let watch = Watch::new(&path, HOUR);
+        let watch = Watch::with_settle(&path, HOUR, Duration::ZERO);
         let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()))
             .with_gateway_config(Some(watch));
 
@@ -498,9 +497,20 @@ mod tests {
         let result = check(&hook, send_email()).await.unwrap().into_inner();
         let (code, reason) = refusal(result);
         assert_eq!(code, Code::PermissionDenied);
-        assert_eq!(reason, gateway_config::refused());
+        assert!(reason.contains("fails its check"), "{reason}");
         // No card, and nothing in the history.
         assert!(hook.queue.recent(10).is_empty());
+
+        // A file that passes, but is new to a hook that waits after a change:
+        // the gateway may still run the config before it.
+        let waiting = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()))
+            .with_gateway_config(Some(Watch::new(&path, HOUR)));
+        std::fs::write(&path, gateway_config::SHIPPED).unwrap();
+        let result = check(&waiting, send_email()).await.unwrap().into_inner();
+        let (code, reason) = refusal(result);
+        assert_eq!(code, Code::PermissionDenied);
+        assert!(reason.contains("Try again in 5 s."), "{reason}");
+        assert!(waiting.queue.recent(10).is_empty());
 
         // The owner repairs the file, and the hook holds calls again.
         std::fs::write(&path, gateway_config::SHIPPED).unwrap();

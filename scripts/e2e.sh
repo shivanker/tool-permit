@@ -49,6 +49,15 @@ done
 
 # shellcheck disable=SC1091
 source "$WORK/deploy/secrets.env"
+# tool-permit refuses everything for a few seconds after it starts, until the
+# gateway has had the time to load its config.
+for _ in $(seq 1 100); do
+  if curl --silent --header "Authorization: Bearer $TOOL_PERMIT_OWNER_TOKEN" \
+    "$API_URL/api/gateway-config" | grep --quiet '"problems":\[\]'; then
+    break
+  fi
+  sleep 0.2
+done
 run_tests() {
   E2E_API_URL=$API_URL \
   E2E_GATEWAY_URL="http://127.0.0.1:$TOOL_PERMIT_GATEWAY_PORT/mcp" \
