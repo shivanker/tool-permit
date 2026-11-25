@@ -179,19 +179,34 @@ fn shorten_hook_call(call: Action) -> Action {
     }
 }
 
-/// About how much memory a parsed JSON value takes, in bytes. It is an
-/// estimate from above for the usual cases: a list can have room for twice
-/// its entries, and a mapping keeps each key and some bookkeeping.
+/// About how much memory a parsed JSON value takes, in bytes: never less
+/// than it really takes, and often more. Small values are the costly ones.
+/// A list has room for up to twice its entries, and for four at least. A
+/// mapping is a B-tree, whose nodes each have room for eleven entries and
+/// can be half empty, so even a mapping with one entry takes a whole node.
 fn weight(value: &Value) -> usize {
     const NODE: usize = size_of::<Value>();
+    /// A B-tree node: eleven keys and values, and the links to other nodes.
+    const TREE_NODE: usize = 11 * (size_of::<String>() + NODE) + 128;
     NODE + match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => 0,
         Value::String(text) => text.len(),
-        Value::Array(items) => items.iter().map(|item| NODE + weight(item)).sum(),
-        Value::Object(entries) => entries
-            .iter()
-            .map(|(key, value)| 2 * NODE + key.len() + weight(value))
-            .sum(),
+        Value::Array(items) if items.is_empty() => 0,
+        Value::Array(items) => {
+            let room = items.len().next_power_of_two().max(4);
+            room * NODE + items.iter().map(weight).sum::<usize>()
+        }
+        Value::Object(entries) if entries.is_empty() => 0,
+        Value::Object(entries) => {
+            // One node holds up to eleven entries. More entries take
+            // leaves that can be half empty, and the nodes above them.
+            let nodes = match entries.len() {
+                ..=11 => 1,
+                more => more.div_ceil(5) + more / 25 + 1,
+            };
+            let contents = entries.iter().map(|(key, value)| key.len() + weight(value));
+            nodes * TREE_NODE + contents.sum::<usize>()
+        }
     }
 }
 
@@ -493,7 +508,15 @@ mod tests {
         let nested = json!(vec![json!([]); 1200]);
         let keys: serde_json::Map<String, Value> =
             (0..400).map(|n| (format!("k{n}"), json!(0))).collect();
-        for arguments in [zeros, nested, Value::Object(keys)] {
+        // Eighty mappings of one entry, each inside the one before: 481
+        // bytes of text, and measured at 50,640 bytes of memory.
+        let mut deep = json!(0);
+        for _ in 0..80 {
+            deep = json!({"a": deep});
+        }
+        assert_eq!(deep.to_string().len(), 481);
+        assert!(weight(&deep) >= 50_640, "{}", weight(&deep));
+        for arguments in [zeros, nested, Value::Object(keys), deep] {
             let text = arguments.to_string();
             assert!(text.len() < KEEP_CONTENTS, "{}", text.len());
             assert!(weight(&arguments) > KEEP_PARSED);
