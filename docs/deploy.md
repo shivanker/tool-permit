@@ -390,6 +390,7 @@ curl -sS $URL \
 
 Use your `TOOL_PERMIT_GATEWAY_PORT` if you changed it. Each of the two must wait, and the app must show a card for it: a `ping` with the unknown header `x-gate-check`, then a call of the tool `hook_check` (with more than one tool server, the card says tool `check` on the server `hook`). Deny each card, and `curl` prints the denial. If one of them answers at once instead:
 
+- with "changed a moment ago", you sent it within 5 seconds of the change: send it again;
 - with "fails its check", tool-permit found the problem itself: the app and `check-config` list it;
 - with anything else, the gateway did not send the message to tool-permit. Compare the `mcp.policies` of your config with the one in `deploy/agentgateway/config.yaml`, and restart the gateway (`docker compose restart agentgateway`) so that it reads the file again.
 
