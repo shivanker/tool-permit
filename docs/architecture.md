@@ -121,7 +121,7 @@ The UI is a PWA: a web app that the owner installs on the phone's home screen. I
 - There are two separate authentication realms: agent API keys for MCP traffic, and the owner token (with the session cookie and the one-time codes that come from it) for approvals. An agent key cannot access the approval API.
 - tool-permit fails closed. If the gate or the hook is not available, or a timeout occurs, the message is refused. A message that tool-permit cannot read, or a method it does not know, is refused too.
 - Every message from an agent passes the gate, so nothing reaches a tool server without a rule or the owner saying so. [docs/trust.md](trust.md) lists the guarantees, the tests behind them, and the limits.
-- Text from the agent is not trusted. The card shows each argument exactly as the tool server gets it, with its JSON type, and shows invisible and look-alike characters as code points, so two different values never look the same. It shows no explanation from the agent. Planned: a preview of what a call does, such as an email's recipients and body.
+- Text from the agent is not trusted. The card shows each argument exactly as the tool server gets it, with its JSON type, and shows invisible characters and the common look-alike characters as code points, so that two different values rarely look the same; [docs/trust.md](trust.md#limits-chosen-not-to-fix) lists the look-alikes that are not marked. It shows no explanation from the agent. Planned: a preview of what a call does, such as an email's recipients and body.
 
 Later versions will add:
 
