@@ -22,14 +22,22 @@
 //! read the rest of the file: the tool servers (`targets`) are the owner's,
 //! and another listener or route that the owner adds is not checked.
 //!
+//! [`Watch`] runs the check on the file of a running deployment. While the
+//! file fails, the gate and the hook refuse everything (see [`crate::gate`]
+//! and [`crate::hook`]).
+//!
 //! This guards against a mistake of the owner, not against an attacker: who
 //! can write the gateway config can also turn tool-permit off.
 
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
+use tracing::{info, warn};
 
 use crate::gate::{REPEATED_KEY, Strict};
+use crate::hook::DO_NOT_RETRY;
 
 /// The config that ships with this tool-permit.
 pub const SHIPPED: &str = include_str!("../../../deploy/agentgateway/config.yaml");
@@ -243,6 +251,104 @@ fn shown_key(key: &str) -> String {
     } else {
         format!("{key:?}")
     }
+}
+
+/// The gateway config file of a running deployment.
+///
+/// Each call of [`Watch::problems`] reads the file again. The gate and the
+/// hook ask before each message, so an edit that breaks the config stops the
+/// traffic with the next message, and an edit that repairs it lets the
+/// traffic through again, without a restart. agentgateway reloads the same
+/// file when it changes.
+#[derive(Clone)]
+pub struct Watch {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    path: PathBuf,
+    max_wait: Duration,
+    /// What the last check found. The file is parsed again, and the log
+    /// gets a line, only when this changes.
+    last: Mutex<Option<Seen>>,
+}
+
+enum Seen {
+    /// The file could not be read.
+    Unreadable,
+    /// The text of the file, and its problems.
+    Text(String, Arc<[String]>),
+}
+
+impl Watch {
+    pub fn new(path: impl Into<PathBuf>, max_wait: Duration) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                path: path.into(),
+                max_wait,
+                last: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// What is wrong with the file now. An empty list means that it passes.
+    /// A file that cannot be read fails.
+    ///
+    /// This reads a small local file without `spawn_blocking`: that takes
+    /// microseconds, and it keeps the check and the decision in one step.
+    pub fn problems(&self) -> Arc<[String]> {
+        // The error kind only: no text from the file, and no error text
+        // that could hold some.
+        let text = std::fs::read_to_string(&self.inner.path).map_err(|error| error.kind());
+        let path = self.inner.path.display();
+        let mut last = self
+            .inner
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let text = match text {
+            Ok(text) => text,
+            Err(kind) => {
+                if !matches!(*last, Some(Seen::Unreadable)) {
+                    warn!(%path, %kind, "cannot read the gateway config: tool-permit refuses every message");
+                    *last = Some(Seen::Unreadable);
+                }
+                return Arc::new([format!("tool-permit cannot read {path} ({kind})")]);
+            }
+        };
+        if let Some(Seen::Text(seen, problems)) = &*last
+            && *seen == text
+        {
+            return problems.clone();
+        }
+        let problems: Arc<[String]> = problems(&text, self.inner.max_wait).into();
+        if problems.is_empty() {
+            info!(%path, "the gateway config passes its check");
+        } else {
+            warn!(%path, ?problems, "the gateway config fails its check: tool-permit refuses every message");
+        }
+        *last = Some(Seen::Text(text, problems.clone()));
+        problems
+    }
+}
+
+/// Whether tool-permit must refuse every message: it watches the gateway
+/// config, and the file fails its check now.
+pub(crate) fn fails(watch: Option<&Watch>) -> bool {
+    watch.is_some_and(|watch| !watch.problems().is_empty())
+}
+
+/// What the gate and the hook tell an agent while the gateway config fails
+/// its check. The owner sees the problems in the approval app.
+pub(crate) fn refused() -> String {
+    format!(
+        "tool-permit refuses every message, because the agentgateway config of this deployment \
+         fails its check. The owner sees why in the approval app. {DO_NOT_RETRY}"
+    )
 }
 
 #[cfg(test)]
@@ -490,5 +596,37 @@ mod tests {
         for problem in found {
             assert!(!problem.contains(secret), "{problem}");
         }
+    }
+
+    #[test]
+    fn the_watch_follows_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.yaml");
+        let watch = Watch::new(&path, DAY_HALF);
+
+        // No file yet.
+        let missing = watch.problems();
+        assert_eq!(missing.len(), 1);
+        assert!(
+            missing[0].starts_with("tool-permit cannot read "),
+            "{missing:?}"
+        );
+
+        std::fs::write(&path, SHIPPED).unwrap();
+        assert!(watch.problems().is_empty());
+
+        // An edit that loses the hook block, then one that puts it back.
+        let mut config = shipped();
+        policies(&mut config).remove("mcpGuardrails");
+        std::fs::write(&path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            *watch.problems(),
+            ["`mcp.policies.mcpGuardrails` is missing".to_owned()]
+        );
+        std::fs::write(&path, SHIPPED).unwrap();
+        assert!(watch.problems().is_empty());
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(watch.problems().len(), 1);
     }
 }

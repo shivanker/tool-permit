@@ -11,7 +11,7 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
   - `src/api.rs`, `src/auth.rs`: the HTTP API of the approval app, and the owner token.
   - `src/web.rs`: serves the web app from `web/dist` (embedded in release builds).
   - `proto/agentgateway/`: unchanged copies of the agentgateway hook protocol (`ext_mcp.proto`) and Envoy's external authorization protocol (`ext_authz.proto`, `shared_envoy.proto`).
-  - `src/gateway_config.rs`: the check of a deployment's agentgateway config against the shipped one. `tool-permit check-config` runs it.
+  - `src/gateway_config.rs`: the check of a deployment's agentgateway config against the shipped one. The gate and the hook refuse everything while it fails; `tool-permit check-config` runs it by hand.
   - `src/policy.rs`: the method policy (which MCP messages are allowed, held or denied) and its TOML file.
   - `src/questions.rs`: a bounded memory of the tool server's questions (`inputRequests`), to show next to the agent's answer.
   - `tests/api.rs`: integration tests of the HTTP API.

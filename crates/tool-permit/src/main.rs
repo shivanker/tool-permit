@@ -8,11 +8,12 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tool_permit::auth::OwnerToken;
+use tool_permit::gateway_config::Watch;
 use tool_permit::policy::Policy;
 use tool_permit::push::Push;
 use tool_permit::store::Store;
 use tool_permit::{api, gateway_config, hook};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// Human approval for AI agents' tool calls. Without a command, runs the
@@ -70,6 +71,14 @@ struct Args {
     /// start.
     #[arg(long, env = "TOOL_PERMIT_POLICY_FILE")]
     policy_file: Option<PathBuf>,
+
+    /// The agentgateway config file of this deployment. tool-permit checks
+    /// it against the config that it ships with, before each message. While
+    /// the file fails the check, tool-permit refuses every message, and the
+    /// approval app says why. Without this option, nothing checks that the
+    /// gateway sends every message to tool-permit.
+    #[arg(long, env = "TOOL_PERMIT_GATEWAY_CONFIG")]
+    gateway_config: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -83,8 +92,9 @@ enum Command {
     /// hook, and fails closed. Prints what is wrong, and fails if anything
     /// is.
     CheckConfig {
-        /// The file to check, or `-` for standard input.
-        file: PathBuf,
+        /// The file to check, or `-` for standard input. Without it, the
+        /// file of --gateway-config.
+        file: Option<PathBuf>,
     },
 }
 
@@ -115,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     match &args.command {
         Some(Command::SignInCode) => return print_sign_in_code(&args).await,
-        Some(Command::CheckConfig { file }) => return check_config(&args, file),
+        Some(Command::CheckConfig { file }) => return check_config(&args, file.as_deref()),
         None => {}
     }
     let owner = args.owner_token()?;
@@ -132,12 +142,27 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(push.clone().notify_new_requests(queue.clone()));
     let hook_listener = bind(args.hook_addr, "hook").await?;
     let http_listener = bind(args.http_addr, "HTTP").await?;
+    // A gateway config that fails its check does not stop tool-permit: the
+    // gate and the hook refuse everything, and the app says why, until the
+    // owner repairs the file.
+    let gateway_config = args
+        .gateway_config
+        .as_ref()
+        .map(|path| Watch::new(path, args.max_wait));
+    match &gateway_config {
+        Some(watch) => drop(watch.problems()), // Logs the result.
+        None => warn!(
+            "the gateway config is not checked: set TOOL_PERMIT_GATEWAY_CONFIG to its path, so \
+             that tool-permit refuses everything when the gateway does not send it every message"
+        ),
+    }
     info!(
         hook = %hook_listener.local_addr()?,
         http = %http_listener.local_addr()?,
         max_wait = %humantime::format_duration(args.max_wait),
         policy_file = ?args.policy_file,
         policy_rules = policy.rule_count(),
+        gateway_config = ?args.gateway_config,
         "tool-permit is ready"
     );
 
@@ -145,8 +170,8 @@ async fn main() -> anyhow::Result<()> {
     // calls, for up to the maximum wait. agentgateway refuses the dropped
     // calls, because its processor fails closed.
     tokio::select! {
-        served = hook::serve(hook_listener, queue.clone(), Arc::new(policy)) => served?,
-        served = api::serve(http_listener, api::router(queue, store, push, owner)) => served?,
+        served = hook::serve(hook_listener, queue.clone(), Arc::new(policy), gateway_config.clone()) => served?,
+        served = api::serve(http_listener, api::router(queue, store, push, owner, gateway_config)) => served?,
         signal = stop_signal() => info!("stopped by {}", signal?),
     }
     Ok(())
@@ -177,7 +202,10 @@ async fn print_sign_in_code(args: &Args) -> anyhow::Result<()> {
 }
 
 /// Checks a gateway config file, and prints the result.
-fn check_config(args: &Args, file: &Path) -> anyhow::Result<()> {
+fn check_config(args: &Args, file: Option<&Path>) -> anyhow::Result<()> {
+    let Some(file) = file.or(args.gateway_config.as_deref()) else {
+        bail!("no file to check: name one, or set TOOL_PERMIT_GATEWAY_CONFIG");
+    };
     let (name, text) = if file == Path::new("-") {
         let text = std::io::read_to_string(std::io::stdin());
         (
@@ -201,7 +229,10 @@ fn check_config(args: &Args, file: &Path) -> anyhow::Result<()> {
     for problem in &problems {
         println!("- {problem}");
     }
-    println!("Compare `mcp.policies` with deploy/agentgateway/config.yaml.");
+    println!(
+        "Compare `mcp.policies` with deploy/agentgateway/config.yaml. A tool-permit that \
+         watches this file refuses every message."
+    );
     bail!("the gateway config fails the check")
 }
 

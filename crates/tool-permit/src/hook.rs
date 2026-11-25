@@ -16,6 +16,7 @@ use tonic::{Request, Response};
 use tracing::warn;
 
 use crate::gate::Gate;
+use crate::gateway_config::{self, Watch};
 use crate::policy::{HOOK_METHODS, Outcome, Policy};
 use crate::proto::authorization_error::Code;
 use crate::proto::ext_mcp_server::{ExtMcp, ExtMcpServer};
@@ -48,6 +49,7 @@ pub struct Hook {
     queue: Queue,
     policy: Arc<Policy>,
     questions: Questions,
+    gateway_config: Option<Watch>,
 }
 
 impl Hook {
@@ -56,7 +58,16 @@ impl Hook {
             queue,
             policy,
             questions: Questions::new(),
+            gateway_config: None,
         }
+    }
+
+    /// Makes the hook refuse every call while the gateway config fails its
+    /// check. With the gate block missing, the hook is the only part of
+    /// tool-permit that still gets anything.
+    pub fn with_gateway_config(mut self, gateway_config: Option<Watch>) -> Self {
+        self.gateway_config = gateway_config;
+        self
     }
 
     /// The tool servers' questions that this hook has seen. The gate uses them
@@ -85,13 +96,17 @@ impl Hook {
 
 /// Serves the hook and the gate on `listener`. agentgateway calls both on the
 /// one address. Returns only on a transport error.
+///
+/// With `gateway_config`, both refuse everything while that file fails its
+/// check (see [`crate::gateway_config`]).
 pub async fn serve(
     listener: TcpListener,
     queue: Queue,
     policy: Arc<Policy>,
+    gateway_config: Option<Watch>,
 ) -> Result<(), tonic::transport::Error> {
-    let hook = Hook::new(queue.clone(), policy.clone());
-    let gate = Gate::new(queue, policy, hook.questions());
+    let hook = Hook::new(queue.clone(), policy.clone()).with_gateway_config(gateway_config.clone());
+    let gate = Gate::new(queue, policy, hook.questions()).with_gateway_config(gateway_config);
     tonic::transport::Server::builder()
         .add_service(ExtMcpServer::new(hook))
         .add_service(gate.into_service())
@@ -106,6 +121,10 @@ impl ExtMcp for Hook {
         request: Request<McpRequest>,
     ) -> Result<Response<McpRequestResult>, tonic::Status> {
         let request = request.into_inner();
+        if gateway_config::fails(self.gateway_config.as_ref()) {
+            let reason = gateway_config::refused();
+            return Ok(Response::new(refuse(Code::PermissionDenied, reason)));
+        }
         let call = match parse_call(&request) {
             Ok(mut call) => {
                 // Best effort: it never changes the decision.
@@ -460,6 +479,34 @@ mod tests {
 
     fn is_pass(result: &McpRequestResult) -> bool {
         matches!(result.result, Some(mcp_request_result::Result::Pass(_)))
+    }
+
+    #[tokio::test]
+    async fn the_hook_refuses_every_call_while_the_gateway_config_fails_its_check() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.yaml");
+        let watch = Watch::new(&path, HOUR);
+        let hook = Hook::new(Queue::new(HOUR), Arc::new(Policy::built_in()))
+            .with_gateway_config(Some(watch));
+
+        // A config without the gate block: only the hook still gets calls.
+        let mut config: Value = serde_yaml_ng::from_str(gateway_config::SHIPPED).unwrap();
+        let policies = config["mcp"]["policies"].as_object_mut().unwrap();
+        policies.remove("extAuthz");
+        std::fs::write(&path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
+
+        let result = check(&hook, send_email()).await.unwrap().into_inner();
+        let (code, reason) = refusal(result);
+        assert_eq!(code, Code::PermissionDenied);
+        assert_eq!(reason, gateway_config::refused());
+        // No card, and nothing in the history.
+        assert!(hook.queue.recent(10).is_empty());
+
+        // The owner repairs the file, and the hook holds calls again.
+        std::fs::write(&path, gateway_config::SHIPPED).unwrap();
+        let (task, id) = hold(&hook, send_email()).await;
+        hook.queue.decide(id, Decision::Approve).unwrap();
+        assert!(is_pass(&task.await.unwrap()));
     }
 
     #[tokio::test]

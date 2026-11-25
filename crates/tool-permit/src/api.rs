@@ -29,6 +29,7 @@ use tokio_stream::{Stream, StreamExt};
 use tracing::{error, info, warn};
 
 use crate::auth::{CODE_LIFETIME, OwnerToken, SESSION_COOKIE, SignInCodes, find_cookie};
+use crate::gateway_config::Watch;
 use crate::push::{self, Message, Push};
 use crate::queue::{Action, DecideError, Decision, Event, Extra, Queue, Request, RequestId};
 use crate::store::{Store, Subscription};
@@ -52,14 +53,23 @@ struct App {
     owner: Arc<OwnerToken>,
     codes: Arc<SignInCodes>,
     sign_in_slots: Arc<tokio::sync::Semaphore>,
+    gateway_config: Option<Watch>,
 }
 
-/// The routes of the API and the web app.
-pub fn router(queue: Queue, store: Store, push: Push, owner: OwnerToken) -> Router {
+/// The routes of the API and the web app. With `gateway_config`, the app can
+/// show what is wrong with that file.
+pub fn router(
+    queue: Queue,
+    store: Store,
+    push: Push,
+    owner: OwnerToken,
+    gateway_config: Option<Watch>,
+) -> Router {
     let app = App {
         queue,
         store,
         push,
+        gateway_config,
         owner: Arc::new(owner),
         codes: Arc::new(SignInCodes::new(CODE_LIFETIME)),
         sign_in_slots: Arc::new(tokio::sync::Semaphore::new(SIGN_IN_SLOTS)),
@@ -78,6 +88,7 @@ pub fn router(queue: Queue, store: Store, push: Push, owner: OwnerToken) -> Rout
             post(subscribe).delete(unsubscribe),
         )
         .route("/api/push/test", post(push_test))
+        .route("/api/gateway-config", get(gateway_config_status))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_owner));
     Router::new()
         .route("/api/health", get(|| async { "ok" }))
@@ -154,6 +165,27 @@ async fn create_sign_in_code(
         code,
         expires_in_seconds: CODE_LIFETIME.as_secs(),
     }))
+}
+
+#[derive(Serialize)]
+struct GatewayConfigStatus {
+    /// Whether tool-permit watches the gateway config of this deployment.
+    checked: bool,
+    /// What is wrong with the file now. While this is not empty, tool-permit
+    /// refuses every message.
+    problems: Arc<[String]>,
+}
+
+/// Says whether the gateway config passes its check (see
+/// [`crate::gateway_config`]).
+async fn gateway_config_status(State(app): State<App>) -> Json<GatewayConfigStatus> {
+    Json(GatewayConfigStatus {
+        checked: app.gateway_config.is_some(),
+        problems: match &app.gateway_config {
+            Some(watch) => watch.problems(),
+            None => Arc::new([]),
+        },
+    })
 }
 
 /// Lets the web app check whether it is signed in.

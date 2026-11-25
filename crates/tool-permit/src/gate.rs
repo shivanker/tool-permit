@@ -59,6 +59,7 @@ use serde_json::{Map, Number, Value, json};
 use tonic::{Request, Response};
 use tracing::warn;
 
+use crate::gateway_config::{self, Watch};
 use crate::hook::{DO_NOT_RETRY, denied_by_rule_message, not_approved_message, over_limit_message};
 use crate::policy::{HOOK_METHODS, Outcome, Policy, Verdict, key};
 use crate::proto::envoy::service::auth::v3::authorization_server::{
@@ -189,6 +190,7 @@ pub struct Gate {
     queue: Queue,
     policy: Arc<Policy>,
     questions: Questions,
+    gateway_config: Option<Watch>,
 }
 
 impl Gate {
@@ -197,7 +199,16 @@ impl Gate {
             queue,
             policy,
             questions,
+            gateway_config: None,
         }
+    }
+
+    /// Makes the gate refuse every message while the gateway config fails
+    /// its check. The gate lets through the calls that the hook holds, so it
+    /// must know that the gateway sends them to the hook.
+    pub fn with_gateway_config(mut self, gateway_config: Option<Watch>) -> Self {
+        self.gateway_config = gateway_config;
+        self
     }
 
     /// The gRPC service, to add to a tonic server.
@@ -300,6 +311,10 @@ impl Authorization for Gate {
     ) -> Result<Response<CheckResponse>, tonic::Status> {
         // Never log the request: it holds the agent's API key.
         let reply = match read(request.into_inner()) {
+            Ok(incoming) if gateway_config::fails(self.gateway_config.as_ref()) => Reply::Deny {
+                id: incoming.id,
+                message: gateway_config::refused(),
+            },
             Ok(incoming) => self.decide(incoming).await,
             Err(refusal) => {
                 warn!(reason = %refusal.reason, "refused a message that tool-permit cannot read");
@@ -1261,6 +1276,57 @@ mod tests {
         let recorded = gate.queue.recent(1).remove(0);
         assert!(matches!(recorded.status, Status::Denied { .. }));
         assert_eq!(recorded.call.question.as_deref(), Some(QUESTIONS));
+    }
+
+    // ---- The gateway config -------------------------------------------------
+
+    #[tokio::test]
+    async fn the_gate_refuses_everything_while_the_gateway_config_fails_its_check() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.yaml");
+        let watch = Watch::new(&path, HOUR);
+        let gate = gate_with("").with_gateway_config(Some(watch));
+        // A message that the gate allows, and one that it leaves to the hook.
+        let ping = request("ping", "{}");
+        let call = request("tools/call", r#"{"name":"send_email","arguments":{}}"#);
+
+        // A config without the hook block: the hook would not hold the call.
+        let mut config: Value = serde_yaml_ng::from_str(gateway_config::SHIPPED).unwrap();
+        let policies = config["mcp"]["policies"].as_object_mut().unwrap();
+        policies.remove("mcpGuardrails");
+        let without_hook = serde_yaml_ng::to_string(&config).unwrap();
+
+        for broken in [None, Some(without_hook.as_str()), Some("not: a config")] {
+            match broken {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => assert!(!path.exists()),
+            }
+            for body in [&ping, &call] {
+                let response = run(&gate, post(body)).await;
+                assert_refused(&response, "fails its check");
+                // The answer has the id of the message, and no detail.
+                let (_, body) = refusal(&response);
+                assert_eq!(body["id"], 7);
+                assert_eq!(body["error"]["message"], gateway_config::refused());
+            }
+        }
+        // Nothing is recorded: no card, and no history to fill.
+        assert!(gate.queue.recent(10).is_empty());
+
+        // The owner repairs the file. No restart is needed.
+        std::fs::write(&path, gateway_config::SHIPPED).unwrap();
+        assert!(is_ok(&run(&gate, post(&ping)).await));
+        assert!(is_ok(&run(&gate, post(&call)).await));
+
+        // And breaks it again.
+        std::fs::write(&path, without_hook).unwrap();
+        assert_refused(&run(&gate, post(&call)).await, "fails its check");
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_does_not_watch_the_gateway_config_does_not_check_it() {
+        let gate = gate_with("").with_gateway_config(None);
+        assert!(is_ok(&run(&gate, post(&request("ping", "{}"))).await));
     }
 
     // ---- Extras -------------------------------------------------------------

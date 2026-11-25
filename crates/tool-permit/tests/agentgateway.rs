@@ -39,6 +39,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tool_permit::gateway_config::Watch;
 use tool_permit::hook;
 use tool_permit::policy::Policy;
 use tool_permit::queue::{
@@ -259,6 +260,12 @@ struct Setup {
     /// `Harness::second`. With two, agentgateway puts the target name in
     /// front of each tool name.
     second_target: bool,
+    /// Whether the gateway config has the hook block (`mcpGuardrails`), as
+    /// the shipped config does.
+    hook_block: bool,
+    /// Whether tool-permit watches the gateway config, and refuses
+    /// everything while the file fails its check.
+    watch_gateway_config: bool,
 }
 
 impl Default for Setup {
@@ -270,6 +277,8 @@ impl Default for Setup {
             tool_permit_up: true,
             rate_limit: "",
             second_target: false,
+            hook_block: true,
+            watch_gateway_config: false,
         }
     }
 }
@@ -318,7 +327,10 @@ impl Harness {
         let hook_port = hook_listener.local_addr().unwrap().port();
         if setup.tool_permit_up {
             let policy = Arc::new(Policy::parse(setup.policy).unwrap());
-            tokio::spawn(hook::serve(hook_listener, queue.clone(), policy));
+            let watch = setup
+                .watch_gateway_config
+                .then(|| Watch::new(gateway_config_path(test), setup.max_wait));
+            tokio::spawn(hook::serve(hook_listener, queue.clone(), policy, watch));
         } else {
             drop(hook_listener); // Nothing listens on the port now.
         }
@@ -336,6 +348,7 @@ impl Harness {
             upstream_port,
             setup.rate_limit,
             &more_targets,
+            setup.hook_block,
         )
         .await;
         Self {
@@ -427,6 +440,11 @@ impl Harness {
     }
 }
 
+/// Where `start_gateway` writes the gateway config of a test.
+fn gateway_config_path(test: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("agentgateway-{test}.yaml"))
+}
+
 /// Starts an agentgateway process with the test config. Returns it and the
 /// port of its MCP listener.
 async fn start_gateway(
@@ -435,16 +453,24 @@ async fn start_gateway(
     upstream_port: u16,
     rate_limit: &str,
     more_targets: &str,
+    hook_block: bool,
 ) -> (Child, u16) {
     let gateway_port = free_port();
-    let config = include_str!("fixtures/agentgateway.yaml")
+    let mut config = include_str!("fixtures/agentgateway.yaml")
         .replace("{GATEWAY_PORT}", &gateway_port.to_string())
         .replace("{HOOK_PORT}", &hook_port.to_string())
         .replace("{UPSTREAM_PORT}", &upstream_port.to_string())
         .replace("    # {RATE_LIMIT}", rate_limit)
         .replace("# {MORE_TARGETS}", more_targets);
+    if !hook_block {
+        // As a hand edit of a deployment could lose it: the block is gone,
+        // and the rest of the file is as before.
+        let start = config.find("    mcpGuardrails:\n").unwrap();
+        let end = config.find("  targets:\n").unwrap();
+        config.replace_range(start..end, "");
+    }
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let config_path = dir.join(format!("agentgateway-{test}.yaml"));
+    let config_path = gateway_config_path(test);
     std::fs::write(&config_path, config).unwrap();
     let log = std::fs::File::create(dir.join(format!("agentgateway-{test}.log"))).unwrap();
 
@@ -1366,7 +1392,7 @@ async fn when_tool_permit_stops_nothing_more_reaches_the_tool_server() {
         .expect("cannot start tool-permit");
     wait_for_port(hook_port).await;
     let (_gateway, gateway_port) =
-        start_gateway("gate-stops", hook_port, upstream_port, "", "").await;
+        start_gateway("gate-stops", hook_port, upstream_port, "", "", true).await;
 
     let mut agent = Raw::new(
         &format!("http://127.0.0.1:{gateway_port}/mcp"),
@@ -2061,4 +2087,89 @@ async fn the_gate_check_in_the_deploy_guide_makes_a_card() {
     let (status, body) = answered(check).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(error_message(&body).contains("gate check"), "{body}");
+}
+
+/// A rate limit that no test reaches. The config check wants the block.
+const WIDE_RATE_LIMIT: &str = "    localRateLimit:
+    - maxTokens: 10000
+      tokensPerFill: 10000
+      fillInterval: 1s
+      key: apiKey.agent";
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn without_the_hook_block_a_tool_call_runs_unless_tool_permit_watches_the_config() {
+    let call = rpc(
+        2,
+        "tools/call",
+        json!({"name": "send_email", "arguments": {}}),
+    )
+    .to_string();
+    let saw_a_call = |recorder: &Recorder| {
+        let seen = recorder.all();
+        seen.iter()
+            .any(|s| s.body.as_ref().is_some_and(|b| b["method"] == "tools/call"))
+    };
+
+    // The gap: a gateway config that lost the hook block. The gate leaves
+    // tool calls to the hook, so the call runs with no card and no record.
+    let setup = Setup {
+        backend: Backend::Recorder,
+        hook_block: false,
+        ..Setup::default()
+    };
+    let h = Harness::start_with("no-hook", setup).await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let (status, body) = agent.post(call.clone(), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(saw_a_call(&h.recorder));
+    assert!(h.queue.recent(10).is_empty());
+
+    // The same config, and tool-permit watches it: the gate refuses
+    // everything, so nothing reaches the tool server.
+    let setup = Setup {
+        backend: Backend::Recorder,
+        hook_block: false,
+        rate_limit: WIDE_RATE_LIMIT,
+        watch_gateway_config: true,
+        ..Setup::default()
+    };
+    let h = Harness::start_with("no-hook-watched", setup).await;
+    let agent = h.raw(INBOX_TRIAGE_KEY);
+    let initialize = rpc(1, "initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "raw", "version": "0"}})).to_string();
+    for message in [initialize, call.clone()] {
+        let mut answer = (StatusCode::IM_A_TEAPOT, String::new());
+        // The gateway can need a moment after it opens its port.
+        for _ in 0..40 {
+            answer = agent.post(message.clone(), &[]).await;
+            if answer.0 == StatusCode::FORBIDDEN {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let (status, body) = answer;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(error_message(&body).contains("fails its check"), "{body}");
+    }
+    assert!(h.recorder.all().is_empty(), "{:?}", h.recorder.all());
+    assert!(h.queue.recent(10).is_empty());
+
+    // The whole config, and tool-permit watches it: a call waits as usual.
+    let setup = Setup {
+        backend: Backend::Recorder,
+        rate_limit: WIDE_RATE_LIMIT,
+        watch_gateway_config: true,
+        ..Setup::default()
+    };
+    let mut h = Harness::start_with("hook-watched", setup).await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let held = agent.spawn_post(call, &[]);
+    let request = h.next_pending().await;
+    assert!(!saw_a_call(&h.recorder));
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    let (status, body) = answered(held).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(saw_a_call(&h.recorder));
 }

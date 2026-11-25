@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tool_permit::api;
 use tool_permit::auth::OwnerToken;
+use tool_permit::gateway_config::{self, Watch};
 use tool_permit::push::Push;
 use tool_permit::queue::{
     Action, Call, Correlation, Decision, Event, Extra, Place, Queue, RequestId, Status,
@@ -39,6 +40,16 @@ impl Server {
     /// Starts a server with an existing store, as tool-permit does when it
     /// restarts.
     async fn with_store(store: Store) -> Self {
+        Self::start_with(store, None).await
+    }
+
+    /// Starts a server that watches a gateway config file.
+    async fn with_gateway_config(path: &std::path::Path) -> Self {
+        let watch = Watch::new(path, HOUR);
+        Self::start_with(Store::in_memory().await.unwrap(), Some(watch)).await
+    }
+
+    async fn start_with(store: Store, gateway_config: Option<Watch>) -> Self {
         let queue = store.start_queue(HOUR).await.unwrap();
         let data = tempfile::tempdir().unwrap();
         let contact = "mailto:owner@example.com".to_owned();
@@ -46,7 +57,7 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let owner = OwnerToken::new(TOKEN).unwrap();
-        let router = api::router(queue.clone(), store, push, owner);
+        let router = api::router(queue.clone(), store, push, owner, gateway_config);
         tokio::spawn(api::serve(listener, router));
         Self {
             queue,
@@ -150,6 +161,7 @@ fn owner_routes(id: RequestId) -> Vec<(reqwest::Method, String, Option<Value>)> 
             Some(json!({"endpoint": "https://push.example.com/1"})),
         ),
         (Method::POST, "/api/push/test".into(), Some(json!({}))),
+        (Method::GET, "/api/gateway-config".into(), None),
     ]
 }
 
@@ -226,6 +238,33 @@ async fn every_owner_route_refuses_anyone_else() {
     assert_eq!(with_cookie.status(), StatusCode::NO_CONTENT);
     let with_token = server.get("/api/session").send().await.unwrap();
     assert_eq!(with_token.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn the_api_says_what_is_wrong_with_the_gateway_config() {
+    // A server that watches no file says so.
+    let server = Server::start().await;
+    let status = json(server.get("/api/gateway-config").send().await.unwrap()).await;
+    assert_eq!(status, json!({"checked": false, "problems": []}));
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("config.yaml");
+    std::fs::write(&path, gateway_config::SHIPPED).unwrap();
+    let server = Server::with_gateway_config(&path).await;
+    let status = json(server.get("/api/gateway-config").send().await.unwrap()).await;
+    assert_eq!(status, json!({"checked": true, "problems": []}));
+
+    // An edit loses the hook block. The API follows the file.
+    let without_hook = gateway_config::SHIPPED.replace("mcpGuardrails:", "mcpGuardrailsOff:");
+    std::fs::write(&path, without_hook).unwrap();
+    let status = json(server.get("/api/gateway-config").send().await.unwrap()).await;
+    assert_eq!(
+        status,
+        json!({"checked": true, "problems": [
+            "`mcp.policies.mcpGuardrails` is missing",
+            "`mcp.policies.mcpGuardrailsOff` is not in the shipped config",
+        ]})
+    );
 }
 
 #[tokio::test]
