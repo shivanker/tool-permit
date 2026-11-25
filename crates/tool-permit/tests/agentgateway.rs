@@ -2246,3 +2246,46 @@ async fn without_the_hook_block_a_tool_call_runs_unless_tool_permit_watches_the_
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(saw_a_call(&h.recorder));
 }
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_flood_of_big_refused_messages_leaves_small_records() {
+    // An unknown request method is refused by a built-in rule, with no card
+    // and no notification. Sixty of them at almost 2 MiB each once took over
+    // 120 MB of memory, because each record kept the whole message. With
+    // short records, the same flood adds about 1 MB.
+    let h = Harness::start_recording("refused-flood", "").await;
+    let mut agent = h.raw(INBOX_TRIAGE_KEY);
+    agent.handshake().await;
+    let before = h.recorder.total();
+    let padding = "a".repeat(2 * 1024 * 1024 - 1024);
+    let body = rpc(2, "no/such-method", json!({"padding": padding})).to_string();
+    for _ in 0..60 {
+        let (status, answer) = agent.post(body.clone(), &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    }
+
+    let recorded = h.queue.recent(1000);
+    assert_eq!(recorded.len(), 60);
+    let mut total = 0;
+    for request in &recorded {
+        let Action::Message {
+            params,
+            params_size,
+            ..
+        } = &request.call.action
+        else {
+            panic!("expected a message, got {:?}", request.call.action);
+        };
+        // The record has the start of the params, and says how big they were.
+        assert!(params.as_ref().unwrap().starts_with(r#"{"padding":"aaaa"#));
+        assert!(params_size.unwrap() > 2_000_000, "{params_size:?}");
+        total += serde_json::to_string(&request.call.action).unwrap().len();
+    }
+    assert!(total < 60 * 16 * 1024, "{total} bytes for 60 refusals");
+    assert_eq!(
+        h.recorder.total(),
+        before,
+        "a refused message reached the tool server"
+    );
+}
