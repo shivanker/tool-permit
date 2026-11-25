@@ -222,8 +222,10 @@ Then add the hash under `keys:` in `agentgateway/config.yaml`:
 ```yaml
       - keyHash: sha256:<the hash>
         metadata:
-          agent: research-box-codex
+          agent: "research-box-codex"
 ```
+
+Keep the quotes around the name. Without them, YAML reads a name such as `123` or `true` as a number or a boolean, and the card then says "unknown agent".
 
 To remove an agent, delete its entry. If a change does not take effect, run `docker compose restart agentgateway`. Then connect the agent on its machine, as in step 6. For a new agent machine, also do step 7 for it.
 
