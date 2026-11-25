@@ -34,8 +34,9 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ServiceError, ServiceExt};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpListener;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -2375,4 +2376,215 @@ async fn a_repaired_config_lets_no_call_through_before_the_gateway_has_loaded_it
     let (status, body) = answered(held).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(saw_a_call(&h.recorder));
+}
+
+// ---- The stdio bridge ----------------------------------------------------------
+
+/// The stdio bridge (`scripts/stdio-bridge.py`) as an agent starts it: a child
+/// process that speaks MCP over its standard input and output.
+struct Bridge {
+    _child: Child,
+    /// `None` after the agent closed the input.
+    stdin: Option<ChildStdin>,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl Bridge {
+    /// Starts the bridge with an API key, and does the MCP handshake.
+    async fn start(h: &Harness, key: &str) -> Self {
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/stdio-bridge.py");
+        let mut child = Command::new("python3")
+            .arg(script)
+            .arg(&h.mcp_url)
+            .env("TOOL_PERMIT_KEY", key)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cannot start python3");
+        let stdin = child.stdin.take();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut bridge = Self {
+            _child: child,
+            stdin,
+            lines,
+        };
+        let params = json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "bridged", "version": "0"},
+        });
+        // The gateway can need a moment after it opens its port.
+        let mut answer = Value::Null;
+        for attempt in 0..40 {
+            bridge
+                .send(&rpc(1000 + attempt, "initialize", params.clone()))
+                .await;
+            answer = bridge.next().await;
+            if answer.get("result").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            answer.get("result").is_some(),
+            "the handshake failed: {answer}"
+        );
+        let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        bridge.send(&initialized).await;
+        bridge
+    }
+
+    /// Sends one message, as the agent does: one line of JSON.
+    async fn send(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().expect("the input is closed");
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    /// Waits for the next message from the bridge.
+    async fn next(&mut self) -> Value {
+        let line = timeout(SOON, self.lines.next_line())
+            .await
+            .expect("the bridge sent no message")
+            .unwrap()
+            .expect("the bridge closed its output");
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line}"))
+    }
+
+    /// Closes the input, as an agent does when it stops its MCP server.
+    fn close_input(&mut self) {
+        self.stdin = None;
+    }
+}
+
+fn call_message(id: u64, name: &str, arguments: Value) -> Value {
+    rpc(
+        id,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    )
+}
+
+/// Waits until tool-permit marks the request abandoned.
+async fn abandoned(h: &mut Harness, id: RequestId) {
+    timeout(SOON, async {
+        while h.queue.get(id).unwrap().status == Status::Pending {
+            h.events.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("the request is still pending");
+    assert_eq!(h.queue.get(id).unwrap().status, Status::Abandoned);
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_call_through_the_stdio_bridge_waits_and_returns_its_result() {
+    let mut h = Harness::start("bridge-approve", HOUR).await;
+    let mut agent = Bridge::start(&h, INBOX_TRIAGE_KEY).await;
+
+    // A message that needs no approval passes at once.
+    agent.send(&rpc(2, "tools/list", json!({}))).await;
+    let list = agent.next().await;
+    assert_eq!(list["id"], 2, "{list}");
+    assert!(list["result"]["tools"].is_array(), "{list}");
+
+    agent
+        .send(&call_message(3, "send_email", send_email_args()))
+        .await;
+    let request = h.next_pending().await;
+    assert_eq!(request.call.agent.as_deref(), Some("inbox-triage"));
+    assert!(h.executed().is_empty(), "the tool ran before approval");
+
+    h.queue.decide(request.id, Decision::Approve).unwrap();
+    let answer = agent.next().await;
+    assert_eq!(answer["id"], 3, "{answer}");
+    assert!(
+        answer["result"]["content"].to_string().contains("Sent"),
+        "{answer}"
+    );
+    assert_eq!(h.executed(), ["send_email"]);
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn the_stdio_bridge_hands_each_refusal_to_the_agent() {
+    let mut h = Harness::start("bridge-deny", HOUR).await;
+    let mut agent = Bridge::start(&h, INBOX_TRIAGE_KEY).await;
+
+    // The owner denies a held call.
+    agent
+        .send(&call_message(3, "delete_email", json!({"id": "101"})))
+        .await;
+    let request = h.next_pending().await;
+    let deny = Decision::Deny {
+        reason: "agents may never delete email".into(),
+    };
+    h.queue.decide(request.id, deny).unwrap();
+    let answer = agent.next().await;
+    assert_eq!(answer["id"], 3, "{answer}");
+    let message = answer.to_string();
+    assert!(
+        message.contains("Denied by the owner: agents may never delete email"),
+        "{message}"
+    );
+
+    // A rule refuses a message at once: the gateway answers with status 403.
+    let again = json!({
+        "protocolVersion": "2025-11-25",
+        "capabilities": {},
+        "clientInfo": {"name": "other", "version": "9"},
+    });
+    agent.send(&rpc(4, "initialize", again)).await;
+    let answer = agent.next().await;
+    assert_eq!(answer["id"], 4, "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("repeat-initialize"), "{answer}");
+    assert!(h.executed().is_empty(), "a refused tool ran");
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_call_that_the_agent_cancels_through_the_stdio_bridge_is_abandoned() {
+    let mut h = Harness::start("bridge-cancel", HOUR).await;
+    let mut agent = Bridge::start(&h, INBOX_TRIAGE_KEY).await;
+
+    agent
+        .send(&call_message(3, "send_email", send_email_args()))
+        .await;
+    let request = h.next_pending().await;
+    let cancelled = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": 3, "reason": "the agent stopped waiting"},
+    });
+    agent.send(&cancelled).await;
+
+    abandoned(&mut h, request.id).await;
+    assert!(h.executed().is_empty(), "the abandoned tool ran");
+    // The bridge still works, and it sent no answer for the cancelled call.
+    agent.send(&rpc(4, "tools/list", json!({}))).await;
+    let list = agent.next().await;
+    assert_eq!(list["id"], 4, "{list}");
+}
+
+#[tokio::test]
+#[ignore = "needs agentgateway: run scripts/fetch-agentgateway.sh"]
+async fn a_call_is_abandoned_when_the_agent_stops_the_stdio_bridge() {
+    let mut h = Harness::start("bridge-stop", HOUR).await;
+    let mut agent = Bridge::start(&h, INBOX_TRIAGE_KEY).await;
+
+    agent
+        .send(&call_message(3, "send_email", send_email_args()))
+        .await;
+    let request = h.next_pending().await;
+    agent.close_input();
+
+    abandoned(&mut h, request.id).await;
+    assert!(h.executed().is_empty(), "the abandoned tool ran");
 }

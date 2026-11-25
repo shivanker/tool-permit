@@ -28,7 +28,7 @@ Instructions for coding agents (Claude Code, Codex) that work in this repo.
 - `docs/architecture.md`: the design.
 - `docs/deploy.md`: how to deploy on a new machine. Keep it current when a change affects setup.
 - `docs/trust.md`: what tool-permit guarantees, the test behind each guarantee, and the limits left as they are. Keep it current when a guarantee, a known list or a limit changes.
-- `scripts/`: development and deployment scripts (`new-deployment.sh` creates a deployment on the gateway host; `connect-agent.sh` connects an agent on the agent machine).
+- `scripts/`: development and deployment scripts (`new-deployment.sh` creates a deployment on the gateway host; `connect-agent.sh` connects an agent on the agent machine; `stdio-bridge.py` connects an agent whose HTTP client stops waiting before the owner decides, and `tests/agentgateway.rs` tests it).
 
 ## Setup
 
@@ -37,7 +37,7 @@ To build and test, you need:
 - Rust, the stable toolchain with clippy and rustfmt (`rustup component add clippy rustfmt`). CI uses the latest stable; the Dockerfile uses 1.98. No system protoc is needed.
 - Node.js 24, with npm.
 - Docker, with Docker Compose 2.17 or later, for `scripts/e2e.sh`.
-- curl (for `scripts/fetch-agentgateway.sh`) and python3 (for `scripts/e2e.sh`).
+- curl (for `scripts/fetch-agentgateway.sh`) and python3 (for `scripts/e2e.sh` and for the tests of `scripts/stdio-bridge.py`).
 
 To deploy, follow `docs/deploy.md`.
 
