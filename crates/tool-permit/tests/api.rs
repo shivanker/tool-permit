@@ -325,6 +325,47 @@ async fn wrong_sign_ins_cannot_run_in_parallel() {
 }
 
 #[tokio::test]
+async fn wrong_guesses_do_not_lock_the_owner_out() {
+    let server = Server::start().await;
+    let response = server.post("/api/sign-in-codes", json!({})).send().await;
+    let code = json(response.unwrap()).await["code"].take();
+    let login = |token: &str| {
+        server
+            .http
+            .post(server.url("/api/login"))
+            .json(&json!({ "token": token }))
+    };
+
+    // More wrong guesses than there are slots. A guess that gets a slot is
+    // answered after a second, so the first answer is a refusal, and it
+    // means that guesses hold all the slots.
+    let mut guesses = tokio::task::JoinSet::new();
+    for _ in 0..=api::SIGN_IN_SLOTS {
+        let guess = login("ABCD-EFGH");
+        guesses.spawn(async move { guess.send().await.unwrap().status() });
+    }
+    let first = timeout(SOON, guesses.join_next()).await.unwrap().unwrap();
+    assert_eq!(first.unwrap(), StatusCode::TOO_MANY_REQUESTS);
+
+    // The right code gets no check now, but the owner token does.
+    let code = code.as_str().unwrap();
+    let by_code = login(code).send().await.unwrap();
+    assert_eq!(by_code.status(), StatusCode::TOO_MANY_REQUESTS);
+    let owner = login(TOKEN).send().await.unwrap();
+    assert_eq!(owner.status(), StatusCode::NO_CONTENT);
+    let cookie = owner.headers()[SET_COOKIE].to_str().unwrap();
+    assert!(cookie.starts_with("tool_permit_session="), "{cookie}");
+    // The slots were still full after both.
+    let last = login("ABCD-EFGH").send().await.unwrap();
+    assert_eq!(last.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // The refusal did not use up the code.
+    timeout(SOON, guesses.join_all()).await.unwrap();
+    let by_code = login(code).send().await.unwrap();
+    assert_eq!(by_code.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn signing_in_sets_a_session_cookie() {
     let server = Server::start().await;
     let login = |token: &str| {

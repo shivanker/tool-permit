@@ -75,8 +75,8 @@ const CODE_LEN: usize = 8;
 
 /// One-time codes to sign in on another device, such as a phone, without
 /// typing the owner token. A code works once, and only for a short time.
-/// The API checks only a few sign-ins a second, from everyone together (see
-/// `api::SIGN_IN_SLOTS`), so guessing a code is not practical.
+/// The API checks only a few wrong codes a second, from everyone together
+/// (see `api::SIGN_IN_SLOTS`), so guessing a code is not practical.
 pub struct SignInCodes {
     lifetime: Duration,
     /// Each code, without the dash, and when it expires.

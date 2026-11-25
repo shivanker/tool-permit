@@ -37,9 +37,10 @@ use crate::web;
 
 /// How long a session cookie lasts.
 const SESSION_MAX_AGE: Duration = Duration::from_secs(365 * 24 * 3600);
-/// How many sign-ins tool-permit checks at the same time. A wrong guess
+/// How many sign-in codes tool-permit checks at the same time. A wrong guess
 /// keeps its place for a second, so this also caps wrong guesses at about
-/// this many a second, from everyone together.
+/// this many a second, from everyone together. The owner token does not need
+/// a place.
 pub const SIGN_IN_SLOTS: usize = 4;
 /// The default number of requests in a list.
 const DEFAULT_LIMIT: usize = 100;
@@ -114,23 +115,27 @@ struct Login {
 }
 
 async fn login(State(app): State<App>, Json(login): Json<Login>) -> Response {
-    // A slot first, before the check: a guess that has to wait for its
-    // answer cannot run in parallel with many others.
-    let Ok(_slot) = app.sign_in_slots.clone().try_acquire_owned() else {
-        warn!("a sign-in was refused: too many at the same time");
-        let message = "Too many sign-ins at the same time. Try again in a few seconds.";
-        return ApiError::new(StatusCode::TOO_MANY_REQUESTS, message).into_response();
-    };
+    // The owner token is checked first, with no limit: it is long and random,
+    // so it needs none, and wrong guesses must not lock the owner out.
     let how = if app.owner.matches_token(&login.token) {
         "the owner token"
-    } else if app.codes.redeem(&login.token) {
-        "a sign-in code"
     } else {
-        warn!("a sign-in used a wrong token or code");
-        // Slow down guessing. A wrong guess keeps its slot for a second.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let message = "Wrong token or code.";
-        return ApiError::new(StatusCode::UNAUTHORIZED, message).into_response();
+        // A sign-in code is short. A slot first, before the check: a guess
+        // that has to wait for its answer cannot run in parallel with many
+        // others.
+        let Ok(_slot) = app.sign_in_slots.clone().try_acquire_owned() else {
+            warn!("a sign-in was refused: too many at the same time");
+            let message = "Too many sign-ins at the same time. Try again in a few seconds.";
+            return ApiError::new(StatusCode::TOO_MANY_REQUESTS, message).into_response();
+        };
+        if !app.codes.redeem(&login.token) {
+            warn!("a sign-in used a wrong token or code");
+            // Slow down guessing. A wrong guess keeps its slot for a second.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let message = "Wrong token or code.";
+            return ApiError::new(StatusCode::UNAUTHORIZED, message).into_response();
+        }
+        "a sign-in code"
     };
     info!("the owner signed in with {how}");
     let cookie = format!(
