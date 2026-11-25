@@ -386,4 +386,22 @@ test('a shortened call names what it asked for, and shows the start of its param
   )
   assert.deepEqual(labels(call('prompts/get', 'summary')).slice(0, 2), ['method', 'prompt'])
   assert.equal(labels(call('resources/read', null)).length, 2)
+
+  // A call with many small arguments is kept as text, and nothing is cut.
+  const params = '{"name":"send_email","arguments":[0,0,0]}'
+  const whole: Action = {
+    kind: 'shortened_call',
+    method: 'tools/call',
+    name: 'send_email',
+    params,
+    params_size: params.length,
+  }
+  assert.deepEqual(
+    fieldsOf(whole).map(({ label, hint, text }) => [label, hint, text]),
+    [
+      ['method', undefined, 'tools/call'],
+      ['tool', undefined, 'send_email'],
+      ['params (raw JSON)', 'a rule refused this, so tool-permit kept it as text', params],
+    ],
+  )
 })

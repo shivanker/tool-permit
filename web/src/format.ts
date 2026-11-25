@@ -182,6 +182,7 @@ function firstOf(kept: string, fullSize: number): string {
 }
 
 const CUT = 'a rule refused this, so tool-permit kept only the start'
+const AS_TEXT = 'a rule refused this, so tool-permit kept it as text'
 
 /** One labelled line on the card. */
 export interface Field {
@@ -283,8 +284,17 @@ function rawFieldsOf(action: Action): Field[] {
       if (action.name !== null) {
         fields.push(plain(action.method === 'prompts/get' ? 'prompt' : 'tool', action.name))
       }
-      const label = `params (${firstOf(action.params, action.params_size)}, raw JSON)`
-      fields.push(plain(label, action.params, CUT))
+      // A call with many small arguments is kept as text, and can be whole.
+      const whole = new TextEncoder().encode(action.params).length >= action.params_size
+      fields.push(
+        whole
+          ? plain('params (raw JSON)', action.params, AS_TEXT)
+          : plain(
+              `params (${firstOf(action.params, action.params_size)}, raw JSON)`,
+              action.params,
+              CUT,
+            ),
+      )
       return fields
     }
     default:

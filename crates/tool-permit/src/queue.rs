@@ -133,14 +133,14 @@ pub enum Action {
         extras_omitted: u64,
     },
     /// A `tools/call`, `resources/read` or `prompts/get` that a rule refused,
-    /// when its params are too big to keep (see `refused.rs`). It has only the
-    /// start of them, as text, so that nothing cut can pass for a real name or
-    /// argument.
+    /// when its params are too big to keep, as text or as a parsed value (see
+    /// `refused.rs`). It has the start of them, as text, so that nothing cut
+    /// can pass for a real name or argument.
     ShortenedCall {
         method: String,
         /// The tool or prompt name, if it is short enough to keep whole.
         name: Option<String>,
-        /// The start of the params as JSON text.
+        /// The start of the params as JSON text, or all of it if it is short.
         params: String,
         /// The size in bytes of the whole of that JSON text.
         params_size: u64,

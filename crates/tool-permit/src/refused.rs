@@ -25,6 +25,9 @@ const KEEP_EXTRA_VALUE: usize = 256;
 /// How much room the unknown entries have together, as JSON. The entries that
 /// do not fit are counted, not kept. Every shortened entry fits by itself.
 const KEEP_EXTRAS: usize = 3 * 1024;
+/// How much memory the parsed arguments of a call may take, for the call to
+/// be kept as it is (see [`weight`]).
+const KEEP_PARSED: usize = 2 * KEEP_CONTENTS;
 /// A longer tool, prompt or server name is left out.
 const MAX_NAME: usize = 256;
 /// A longer session ID is left out.
@@ -156,7 +159,16 @@ fn shorten_hook_call(call: Action) -> Action {
         .filter_map(|(key, value)| Some(format!(r#""{key}":{}"#, value?)))
         .collect();
     let params = format!("{{{}}}", fields.join(","));
-    if params.len() <= KEEP_CONTENTS {
+    // The arguments are kept as a parsed value, which can take much more
+    // memory than its text: `[0,0,0]` is 2 bytes for each number as text,
+    // and 32 bytes or more as a value.
+    let parsed = match &call {
+        Action::CallTool { arguments, .. } | Action::GetPrompt { arguments, .. } => {
+            weight(arguments)
+        }
+        _ => 0,
+    };
+    if params.len() <= KEEP_CONTENTS && parsed <= KEEP_PARSED {
         return call;
     }
     Action::ShortenedCall {
@@ -164,6 +176,22 @@ fn shorten_hook_call(call: Action) -> Action {
         name: name.filter(|name| name.len() <= MAX_NAME).cloned(),
         params_size: size(params.len()),
         params: start(&params, KEEP_CONTENTS),
+    }
+}
+
+/// About how much memory a parsed JSON value takes, in bytes. It is an
+/// estimate from above for the usual cases: a list can have room for twice
+/// its entries, and a mapping keeps each key and some bookkeeping.
+fn weight(value: &Value) -> usize {
+    const NODE: usize = size_of::<Value>();
+    NODE + match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(|item| NODE + weight(item)).sum(),
+        Value::Object(entries) => entries
+            .iter()
+            .map(|(key, value)| 2 * NODE + key.len() + weight(value))
+            .sum(),
     }
 }
 
@@ -455,6 +483,59 @@ mod tests {
             assert!(extra.name.capacity() <= KEEP_EXTRA_NAME);
             assert!(extra.value.capacity() <= KEEP_EXTRA_VALUE);
         }
+    }
+
+    #[test]
+    fn a_call_whose_arguments_take_much_memory_is_shortened_too() {
+        // As text, these arguments are under the limit. As a parsed value,
+        // each `0` takes 32 bytes or more.
+        let zeros = json!(vec![0; 1500]);
+        let nested = json!(vec![json!([]); 1200]);
+        let keys: serde_json::Map<String, Value> =
+            (0..400).map(|n| (format!("k{n}"), json!(0))).collect();
+        for arguments in [zeros, nested, Value::Object(keys)] {
+            let text = arguments.to_string();
+            assert!(text.len() < KEEP_CONTENTS, "{}", text.len());
+            assert!(weight(&arguments) > KEEP_PARSED);
+            let small_text = Action::CallTool {
+                name: "send_email".into(),
+                arguments: arguments.clone(),
+                input_responses: None,
+                request_state: None,
+            };
+            let Action::ShortenedCall {
+                params,
+                params_size,
+                ..
+            } = shorten(call(small_text)).action
+            else {
+                panic!("expected a shortened call");
+            };
+            // Nothing is cut: the params are text now, not a parsed value.
+            assert_eq!(
+                params,
+                format!(r#"{{"name":"send_email","arguments":{text}}}"#)
+            );
+            assert_eq!(params_size, size(params.len()));
+            let prompt = Action::GetPrompt {
+                name: "summary".into(),
+                arguments,
+                input_responses: None,
+                request_state: None,
+            };
+            let kept = shorten(call(prompt)).action;
+            assert!(matches!(kept, Action::ShortenedCall { .. }));
+        }
+
+        // An ordinary call near the text limit stays as it is.
+        let email = Action::CallTool {
+            name: "send_email".into(),
+            arguments: json!({"to": "a@example.com", "subject": "s", "body": "b".repeat(3900)}),
+            input_responses: None,
+            request_state: None,
+        };
+        let whole = call(email);
+        assert_eq!(shorten(whole.clone()), whole);
     }
 
     #[test]
