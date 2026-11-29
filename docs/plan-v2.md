@@ -1,0 +1,170 @@
+# tool-permit v2: plan
+
+Agreed on 2026-11-29, after a two-round review by three models (Claude Fable, GPT Astra, Gemini Neon). The previous version, a Rust service behind agentgateway, is tagged `rust-v1`; its design is in `docs/architecture.md` and its guarantees in `docs/trust.md` at that tag.
+
+## Goal
+
+The owner runs coding agents (Claude Code, Codex, others) on an isolated machine with no permission prompts. He wants those agents to use his personal accounts (Gmail, Calendar, later WhatsApp and similar), including sending. Every such action must be reviewable by him, on his phone, before it runs. The agents must never hold the credentials.
+
+tool-permit v2 is "an open-source Arcade for one person": a hosted gateway that holds the credentials, exposes tools to agents over MCP, and holds chosen calls until the owner approves. Its reason to exist next to similar projects: it needs no always-on machine, it shows exactly what will leave a personal account, and it can still run an approved call after the agent has disconnected.
+
+## Decisions
+
+- Single owner, many agents. No organisations, projects, single sign-on or per-end-user sign-in.
+- The owner's deployment runs on Vercel (Hobby) with Neon Postgres. Others self-host with Docker or follow the same Vercel steps.
+- TypeScript on Node. The web framework is Hono.
+- Security-sensitive code comes from maintained upstream libraries. We write no protocol, OAuth, session or cryptographic-primitive code. Our own code is small glue.
+- The existing Vite React web app in `web/` stays. No Next.js.
+- A token vault is required: an encrypted store in Postgres behind a small interface.
+- One deployment for now. Splitting the part that reads the vault key into its own deployment is a later hardening option, so the code keeps a hard boundary between its modules from the start.
+- A pending call's lifetime is a setting; the default is 20 minutes.
+- Custom tools and arbitrary tool servers are wanted, and come in the last milestone. Ready-made tools come later. Changing or redacting results is parked.
+- Same repo, clean break on `main`.
+
+## First release: one thing done properly
+
+The first release does one job: an agent asks to send an email from the owner's Gmail, and the owner reviews and approves it on his phone.
+
+- Only Google's hosted Workspace MCP endpoints are allowed as tool servers.
+- Only sending by value: `send_message` with explicit To, Cc, Bcc, subject and plain-text body. Calls that use a `draftId`, `replyToMessageId` or `replyThreadId`, and the `reply` and `forward` tools, are refused until cards can show their real content.
+- The Google connection asks for the send-only scope.
+
+## Architecture
+
+One TypeScript server, one static web app, one Postgres database.
+
+- `/mcp`: the MCP endpoint for agents. Tools only; every other method is refused. Built on the official MCP TypeScript SDK v2 with its Hono adapter. Served on its own host name, so browser cookies never travel with agent traffic.
+- `/api/*`: JSON API for the web app. `/api/auth/*`: owner login. `/oauth/callback`: return from a provider's sign-in.
+- Web app: the existing Vite React app as static files, with a strict content security policy.
+- The server is three modules with a hard boundary: submit (agents), decide (owner), execute. Only execute reads the vault key.
+
+**Tables**
+
+- `agents`: name, hash of the agent key, disabled flag.
+- `connections`: name, URL, kind of auth, status, cached tool list with a hash per tool definition.
+- `secrets`: per connection, the encrypted refresh token, access token or client secret (AES-256-GCM from Node's `crypto`; key from an environment variable or file; the connection id bound in as associated data).
+- `grants`: which connections each agent may see.
+- `rules`: agent or `*`, connection or `*`, tool or `*`, action (allow, ask, deny). The most specific rule wins. The default is ask.
+- `calls`: agent, connection, tool, exact arguments, the binding hash, status, decision, times, lease, and the result (encrypted, kept briefly).
+- `push_subscriptions`, plus the login library's own tables.
+
+## Flows
+
+**Listing tools.** Check the agent key. Return the tools of the connections granted to that agent, named `<connection>__<tool>`. Tools whose rule is deny are hidden. For tools that can be held, do not advertise the tool server's output schema. When a tool server changes a tool's definition, record the old and new hash and show the owner.
+
+**Calling a tool.**
+
+1. Check the agent key, find the connection and tool, look up the rule.
+2. Deny: return an error result. Allow: run it now.
+3. Ask: store the call with its exact arguments. The approval is bound to a hash of the connection, the tool, the canonical arguments and the tool definition. Send a push.
+4. Hold the request for at most 45 seconds, polling Postgres with backoff. No pub/sub.
+5. Approved in time: run it and return the result. Denied: return an error.
+6. Otherwise return a receipt: the call was submitted, has not run, and must not be retried, with an id for the built-in `check_call` tool. `check_call` answers only the agent that made the call.
+7. MCP Tasks replaces the receipt later, once a maintained server-side implementation passes the same tests.
+
+**Approving.** Push, open the web app, passkey session. The card shows the agent, the sending account, To, Cc, Bcc, subject, body, and the age of the request. Look-alike and invisible characters are marked, as in `rust-v1`.
+
+**Google's own confirmation.** Our approval comes first, because a call to Google may run at once. If Google then answers with its confirmation form, the form (which carries Google's own readable preview) is shown on the same screen and the owner answers it. The gateway never selects Google's "always allow" choices, and never answers the form by itself.
+
+**Late approval.** If the owner approves after the hold ended, the card says no agent is waiting and offers "Send now". A pending call expires after its lifetime (20 minutes by default), or earlier if Google's challenge expires.
+
+**Running a call.** One transaction claims the row and rechecks: not expired, not cancelled, agent still enabled and granted, rule unchanged, same account and endpoint, same tool-definition hash, same arguments hash. A running row holds a short lease; a crash or an ambiguous answer turns it into `unknown`. Unknown calls are never retried automatically: the owner is told to check Sent, and the agent is told not to retry.
+
+**Connecting Google.** The owner creates his own OAuth client in Google Cloud (marked for use by an AI agent, published as "In production" so sign-ins do not lapse after 7 days, with offline access) and enters its id and secret. The SDK's OAuth client drives the flow; we supply storage and the callback.
+
+## Security model
+
+**Defends against**
+
+- An agent with a valid key, even a prompt-injected one, doing anything the rules do not allow.
+- Credentials reaching an agent.
+- An approval being used for different arguments, a different tool definition, or twice.
+- Failures turning into permission: any error denies. Request bodies are parsed strictly; duplicate keys and unknown fields are refused.
+- An agent flooding the owner: per-agent caps on pending calls, bytes and request rate, enforced in Postgres.
+
+**Trusts**
+
+- The host (Vercel and Neon, or the Docker machine), which can read the tokens.
+- Google's servers, with the Google token only. A token is bound to its connection's origin and never sent elsewhere, including across redirects.
+- The owner's phone and passkey. The owner login is the most valuable target: whoever passes it can create agent keys and approve calls.
+- The npm dependencies: pinned, install scripts reviewed, advisories tracked.
+
+**Owner login.** Better Auth 1.7.16 or later, passkeys only. Everything else is off: no passwords, no email links, no social sign-in, no open sign-up. Fixed origin, user verification required, a backup passkey, enrolment closed after the first setup. Tests check origin and user-verification enforcement on every upgrade.
+
+**Known gaps**
+
+- Approved reads put private data on the agent machine.
+- History holds personal data in the database: bodies are encrypted and kept briefly; the decision record is kept.
+- One process serves the public endpoints and reads the vault key.
+- Other routes on the agent machine (for example a Google connector on the agent's own account) bypass the gateway.
+- WhatsApp needs an always-on bridge on another host, and unofficial clients risk a ban.
+
+## Reads
+
+Every read of personal data asks by default. The owner can set an allow rule for a specific tool. There are no time-limited grants in the first release, for reads or sends: a short grant lets an agent run a different query once the owner looks away.
+
+## Hosting
+
+- **Vercel:** one project, the server as one function, the web app in `public/`, Neon through the Vercel Marketplace, a daily job for pruning.
+- **Docker:** one Node image plus Postgres in Compose. The same code and the same tests.
+- **Free-tier limits:** nothing polls the database around the clock; holds are 45 seconds; exceeding a Hobby limit can pause the deployment, which refuses every call.
+
+## Libraries
+
+- MCP in both directions and OAuth to tool servers: `@modelcontextprotocol/server`, `@modelcontextprotocol/client` and `@modelcontextprotocol/hono` (v2).
+- Web framework: Hono, with `@hono/node-server` in Docker.
+- Owner login: Better Auth with the passkey plugin only.
+- Encryption: Node's built-in `crypto`.
+- Database: `pg` or Neon's serverless driver, with plain SQL migrations.
+- Push: the `web-push` library. Input validation: Zod.
+
+## Milestones
+
+- **M0, proof.** On Vercel Hobby and Neon, one send from a throwaway Gmail account through real Claude Code and real Codex. Exercise approve, deny, agent disconnect, late approval, Google's confirmation form, and collecting the result with `check_call`. Measure cold start and polling cost.
+- **M1, safe Gmail sending.** The encrypted vault and token refresh, send by value only, the locked-down passkey login, readable mail cards, push, the claim and recovery logic, expiry, limits, strict parsing, Docker Compose, the Vercel and Google setup guides, and a test for each guarantee carried over from `docs/trust.md`. After M1 the owner connects his real account for sending.
+- **M2, reads and Calendar.** Gmail reads and Calendar tools with purpose-built cards, history encryption and pruning, the new trust document.
+- **M3, expansion.** Any remote MCP server by URL (with a guard against private addresses), the custom-tool template, previews for replies, forwards and drafts, the optional deployment split, MCP Tasks.
+
+**Later:** tools from an OpenAPI file, a passkey confirmation on each approval, result redaction, a 1Password store, a WhatsApp bridge.
+
+## To verify in M0
+
+- That Claude Code and Codex follow the receipt and `check_call` pattern without retrying or giving up.
+- The exact shape of Google's confirmation form for `send_message`, and how long its challenge stays valid.
+- That the SDK's OAuth client works with a pre-registered Google client and offline access.
+- How one Vercel project routes static files next to the server, and two host names to one deployment.
+
+## What only the owner can do
+
+- Create the Google Cloud project and OAuth client, and provide a throwaway Google account for M0.
+- Enrol his passkey and allow notifications on his phone.
+- Confirm before anything holds his real credentials.
+- Change anything on the host that runs the `rust-v1` deployment. Agents never touch that host.
+
+## How the work is run
+
+- One orchestrating session details the design, splits the work, reviews it and integrates it on `main` in small commits.
+- Implementation is delegated to parallel Claude Opus 5.5 sessions (high effort, fast mode), each in its own worktree.
+- The more complex parts get an independent review by GPT-6.2 Astra (high effort, fast mode) before they are integrated: the call state machine and claim logic, the vault and OAuth handling, the MCP endpoint's authentication and dispatch, and the login lockdown.
+- CI must not publish a new image over `ghcr.io/shivanker/tool-permit:main` or `:latest`: the running `rust-v1` deployment pulls that tag.
+
+## References
+
+- MCP revision 2026-07-28: https://modelcontextprotocol.io/specification/2026-07-28/changelog
+- MCP TypeScript SDK v2: https://github.com/modelcontextprotocol/typescript-sdk and https://ts.sdk.modelcontextprotocol.io/v2/
+- SDK OAuth client: https://ts.sdk.modelcontextprotocol.io/v2/clients/oauth.html
+- Serving with Hono: https://ts.sdk.modelcontextprotocol.io/v2/serving/hono
+- Google Workspace MCP servers, setup: https://developers.google.com/workspace/guides/configure-mcp-servers
+- Gmail MCP tools: https://developers.google.com/workspace/gmail/api/reference/mcp
+- Gmail `send_message`: https://developers.google.com/workspace/gmail/api/reference/mcp/tools_list/send_message
+- Google's confirmation forms: https://developers.google.com/workspace/guides/mcp-elicitation
+- Better Auth passkeys: https://better-auth.com/docs/plugins/passkey
+- Better Auth with Hono: https://www.better-auth.com/docs/integrations/hono
+- Better Auth advisories: https://github.com/better-auth/better-auth/security/advisories
+- Hono on Vercel: https://vercel.com/docs/frameworks/backend/hono
+- Vercel function limits: https://vercel.com/docs/functions/limitations
+- Vercel Hobby plan: https://vercel.com/docs/plans/hobby
+- Neon plans and pooling: https://neon.com/docs/introduction/plans and https://neon.com/docs/connect/connection-pooling
+- Claude Code and MCP (timeouts, Tasks): https://code.claude.com/docs/en/mcp
+- Codex and MCP (timeouts): https://developers.openai.com/codex/mcp
+- A paper on binding approvals to effects: https://arxiv.org/abs/2610.21063
