@@ -121,6 +121,44 @@ function refused(): APIError {
   return new APIError('UNAUTHORIZED', { message: 'not allowed' })
 }
 
+/** How long a row of Better Auth's rate limits is kept after its last request. */
+const RATE_LIMIT_KEEP_HOURS = 24
+
+export interface LoginPruneCounts extends Record<string, number> {
+  verifications: number
+  sessions: number
+  setupTickets: number
+  rateLimits: number
+}
+
+/**
+ * The login's part of the daily job: deletes expired rows of `verification`
+ * (passkey challenges, which hold setup tickets), expired sessions, expired
+ * setup tickets, and rate-limit rows older than a day. Nothing depends on
+ * this for safety: every check compares the time itself. These tables are
+ * the login library's and not per profile, so the deletes do not filter by
+ * profile. Returns how many rows each step deleted.
+ */
+export async function pruneLogin(deps: Deps): Promise<LoginPruneCounts> {
+  const { pool } = deps
+  const verifications = await pool.query('DELETE FROM verification WHERE "expiresAt" <= clock_timestamp()')
+  const sessions = await pool.query('DELETE FROM session WHERE "expiresAt" <= clock_timestamp()')
+  const tickets = await pool.query('DELETE FROM setup_tickets WHERE expires_at <= clock_timestamp()')
+  // Better Auth writes "lastRequest" as milliseconds since 1970 from the
+  // server's clock; compare it with the database clock in the same unit.
+  const rateLimits = await pool.query(
+    `DELETE FROM "rateLimit"
+     WHERE "lastRequest" < (extract(epoch FROM clock_timestamp() - make_interval(hours => $1)) * 1000)::bigint`,
+    [RATE_LIMIT_KEEP_HOURS],
+  )
+  return {
+    verifications: verifications.rowCount ?? 0,
+    sessions: sessions.rowCount ?? 0,
+    setupTickets: tickets.rowCount ?? 0,
+    rateLimits: rateLimits.rowCount ?? 0,
+  }
+}
+
 export function createAuth(deps: Deps): Auth {
   return buildAuth(deps).auth
 }
