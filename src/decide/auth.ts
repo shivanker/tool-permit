@@ -474,6 +474,15 @@ export function buildAuth(deps: Deps) {
       WHERE u.id = ${userId} AND ${ticketIsGood(ticket, nonce)}`.execute(trx)
     if (live.rows.length !== 1) throw refused()
 
+    // A recovery link is for a lost or stolen device. What was there before
+    // ends here, in this transaction and before the new passkey is stored:
+    // every passkey and every session of the profile. If the registration
+    // fails after this, all of it rolls back and nothing is lost.
+    if (live.rows[0]?.recover === true) {
+      await sql`DELETE FROM passkey WHERE "userId" = ${userId}`.execute(trx)
+      await sql`DELETE FROM session WHERE "userId" = ${userId}`.execute(trx)
+    }
+
     // Using one token uses them all, and so ends every ticket of the profile.
     await sql`
       UPDATE setup_tokens SET used_at = clock_timestamp()

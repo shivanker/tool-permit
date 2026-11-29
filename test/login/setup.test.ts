@@ -6,7 +6,7 @@ import pg from 'pg'
 import { describe, expect, it } from 'vitest'
 import { MAX_PASSKEYS } from '../../src/decide/auth.ts'
 import { createSetupToken, hashSetupToken } from '../../src/decide/setup.ts'
-import { Authenticator, Browser, enrol, registerPasskey, ticketFor } from '../helpers/login.ts'
+import { Authenticator, Browser, enrol, registerPasskey, signIn, signInWithPasskey, ticketFor } from '../helpers/login.ts'
 import { countRows, passkeysOf, sessionProfile, unusedTokens, useLoginFixture } from './fixture.ts'
 
 const f = useLoginFixture()
@@ -247,10 +247,68 @@ describe('setup links', () => {
     const recovery = await link('alice', true)
     const browser = newBrowser()
     expect((await registerPasskey(browser, new Authenticator(), { token: recovery })).status).toBe(200)
-    expect(await passkeysOf(f, 'alice')).toBe(2)
     expect(await sessionProfile(f, browser.cookieHeader())).toBe('alice')
     // The recovery used every unused link of the profile, the ordinary one too.
     expect(await unusedTokens(f, 'alice')).toBe(0)
+  })
+
+  it('a recovery link ends the passkeys and sessions there were, and nothing of another profile', async () => {
+    const lost = await enrol(f.app, f.db.pool, f.config, 'alice')
+    const backup = new Authenticator()
+    expect((await registerPasskey(lost.browser, backup)).status).toBe(200)
+    const otherSession = await signIn(f.app, f.config, lost.authenticator)
+    const bob = await enrol(f.app, f.db.pool, f.config, 'bob')
+    expect(await passkeysOf(f, 'alice')).toBe(2)
+
+    const browser = newBrowser()
+    const found = new Authenticator()
+    expect((await registerPasskey(browser, found, { token: await link('alice', true) })).status).toBe(200)
+
+    // Only the new passkey and the new session are left.
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+    expect(await sessionProfile(f, browser.cookieHeader())).toBe('alice')
+    expect(await sessionProfile(f, lost.browser.cookieHeader())).toBeNull()
+    expect(await sessionProfile(f, otherSession.cookieHeader())).toBeNull()
+    expect((await signInWithPasskey(newBrowser(), lost.authenticator)).status).not.toBe(200)
+    expect((await signInWithPasskey(newBrowser(), backup)).status).not.toBe(200)
+    expect((await signInWithPasskey(newBrowser(), found)).status).toBe(200)
+    // Bob is not touched.
+    expect(await passkeysOf(f, 'bob')).toBe(1)
+    expect(await sessionProfile(f, bob.cookie)).toBe('bob')
+  })
+
+  it('a recovery that fails after its deletes keeps the passkeys and sessions there were', async () => {
+    const { browser: before } = await enrol(f.app, f.db.pool, f.config, 'alice')
+    await f.db.pool.query(`
+      CREATE FUNCTION refuse_session() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'no sessions in this test'; END $$;
+      CREATE TRIGGER refuse_session BEFORE INSERT ON session FOR EACH ROW EXECUTE FUNCTION refuse_session();`)
+    try {
+      const response = await registerPasskey(newBrowser(), new Authenticator(), { token: await link('alice', true) })
+      expect(response.status).toBe(500)
+    } finally {
+      await f.db.pool.query('DROP TRIGGER refuse_session ON session; DROP FUNCTION refuse_session()')
+    }
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+    expect(await sessionProfile(f, before.cookieHeader())).toBe('alice')
+    expect(await unusedTokens(f, 'alice')).toBe(1)
+  })
+
+  it('an ordinary enrolment deletes nothing', async () => {
+    const bob = await enrol(f.app, f.db.pool, f.config, 'bob')
+    const browser = newBrowser()
+    expect((await registerPasskey(browser, new Authenticator(), { token: await link('alice') })).status).toBe(200)
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+    expect(await passkeysOf(f, 'bob')).toBe(1)
+    expect(await sessionProfile(f, bob.cookie)).toBe('bob')
+    expect(await countRows(f, 'session')).toBe(2)
+  })
+
+  it('a backup passkey added while signed in deletes no other passkey', async () => {
+    const { browser, authenticator } = await enrol(f.app, f.db.pool, f.config, 'alice')
+    expect((await registerPasskey(browser, new Authenticator())).status).toBe(200)
+    expect(await passkeysOf(f, 'alice')).toBe(2)
+    expect((await signInWithPasskey(newBrowser(), authenticator)).status).toBe(200)
   })
 
   it('a failed registration leaves no passkey, no session and an unused token', async () => {
