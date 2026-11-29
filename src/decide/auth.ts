@@ -322,6 +322,15 @@ export function buildAuth(deps: Deps) {
             if (trx === undefined) throw refused()
             const session = await getSessionFromCtx(ctx)
             if (session !== null) {
+              // With a session the plugin registers for the session's user
+              // and ignores the ticket. A setup or recovery link opened in a
+              // signed-in browser would then add a passkey to whoever is
+              // signed in (perhaps another profile), leave the link unused
+              // and revoke nothing, while the page says it worked. Refuse:
+              // the owner signs out and opens the link again.
+              // `POST /setup/start` already refuses a signed-in browser; this
+              // catches a ticket that was fetched before signing in.
+              if (context !== null && context !== undefined) throw refused()
               await checkSignedInAdd(trx, user.id, session.session.id)
             } else {
               await consumeTicket(trx, user.id, context, ctx.getCookie(nonceCookie))
@@ -354,7 +363,8 @@ export function buildAuth(deps: Deps) {
    * if it may enrol, makes a ticket that stands in for it during the
    * enrolment: 256 random bits, valid SETUP_TICKET_SECONDS, usable only with
    * a nonce cookie set on this answer. Only the hashes of the ticket and the
-   * nonce are stored. The answer is `{ ticket }`.
+   * nonce are stored. The answer is `{ ticket }`. A browser that is signed
+   * in gets 409 `{ code: 'signed_in' }`; every other refusal is the same 401.
    *
    * This is not a session and holds no right of its own: the ticket only
    * says which setup token this browser presented, and the token is checked
@@ -371,6 +381,18 @@ export function buildAuth(deps: Deps) {
 
       const limited = await rateLimit(c.req.raw)
       if (limited !== null) return limited
+
+      // A link opened in a browser that is signed in, to any profile, even
+      // one that was removed: the registration would run as that session
+      // and not as the link (see `afterVerification`), so it is refused
+      // there. Say so here, before the passkey prompt, so that the page can
+      // tell the owner to sign out and open the link again. Better Auth's
+      // own reading, which throws when it cannot read: that refuses below.
+      const session = await auth.api.getSession({ headers: c.req.raw.headers, query: { disableCookieCache: true } })
+      if (session !== null) {
+        c.header('Cache-Control', 'no-store')
+        return c.json({ error: 'signed in', code: 'signed_in' }, 409)
+      }
 
       // Exactly {"token": "..."}: no other key, no repeated key.
       const parsed = strictParse(await c.req.text())

@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto'
 import pg from 'pg'
 import { describe, expect, it } from 'vitest'
 import { createSetupToken, hashSetupToken } from '../../src/decide/setup.ts'
-import { Authenticator, Browser, enrol, registerPasskey, signIn, signInWithPasskey, ticketFor } from '../helpers/login.ts'
+import { Authenticator, Browser, enrol, registerPasskey, signIn, signInWithPasskey, startSetup, ticketFor } from '../helpers/login.ts'
 import { countRows, passkeysOf, sessionProfile, unusedTokens, useLoginFixture } from './fixture.ts'
 
 const f = useLoginFixture()
@@ -378,13 +378,47 @@ describe('setup links', () => {
     expect(await unusedTokens(f, 'alice')).toBe(1)
   })
 
-  it('a link of one profile cannot register a passkey while signed in as another', async () => {
-    const { browser } = await enrol(f.app, f.db.pool, f.config, 'alice')
+  it('a link opened in a signed-in browser is refused with signed_in, for another profile and for its own', async () => {
+    const { browser, authenticator } = await enrol(f.app, f.db.pool, f.config, 'alice')
     const bobToken = await link('bob')
-    // Signed in, Better Auth registers for the session's user and ignores the
-    // token; the passkey goes to alice, never to bob.
-    expect((await registerPasskey(browser, new Authenticator(), { token: bobToken })).status).toBe(200)
+    const aliceRecovery = await link('alice', true)
+    for (const token of [bobToken, aliceRecovery]) {
+      const response = await startSetup(browser, token)
+      expect(response.status).toBe(409)
+      expect(await response.json()).toEqual({ error: 'signed in', code: 'signed_in' })
+      // No nonce cookie with the refusal (and, below, no ticket).
+      expect(response.headers.getSetCookie()).toEqual([])
+    }
+    expect((await f.db.pool.query('SELECT count(*)::int AS n FROM setup_tickets')).rows[0].n).toBe(0)
+    // Nothing was added, used or revoked.
+    expect(await passkeysOf(f, 'alice')).toBe(1)
     expect(await passkeysOf(f, 'bob')).toBe(0)
     expect(await unusedTokens(f, 'bob')).toBe(1)
+    expect(await unusedTokens(f, 'alice')).toBe(1)
+    expect(await sessionProfile(f, browser.cookieHeader())).toBe('alice')
+    expect((await signInWithPasskey(newBrowser(), authenticator)).status).toBe(200)
+  })
+
+  it('a ticket fetched before signing in cannot register a passkey once the browser is signed in', async () => {
+    const alice = await enrol(f.app, f.db.pool, f.config, 'alice')
+    for (const [profile, recover] of [['bob', false], ['alice', true]] as const) {
+      const token = await link(profile, recover)
+      // The ticket and its nonce cookie first, then a session in the same browser.
+      const browser = newBrowser()
+      const ticket = await ticketFor(browser, token)
+      expect((await signInWithPasskey(browser, alice.authenticator)).status).toBe(200)
+
+      // Signed in, Better Auth registers for the session's user and would
+      // ignore the ticket; the server refuses instead.
+      const response = await registerPasskey(browser, new Authenticator(), { context: ticket })
+      expect(response.status).toBe(401)
+      expect(await passkeysOf(f, 'alice')).toBe(1)
+      expect(await passkeysOf(f, 'bob')).toBe(0)
+      expect(await unusedTokens(f, profile)).toBe(1)
+      // The session that was there is kept: the refusal rolled back the claim of it.
+      expect(await sessionProfile(f, browser.cookieHeader())).toBe('alice')
+      await f.db.pool.query('UPDATE setup_tokens SET used_at = clock_timestamp()')
+    }
+    expect((await signInWithPasskey(newBrowser(), alice.authenticator)).status).toBe(200)
   })
 })
