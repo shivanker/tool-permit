@@ -55,7 +55,7 @@ describe('the client\'s address in the Node entry', () => {
     expect(await post.json()).toMatchObject({ xff: '127.0.0.1', body: 'hello body' })
 
     const plain = await fetch(`${base}/x`)
-    expect((await plain.json()).xff).toBe('127.0.0.1')
+    expect(((await plain.json()) as { xff: string }).xff).toBe('127.0.0.1')
   })
 
   it('with TRUST_PROXY, the headers the proxy set pass unchanged', async () => {
