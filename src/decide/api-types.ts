@@ -23,6 +23,13 @@ export interface Me {
   vapidPublicKey: string | null
   /** The agents' origin, to show the address that an agent connects to: `<mcpOrigin>/mcp/<profile>`. */
   mcpOrigin: string
+  /** A signed-in owner may add passkeys up to this many in total. */
+  passkeyLimit: number
+  /**
+   * True if this session is fresh enough (made in the last 10 minutes) to add
+   * a passkey. The login checks it again when the passkey is registered.
+   */
+  sessionFresh: boolean
 }
 
 /** A call without its arguments and result. GET /api/calls → { calls: CallSummary[], nextBefore: string | null } */
@@ -173,8 +180,11 @@ export type RuleBody = Omit<Rule, 'id'>
 
 /** POST /api/push/subscriptions: what PushSubscription.toJSON() gives. */
 export interface PushSubscriptionBody {
+  /** An https URL of the browser's push service. */
   endpoint: string
   keys: { p256dh: string; auth: string }
+  /** Browsers put this in toJSON() (usually null). Accepted and not stored. */
+  expirationTime?: number | null
 }
 /** DELETE /api/push/subscriptions */
 export interface PushUnsubscribeBody {
@@ -191,3 +201,134 @@ export interface PushPayload {
   body: string
   url: string
 }
+
+// ---------------------------------------------------------------------------
+// Added with the server's routes.
+
+/** The empty success answer: disable, enable, acknowledge, delete, push subscribe and unsubscribe. */
+export interface OkAnswer {
+  ok: true
+}
+
+/** POST /api/push/test: how many of this profile's devices the push service accepted the message for. */
+export interface PushTestAnswer {
+  sent: number
+}
+
+/** POST /api/oauth/finish: the connection that is now signed in. */
+export interface OAuthFinished {
+  connectionId: string
+}
+
+/** GET /api/calls */
+export interface CallList {
+  calls: CallSummary[]
+  /** Pass as `before` to get the next page of history. Always null for `view=open`. */
+  nextBefore: string | null
+}
+/** GET /api/agents */
+export interface AgentList {
+  agents: Agent[]
+}
+/** GET /api/connections */
+export interface ConnectionList {
+  connections: Connection[]
+}
+/** GET /api/rules */
+export interface RuleList {
+  rules: Rule[]
+}
+
+/**
+ * `CallDetail.arguments` of a call on the `mail` card (the tool
+ * `send_message`). Addresses are plain addresses, with no display name.
+ */
+export interface MailArguments {
+  to: string[]
+  cc?: string[]
+  bcc?: string[]
+  subject: string
+  body: string
+}
+
+/** GET /api/cron/daily (the daily job; needs the cron secret, not a session): what each step changed. */
+export interface DailyJobAnswer {
+  expired: number
+  runnerStopped: number
+  unknown: number
+  results: number
+  arguments: number
+  oauthFlows: number
+  setupTokens: number
+}
+
+/**
+ * Codes that any route behind the session can give:
+ * - `signed_out` (401): no valid session.
+ * - `bad_origin` (403): a request other than GET without the app's Origin header.
+ * - `not_json` (403): a request other than GET whose Content-Type is not application/json.
+ * - `body_too_large` (413): the body is over 64 KiB.
+ * - `invalid_json` (400): the body is not one JSON value, or a key repeats in an object.
+ * - `invalid_body` (400): the body does not fit the route's schema (a missing or
+ *   unknown field, a wrong type). `error` names the fields.
+ * - `not_found` (404): no such id in this profile, or no such route.
+ * A 500 answer is `{ error: 'internal error' }`, with no code.
+ */
+export type CommonErrorCode = 'signed_out' | 'bad_origin' | 'not_json' | 'body_too_large' | 'invalid_json' | 'invalid_body' | 'not_found'
+
+/** The codes that a sign-in at the tool server's OAuth server can end with. */
+export type ConnectErrorCode =
+  /** 409: the deployment has no OAuth client for this kind. */
+  | 'not_configured'
+  /** 404: the connection is gone. */
+  | 'no_such_connection'
+  /** 400: no sign-in of this session is waiting for this answer (expired, used, or started by another session). */
+  | 'no_such_flow'
+  /** 409: the account that signed in is not the one the connection belongs to. Nothing changed. */
+  | 'other_account'
+  /** 400: the OAuth server refused (for example the owner pressed "Cancel"). */
+  | 'provider_refused'
+  /** 400: the sign-in failed for another reason. Start again. */
+  | 'failed'
+
+/**
+ * The codes of each route, besides CommonErrorCode. 409 means: load the
+ * thing again, it is not in a state that allows the request.
+ */
+export interface RouteErrorCodes {
+  'GET /api/me': never
+  'GET /api/calls': never
+  'GET /api/calls/:id': never
+  /** 409 for each. `binding_mismatch`: the card on screen is not the call as stored; load it again. */
+  'POST /api/calls/:id/approve': 'wrong_status' | 'expired' | 'binding_mismatch'
+  /** 409 for each. `confirmation_mismatch`: the call shows another form (or none was named). */
+  'POST /api/calls/:id/deny': 'wrong_status' | 'expired' | 'confirmation_mismatch'
+  /** 409 for each. */
+  'POST /api/calls/:id/confirm': 'wrong_status' | 'expired' | 'confirmation_mismatch'
+  'GET /api/agents': never
+  /** 409 for each. */
+  'POST /api/agents': 'duplicate_name' | 'too_many_agents'
+  'POST /api/agents/:id/disable': never
+  'POST /api/agents/:id/enable': never
+  /** 400: an id is not a connection of this profile. */
+  'PUT /api/agents/:id/grants': 'unknown_connection'
+  'GET /api/connections': never
+  /** `unknown_kind` 400; the others 409. */
+  'POST /api/connections': 'unknown_kind' | 'duplicate_name' | 'too_many_connections'
+  'POST /api/connections/:id/connect': ConnectErrorCode
+  'POST /api/oauth/finish': ConnectErrorCode
+  'POST /api/connections/:id/refresh-tools': ConnectErrorCode
+  'POST /api/connections/:id/tool-changes/acknowledge': never
+  'DELETE /api/connections/:id': never
+  'GET /api/rules': never
+  /** 400 for each. */
+  'PUT /api/rules': 'unknown_agent' | 'unknown_connection' | 'unknown_tool' | 'tool_needs_connection'
+  'DELETE /api/rules/:id': never
+  /** 409 for each. `endpoint_taken`: the endpoint is another profile's. */
+  'POST /api/push/subscriptions': 'endpoint_taken' | 'too_many_subscriptions'
+  'DELETE /api/push/subscriptions': never
+  'POST /api/push/test': never
+}
+
+/** Every `code` that an error answer of /api can carry (the daily job's 401 is `unauthorized`). */
+export type ApiErrorCode = CommonErrorCode | RouteErrorCodes[keyof RouteErrorCodes] | 'unauthorized'
