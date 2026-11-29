@@ -577,8 +577,35 @@ export function buildAuth(deps: Deps) {
     }
     if (c.req.method === 'POST' && inside === '/sign-out') return signOut(c.req.raw)
     if (c.req.method === 'POST' && inside === '/passkey/verify-authentication') return verifySignIn(c.req.raw)
+    if (c.req.method === 'GET' && (inside === '/get-session' || inside === '/passkey/list-user-passkeys')) {
+      return readAsConfiguredProfile(c.req.raw)
+    }
     return auth.handler(c.req.raw)
   })
+
+  /**
+   * GET /get-session and GET /passkey/list-user-passkeys: Better Auth reads
+   * the session itself and knows nothing of the configuration. A session of
+   * a profile that was removed from it must answer like no session, as
+   * `getSession` below does for our own routes (`migrate` deletes such
+   * sessions, but until it runs this is the check that counts). So read the
+   * session first; if its profile is not configured, hand Better Auth the
+   * same request without its cookies, which gives exactly its signed-out
+   * answer. If the session cannot be read, answer 500 and nothing else.
+   * (POST /sign-out does not come here: such a session can still end.)
+   */
+  async function readAsConfiguredProfile(request: Request): Promise<Response> {
+    try {
+      const session = await auth.api.getSession({ headers: request.headers, query: { disableCookieCache: true } })
+      if (session === null || isConfigured(session.user.profile)) return await auth.handler(request)
+      const headers = new Headers(request.headers)
+      headers.delete('cookie')
+      return await auth.handler(new Request(request.url, { method: 'GET', headers }))
+    } catch (error) {
+      log.error('session_check_failed', { error: errorName(error) })
+      return Response.json({ error: 'session check failed' }, { status: 500, headers: { 'Cache-Control': 'no-store' } })
+    }
+  }
 
   /**
    * POST /passkey/verify-authentication, checked after Better Auth.

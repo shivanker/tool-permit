@@ -38,6 +38,42 @@ describe('a profile removed from the configuration', () => {
     expect((await removed.getSession(request(alice.cookie)))?.profile).toBe('alice')
   })
 
+  it("Better Auth's own session routes answer a session of it as signed out, and it can still sign out", async () => {
+    const bob = await enrol(f.app, f.db.pool, f.config, 'bob')
+    const alice = await enrol(f.app, f.db.pool, f.config, 'alice')
+    const get = (app: ReturnType<typeof appFor>, path: string, cookie: string | null) =>
+      app.request(`${f.config.shared.appOrigin}/api/auth${path}`, {
+        headers: { host: new URL(f.config.shared.appOrigin).host, ...(cookie === null ? {} : { cookie }) },
+      })
+
+    // The control: with bob configured, both routes answer for him.
+    const configured = appFor(f.config)
+    expect(((await (await get(configured, '/get-session', bob.cookie)).json()) as { user: { profile: string } }).user.profile).toBe('bob')
+    const listed = await get(configured, '/passkey/list-user-passkeys', bob.cookie)
+    expect(listed.status).toBe(200)
+    expect(await listed.json()).toHaveLength(1)
+
+    // Removed: the same answers as with no cookie at all.
+    const removed = appFor(withoutBob())
+    for (const path of ['/get-session', '/passkey/list-user-passkeys']) {
+      const signedOut = await get(removed, path, null)
+      const answer = await get(removed, path, bob.cookie)
+      expect(answer.status).toBe(signedOut.status)
+      expect(await answer.text()).toBe(await signedOut.text())
+    }
+    expect((await get(removed, '/passkey/list-user-passkeys', bob.cookie)).status).toBe(401)
+    // Alice, still configured, is not affected.
+    expect(((await (await get(removed, '/get-session', alice.cookie)).json()) as { user: { profile: string } }).user.profile).toBe('alice')
+    expect((await get(removed, '/passkey/list-user-passkeys', alice.cookie)).status).toBe(200)
+
+    // Sign-out still ends bob's session.
+    const moved = new Browser(removed, f.config.shared.appOrigin)
+    for (const [name, value] of bob.browser.cookies) moved.cookies.set(name, value)
+    expect((await moved.request('POST', '/api/auth/sign-out', { body: {} })).status).toBe(200)
+    const left = await f.db.pool.query(`SELECT 1 FROM session s JOIN "user" u ON u.id = s."userId" WHERE u.profile = 'bob'`)
+    expect(left.rowCount).toBe(0)
+  })
+
   it('a fresh sign-in with the old passkey gets no session', async () => {
     const { authenticator } = await enrol(f.app, f.db.pool, f.config, 'bob')
     await f.db.pool.query('DELETE FROM session')
