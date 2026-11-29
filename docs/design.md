@@ -156,7 +156,9 @@ A tool server's tool that is not in the catalogue does not exist for agents. The
 
 Each is a transaction of two statements: `SELECT ... FOR UPDATE` on the call's row, then `UPDATE ... WHERE id = $1 AND profile = $2 AND status = <from> AND <guard>`. If the update changes no row, the transition did not happen and the caller treats that as a refusal. The lock comes first because an `UPDATE` that had to wait for a row lock does not read the clock again: its guard would use the time from before the wait, and an approval that waited past the expiry would pass. After the explicit lock, the `UPDATE` starts after the wait.
 
-Every transaction also sets two limits of the database itself (`src/db.ts`): a session that sits idle in a transaction for 15 s is ended, and a statement that waits 15 s for a lock fails. So a server that is frozen or killed in the middle of a transaction cannot hold a call's row or a profile's row for long.
+Every transaction also sets two limits of the database itself (`src/db.ts`): a session that sits idle in a transaction for 15 s is ended, and a statement that waits 15 s for a lock fails. So a server that is frozen or killed in the middle of a transaction cannot hold a call's row or a profile's row for long. The agents' endpoint adds a third, `statement_timeout` of 5 s, to its own transactions (see "Limits").
+
+If the answer to a `COMMIT` is lost (the connection breaks, a timeout fires), the transaction may have committed. `tx()` marks such an error (`commitWasAttempted`); an error without the mark came before the `COMMIT` was sent, so nothing was committed.
 
 | From | To | Who | Guard and effect |
 |---|---|---|---|
@@ -176,7 +178,7 @@ Every transaction also sets two limits of the database itself (`src/db.ts`): a s
 | `running` | `failed` | anyone (sweep) | The lease has passed and `dispatched_at` is null: nothing was sent. `error = runner_stopped`. |
 | `running` | `unknown` | anyone (sweep) | The lease has passed and `dispatched_at` is set. |
 
-`sweep(profile)` runs the last three rows. It runs before every read of calls (the agent's poll, `check_call`, the owner's lists) and in the daily job. Nothing depends on it for safety: every guard above checks the time itself, so a late approval fails even if no sweep ran, and a runner that was frozen past its lease can neither send (the dispatch mark fails) nor store an outcome.
+`sweep(profile)` runs the last three rows for the whole profile. It runs before the owner's reads (the card, the lists) and in the daily job. The agents' endpoint (the hold's reads and `check_call`) never runs it: reading one agent's call must not change other agents' calls or wait for their locks. It reads the call by profile, agent and id, and only if that call's time has passed locks it and runs the same three transitions for it alone (`settleCall`, with the same guards). Nothing depends on it for safety: every guard above checks the time itself, so a late approval fails even if no sweep ran, and a runner that was frozen past its lease can neither send (the dispatch mark fails) nor store an outcome.
 
 **A call that stays `approved`.** If the server stops between the approval and the claim, the call is `approved` and nobody is running it. Two paths pick it up, and both are safe because the claim happens once: the owner's card shows "Approved, not sent" with "Send now"; and an agent's hold or `check_call` that finds a call `approved` for more than 10 s calls `run` itself.
 
@@ -238,7 +240,9 @@ Enforced in Postgres, in the transaction that inserts the call, with the agent's
 - At most 5 open calls per agent (`pending`, `approved`, `running`, `needs_confirmation`).
 - At most 512 KiB of arguments in an agent's open calls.
 - A request budget per agent: 60 requests, refilled at 1 a second. Every MCP request takes one.
-- A request body is at most 256 KiB.
+- A request body is at most 256 KiB, and must arrive within 5 s (or 408).
+- Each statement of the agents' endpoint may take 5 s. In its transactions this is `SET LOCAL statement_timeout`, which Postgres enforces and which works through PgBouncer in transaction mode (a session-level `SET` lands on whichever server connection ran it, and pg's own `statement_timeout` option is a startup parameter, which PgBouncer refuses). A statement that can wait for a row lock runs in such a transaction, even alone (setting and clearing `waiting_until`). A plain `SELECT`, which never waits for a row lock, has a limit kept by the server process instead (pg's `query_timeout`). So a request ends at most a few statements' time after its hold's deadline, also when its client has gone.
+- An address is at most 254 characters, and is checked in time linear in its length: the length check stops the checks, and the expression has no two repetitions that can match the same character. The arguments are checked before `createCall` takes any lock.
 
 A call over a limit is refused with an error result and creates no row.
 
@@ -252,17 +256,17 @@ Every read of a result checks `result_expires_at` itself, so a late job does not
 
 Built on `@modelcontextprotocol/server` with a low-level server made per request. Requests of revision 2026-07-28 go to `createMcpHandler`; older ones (which Claude Code and Codex may still speak, with `initialize`) go to the SDK's per-request transport without a session, chosen by the SDK's own `isLegacyRequest`. Both answer in JSON, not streams. On 2026-07-28 the SDK itself refuses a request whose `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header disagrees with its body.
 
-Every refusal before the SDK is a JSON-RPC error body with the matching HTTP status (401, 403, 405, 413, 415, 429, 503).
+Every refusal before the SDK is a JSON-RPC error body with the matching HTTP status (400, 401, 403, 405, 408, 413, 415, 429, 503).
 
 A request passes these steps in order. A failure at any step ends the request.
 
 1. **Host.** The request's host is the MCP host name. On that host name every path except `/mcp/<profile>` is 404. On the app host name `/mcp/*` is 404.
 2. **Method and headers.** Only `POST`. A request with a `Cookie` or an `Origin` header is refused (403): no browser may drive this endpoint.
-3. **Key.** `Authorization: Bearer tpk_<43 characters>`. The server looks up the SHA-256 of the key. The agent must exist, be enabled, its profile must equal the profile in the path, and that profile must be in the configuration. One query checks all of it, and every failure gives the same 401, before the body is read.
+3. **Key.** `Authorization: Bearer tpk_<43 characters>`. The server looks up the SHA-256 of the key. The agent must exist, be enabled, its profile must equal the profile in the path, and that profile must be in the configuration. Every well-formed key and profile runs the same one query (membership in the configuration is decided after it, so a profile that is not configured is not told apart, with the database down, by a 401 instead of a 503), and every failure gives the same 401, before the body is read.
 4. **Budget.** One request from the agent's budget, or 429.
-5. **Body.** At most 256 KiB, and valid UTF-8. `src/core/strict-json.ts` reads it twice: `jsonc-parser`'s visitor (comments and trailing commas off) walks it and refuses a key that repeats in one object, at any depth and whatever the values; then `JSON.parse` parses it. One object, never a batch.
-6. **Method list and envelope.** `tools/list`, `tools/call`, and what the protocol itself needs: `server/discover`, `initialize`, `notifications/initialized`, `ping`, `notifications/cancelled`. Anything else gets `-32601`. Each method has its own strict Zod schema, which refuses unknown fields: a request has `jsonrpc`, `id` (a string, or an integer a double holds exactly), `method` and `params`; a notification has no `id`. For `tools/call`, `params` may hold only `name`, `arguments` and `_meta`. `_meta` may hold anything: it is never forwarded.
-7. **The SDK** gets the body we parsed (`parsedBody`), not the bytes, so it cannot read the request differently from us.
+5. **Body.** At most 256 KiB (a declared `Content-Length` over it is refused before anything is read), within 5 s, and valid UTF-8. `src/core/strict-json.ts` reads it twice: `jsonc-parser`'s visitor (comments and trailing commas off) walks it and refuses a key that repeats in one object, at any depth and whatever the values; then `JSON.parse` parses it. A number at `id` or at `params.requestId` is decided on its source text: it must be `0` or `-?[1-9][0-9]*` within ±(2^53 − 1), because text such as `1.0000000000000001` or `1e-400` becomes a safe integer as a double. One object, never a batch.
+6. **Method list and envelope.** `tools/list`, `tools/call`, and what the protocol itself needs: `server/discover`, `initialize`, `notifications/initialized`, `ping`, `notifications/cancelled`. Anything else gets `-32601`. Each method has its own strict Zod schema, which refuses unknown fields: a request has `jsonrpc`, `id` (a string, or an integer a double holds exactly), `method` and `params`; a notification has no `id`. For `tools/call`, `params` may hold only `name`, `arguments` and `_meta`, and `arguments` may not have a key `__proto__`, `constructor` or `prototype` at any depth (the installed Zod's record parser, which the SDK runs on `arguments`, leaves out an own `__proto__`). `_meta` may hold anything: it is never forwarded.
+7. **The SDK** gets the body we parsed (`parsedBody`), not the bytes, so it cannot read the request differently from us. The `tools/call` handler takes the name and arguments from our parse, carried in the request's context, not from the SDK's copy of `params`.
 
 Only `name` and the validated `arguments` ever reach a tool server. Headers, `_meta` and everything else an agent sends stop here.
 
@@ -273,11 +277,12 @@ Only `name` and the validated `arguments` ever reach a tool server. Headers, `_m
 
 **`tools/call` for a tool:**
 
-1. Find the connection and tool from the name; it must be granted, connected and in the catalogue. Validate the arguments with the catalogue's strict schema. Resolve the rule.
+1. Find the connection and tool from the name, with one query: it must be granted, connected and in the catalogue; every other case gets the same "no such tool" at once, before any lock. Make the call's id. Validate the arguments with the catalogue's strict schema, before any lock. Then, in the transaction, check everything again under the locks and resolve the rule.
+   If the answer to the transaction's `COMMIT` is lost, the call may exist: the endpoint reads it once (as `check_call` would); if that read fails too, the agent gets the id and "it is not certain whether this call was stored; do not send it again; call `check_call`". Only an error before the `COMMIT` was sent gives "nothing was stored".
 2. Deny: record a `denied` row without arguments, return an error result.
 3. Allow: insert as `approved`, call `Executor.run`, return the outcome.
 4. Ask: insert as `pending` (with limits), send a push to the profile's devices, then hold.
-5. **The hold:** until 45 s after the request arrived, read the call's status with backoff (250 ms, growing by half, at most 2 s). Stop when the status is final, or when the client goes away. `waiting_until` is set once, to the hold's end, and cleared when the hold ends for any reason, so the owner's card knows whether an agent is waiting. A poll is one statement (`pollAgentCall`), so a hold that nobody answers costs about 40 statements. The 45 s are measured on the server, as the length of one request; they are never compared with a time in the database.
+5. **The hold:** until 45 s after the request arrived, read the call's status with backoff (250 ms, growing by half, at most 2 s). Stop when the status is final, or when the client goes away. `waiting_until` is set once, to the hold's end (kept if another request already holds the call until later), and cleared when the hold ends for any reason unless another request holds the call for longer, so the owner's card knows whether an agent is waiting. A poll is one statement (`pollAgentCall`) unless the call's time has passed, so a hold that nobody answers costs about 40 statements. Each statement has the 5 s limit from "Limits". The 45 s are measured on the server, as the length of one request; they are never compared with a time in the database.
    A run that the request itself starts (an allow rule, or an approved call that nobody is running) is also given only until the hold's end: the agent then gets the in-progress receipt and the run goes on. On Vercel the entry hands such a run to `waitUntil`, so the instance is not frozen under it.
 6. Answer by status:
 
@@ -291,9 +296,9 @@ Only `name` and the validated `arguments` ever reach a tool server. Headers, `_m
 | `succeeded`, result no longer kept | It succeeded; the result is no longer kept. |
 | not final | The receipt. |
 
-**The receipt** is a normal (non-error) result. It says what is true at that moment. For `pending`: the call waits for the owner and has **not** run. For `approved`, `running` and `needs_confirmation`: the call is in progress and its outcome is not known yet. Both say: do not call the tool again for the same request, because that would create a second one; call `check_call` with this id to get the outcome.
+**The receipt** is a normal (non-error) result. It says what is true at that moment. For `pending`: as of now, the call waits for the owner and has **not** run. For `approved`, `running` and `needs_confirmation`: the call is in progress and its outcome is not known yet. Both say: do not call the tool again for the same request, because that would create a second one; call `check_call` with this id to get the outcome.
 
-**`check_call`** finds the call by id, agent and profile together. Another agent's id, another profile's id and a made-up id all give the same "no such call" error. It holds like a tool call (up to 45 s) and answers with the same table.
+**`check_call`** finds the call by id, agent and profile together. Another agent's id, another profile's id and a made-up id all give the same "no such call" error. That answer is certain: before it, the store waits for the agent's row lock, which a creation of this agent's holds until its commit is complete and visible. So it also settles an uncertain commit, and says that the agent may then send the call again. It holds like a tool call (up to 45 s) and answers with the same table. It never runs the profile-wide sweep (see the sweep above).
 
 Errors inside the server give an error result that does not claim the call did not run, unless the server knows that.
 
@@ -421,7 +426,7 @@ Carried over from `docs/trust.md` at `rust-v1`, restated for v2. Each needs at l
 | 1 | A held call reaches the tool server only after the owner approves it, and its result is recorded. | test/flow |
 | 2 | A denied call never reaches the tool server, and the agent gets the reason. | test/flow |
 | 3 | A rule can allow, ask or deny; the most specific wins; ties go to the stricter; the default is ask. | core/rules |
-| 4 | A request that cannot be read never creates a call: a batch, a repeated key at any depth (also with equal values), an unknown field, an unknown method, a body over the limit, an id that is not exact. | test/mcp |
+| 4 | A request that cannot be read never creates a call: a batch, a repeated key at any depth (also with equal values), an unknown field, an unknown method, a body over the limit or one that stalls, an id that is not exact by its text, a `__proto__`, `constructor` or `prototype` key in the arguments. | test/mcp |
 | 5 | Without a valid key nothing is read: no key, an unknown key, a disabled agent's key, a key of another profile at this address. | test/mcp |
 | 6 | The agent's name on the card comes from its key, not from anything the agent sends. The key is never stored, logged or shown after creation. | test/mcp, test/api |
 | 7 | An argument outside our schema (a draft id, a reply id, an HTML body, an attachment) is refused, and `reply` and `forward` do not exist. | test/mcp |
@@ -445,6 +450,9 @@ Carried over from `docs/trust.md` at `rust-v1`, restated for v2. Each needs at l
 | 25 | A sign-in with another Google account changes nothing: the next send still uses the first account's token, or none. | execute |
 | 26 | A runner that stopped before it sent leaves the call `failed`; one that stopped after leaves it `unknown`; one that wakes after its lease sends nothing. | core/calls, execute |
 | 27 | The tool server gets one `tools/call` per approval (two only after a `401`), counted at the fake Google. | execute |
+| 28 | An agent is never told that a call was not stored unless that is certain: if the answer to the commit is lost, it gets the id, and `check_call` settles it. | test/mcp |
+| 29 | A statement that waits for a lock, or a body that stalls, does not keep a request open much longer than its hold; a timeout after the call exists does not say that it did not run. | test/mcp |
+| 30 | An agent's `check_call` or hold changes no other agent's call. | core/calls, test/mcp |
 
 ## CI
 
