@@ -218,6 +218,15 @@ describe('unknown: it may have run', () => {
     expect(calls()).toBe(1)
   })
 
+  test('HTTP 421 is unknown, and the request is not sent again on a new connection', async () => {
+    h.fake.switches.toolCall = 'status_421'
+    const { outcome, marks } = await call()
+    expect(outcome).toEqual({ kind: 'unknown', error: 'http_421' })
+    expect(calls()).toBe(1)
+    expect(marks).toBe(1)
+    expect(h.fake.sentMail).toHaveLength(0)
+  })
+
   test('a redirect is not followed and is unknown', async () => {
     h.fake.switches.toolCall = 'redirect'
     expect((await call()).outcome).toEqual({ kind: 'unknown', error: 'redirect' })

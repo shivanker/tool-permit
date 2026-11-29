@@ -7,6 +7,8 @@
 // - A request with `Authorization: Bearer` goes to the connection's origin and
 //   nowhere else. Anything else throws before it is sent.
 // - No redirect is ever followed. A 3xx answer throws.
+// - Each request is sent once, by http.ts, never by Node's global fetch
+//   (which may send a request again by itself, after HTTP 421 for example).
 //
 // It also is the place where a request that carries the call is fenced: for a
 // tools/call to the connection's URL it awaits `beforeSend` (the dispatch mark)
@@ -15,6 +17,7 @@
 // between `failed` and `unknown` afterwards (see outcome.ts).
 
 import type { GoogleEndpoints } from './google.ts'
+import { type OnceProgress, sendOnce } from './http.ts'
 
 /** A request that was not sent. `reason` is a short code for the outcome. */
 export class NotSentError extends Error {
@@ -72,9 +75,12 @@ export interface GuardedFetch {
 
 /**
  * Error codes that mean the connection was never made, so the request cannot
- * have been written: DNS, refused, unreachable, the connect timeout, TLS.
- * Anything else (a reset, a closed socket) may come after the request was
- * written. This is an allow-list: an unknown code is not on it.
+ * have been written: DNS, refused, unreachable, a certificate that does not
+ * check out. Anything else (a reset, a closed socket, a timeout) may come
+ * after the request was written. This is an allow-list: an unknown code is
+ * not on it. The guard also requires that the connection was never made
+ * (http.ts reports it), so a code on this list that came late still counts
+ * as "may have been sent".
  */
 const NOT_CONNECTED_CODES = new Set([
   'ENOTFOUND',
@@ -82,14 +88,20 @@ const NOT_CONNECTED_CODES = new Set([
   'ECONNREFUSED',
   'EHOSTUNREACH',
   'ENETUNREACH',
-  'UND_ERR_CONNECT_TIMEOUT',
   'ERR_TLS_CERT_ALTNAME_INVALID',
   'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT',
   'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
   'DEPTH_ZERO_SELF_SIGNED_CERT',
   'SELF_SIGNED_CERT_IN_CHAIN',
 ])
+
+/** Whether an error of a request is one of the codes that mean the connection was never made. */
+export function isNotConnectedError(error: unknown): boolean {
+  return errorCodes(error).some((code) => NOT_CONNECTED_CODES.has(code))
+}
 
 function errorCodes(error: unknown): string[] {
   const codes: string[] = []
@@ -100,6 +112,18 @@ function errorCodes(error: unknown): string[] {
     current = current.cause
   }
   return codes
+}
+
+/**
+ * The body as text. The SDK sends JSON text to the tool server and
+ * URLSearchParams to the token endpoint; jose sends none. Anything else (a
+ * stream, a Blob, bytes) is refused rather than guessed at.
+ */
+function bodyText(body: RequestInit['body']): { type: 'text' | 'form'; text: string } | null {
+  if (body === undefined || body === null) return null
+  if (typeof body === 'string') return { type: 'text', text: body }
+  if (body instanceof URLSearchParams) return { type: 'form', text: body.toString() }
+  throw new NotSentError('policy_body')
 }
 
 function hasBearer(headers: Headers): boolean {
@@ -169,11 +193,16 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     if (input instanceof Request) throw new NotSentError('policy_request_object')
     const url = new URL(String(input))
     const headers = new Headers(init?.headers)
+    const method = (init?.method ?? 'GET').toUpperCase()
     check(url, headers)
+    const body = bodyText(init?.body)
+    if (body !== null && body.type === 'form' && !headers.has('content-type')) {
+      headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
+    }
 
     let carriesCall = false
-    if ((init?.method ?? 'GET').toUpperCase() === 'POST' && url.origin === connection.origin) {
-      const toolCall = isToolCall(init?.body)
+    if (method === 'POST' && url.origin === connection.origin) {
+      const toolCall = isToolCall(body?.type === 'text' ? body.text : undefined)
       if (url.pathname === connection.pathname) {
         // The MCP endpoint: the SDK sends JSON text, and nothing else is let through.
         if (toolCall === null) throw new NotSentError('policy_body')
@@ -195,10 +224,11 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     }
 
     let response: Response
+    const progress: OnceProgress = { connected: false }
     try {
-      response = await fetch(url, { ...init, headers, redirect: 'manual' })
+      response = await sendOnce(url, { method, headers, body: body?.text ?? null, signal: init?.signal ?? null }, progress)
     } catch (error) {
-      if (errorCodes(error).some((code) => NOT_CONNECTED_CODES.has(code))) {
+      if (!progress.connected && isNotConnectedError(error)) {
         if (attempt) attempt.state = 'not_sent'
         throw new NotSentError('connect_failed', { cause: error })
       }
@@ -212,8 +242,8 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
       // A copy of the body, read on the side; the SDK reads the original.
       attempt.rpcErrorCode = rpcErrorCodeOf(response.clone()).catch(() => null)
     }
-    // Node's fetch with redirect: 'manual' hands back the 3xx itself.
-    if ((response.status >= 300 && response.status < 400) || response.type === 'opaqueredirect') {
+    // http.ts never follows a redirect; the 3xx comes back here and is refused.
+    if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => {})
       throw new RedirectRefusedError(response.status)
     }

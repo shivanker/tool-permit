@@ -83,6 +83,18 @@ describe('refresh', () => {
     expect(h.fake.toolCalls()).toHaveLength(1)
   })
 
+  test('a refresh token is sent once: HTTP 421 from the token endpoint fails the call, nothing is resent', async () => {
+    const { connectionId, generation } = await connected()
+    h.fake.expireAccessTokens()
+    h.fake.switches.refresh = 'status_421'
+    const outcome = await send(connectionId, generation, h.counter().beforeSend)
+    expect(outcome.kind).toBe('failed')
+    const refreshes = h.fake.requests.filter((request) => (request.body as { grant_type?: string } | null)?.grant_type === 'refresh_token')
+    expect(refreshes).toHaveLength(1)
+    expect(h.fake.toolCalls()).toHaveLength(1)
+    expect(h.fake.sentMail).toHaveLength(0)
+  })
+
   test('a refused refresh does not mark a newer sign-in needs_reauth', async () => {
     const { connectionId, generation } = await connected()
     h.fake.expireAccessTokens()

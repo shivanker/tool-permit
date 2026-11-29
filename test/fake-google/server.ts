@@ -104,12 +104,18 @@ export interface FakeGoogleSwitches {
     | 'drop_after_send'
     | 'not_json'
     | 'redirect'
+    /**
+     * HTTP 421 Misdirected Request to the first tools/call, then normal. The
+     * Fetch standard has a client send a request again on a new connection
+     * after a 421; tool-permit must not.
+     */
+    | 'status_421'
   /** Answer 401 to every tools/call, whatever the token. */
   rejectAllTokens: boolean
   /** Answer the MCP endpoint as Server-Sent Events instead of JSON. Google does both. */
   sse: boolean
-  /** What the token endpoint does with a refresh. */
-  refresh: 'normal' | 'invalid_grant'
+  /** What the token endpoint does with a refresh. `status_421`: HTTP 421 to the first refresh, then normal. */
+  refresh: 'normal' | 'invalid_grant' | 'status_421'
   /** What the token endpoint does with an authorization code. */
   codeExchange: 'normal' | 'no_refresh_token' | 'no_id_token' | 'redirect'
   /** How the id_token is made. */
@@ -461,6 +467,10 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
 
     if (form.grant_type === 'refresh_token') {
       if (releaseRefresh) await releaseRefresh
+      if (fake.switches.refresh === 'status_421') {
+        fake.switches.refresh = 'normal'
+        return send(res, 421, { error: 'misdirected_request' })
+      }
       const refresh = refreshTokens.get(form.refresh_token ?? '')
       if (fake.switches.refresh === 'invalid_grant' || !refresh) {
         return grant('invalid_grant', 'Token has been expired or revoked.')
@@ -545,6 +555,10 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
 
   const toolsCall = (req: IncomingMessage, rec: RecordedRequest, res: ServerResponse, rpc: Record<string, unknown>) => {
     const id = rpc.id
+    if (fake.switches.toolCall === 'status_421') {
+      fake.switches.toolCall = 'normal'
+      return send(res, 421, { error: { code: 421, message: 'Misdirected Request', status: 'MISDIRECTED' } })
+    }
     const header = rec.headers.authorization ?? ''
     const access = header.startsWith('Bearer ') ? accessTokens.get(header.slice(7)) : undefined
     if (!access || access.expired || fake.switches.rejectAllTokens) {
