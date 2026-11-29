@@ -94,7 +94,7 @@ export function createNotifier(deps: Deps, options: NotifierOptions = {}): Notif
   const send: PushSender = options.send ?? ((target, payload, requestOptions) => sendNotification(target, payload, requestOptions))
 
   /** Sends `payload` to each subscription of `profile`. Returns how many the push service accepted. */
-  async function sendToProfile(profile: string, payload: PushPayload, event: string): Promise<number> {
+  async function sendToProfile(profile: string, payload: PushPayload, kind: 'call_waiting' | 'test'): Promise<number> {
     // No keys: push is off in this deployment. Not an error.
     if (config.vapid === null) return 0
     const vapid = config.vapid
@@ -107,7 +107,7 @@ export function createNotifier(deps: Deps, options: NotifierOptions = {}): Notif
       )
       rows = result.rows
     } catch (error) {
-      log.error('push_failed', { event, profile, error: errorName(error) })
+      log.error('push_failed', { kind, profile, error: errorName(error) })
       return 0
     }
     if (rows.length === 0) return 0
@@ -141,13 +141,13 @@ export function createNotifier(deps: Deps, options: NotifierOptions = {}): Notif
           await pool.query('DELETE FROM push_subscriptions WHERE id = $1 AND profile = $2', [row.id, profile])
           log.info('push_subscription_gone', { profile, subscription: row.id, status })
         } catch (error) {
-          log.error('push_failed', { event, profile, error: errorName(error) })
+          log.error('push_failed', { kind, profile, error: errorName(error) })
         }
       } else {
-        log.warn('push_send_failed', { event, profile, subscription: row.id, status, error: status === null ? errorName(outcome.reason) : null })
+        log.warn('push_send_failed', { kind, profile, subscription: row.id, status, error: status === null ? errorName(outcome.reason) : null })
       }
     }
-    log.info('push_sent', { event, profile, devices: rows.length, sent })
+    log.info('push_sent', { kind, profile, devices: rows.length, sent })
     return sent
   }
 
@@ -161,14 +161,14 @@ export function createNotifier(deps: Deps, options: NotifierOptions = {}): Notif
         }
         await sendToProfile(profile, callPayload(call), 'call_waiting')
       } catch (error) {
-        log.error('push_failed', { event: 'call_waiting', profile, error: errorName(error) })
+        log.error('push_failed', { kind: 'call_waiting', profile, error: errorName(error) })
       }
     },
     async sendTest(profile) {
       try {
         return await sendToProfile(profile, TEST_PAYLOAD, 'test')
       } catch (error) {
-        log.error('push_failed', { event: 'test', profile, error: errorName(error) })
+        log.error('push_failed', { kind: 'test', profile, error: errorName(error) })
         return 0
       }
     },
