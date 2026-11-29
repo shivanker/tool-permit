@@ -180,3 +180,14 @@ export interface PushSubscriptionBody {
 export interface PushUnsubscribeBody {
   endpoint: string
 }
+
+/**
+ * The JSON payload of a push message, which the service worker (web/public/sw.js)
+ * shows as a notification. It names the agent, the connection and the tool,
+ * never the arguments. `url` is a path of the app, for example `/calls/<id>`.
+ */
+export interface PushPayload {
+  title: string
+  body: string
+  url: string
+}
