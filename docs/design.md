@@ -247,13 +247,15 @@ Every read of a result checks `result_expires_at` itself, so a late job does not
 
 ## The MCP endpoint: `/mcp/<profile>`
 
-Built on `createMcpHandler` from `@modelcontextprotocol/server` with a low-level server made per request, serving 2026-07-28 and, statelessly, the older revisions that Claude Code and Codex may still speak. Responses are JSON, not streams.
+Built on `@modelcontextprotocol/server` with a low-level server made per request. Requests of revision 2026-07-28 go to `createMcpHandler`; older ones (which Claude Code and Codex may still speak, with `initialize`) go to the SDK's per-request transport without a session, chosen by the SDK's own `isLegacyRequest`. Both answer in JSON, not streams. On 2026-07-28 the SDK itself refuses a request whose `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header disagrees with its body.
+
+Every refusal before the SDK is a JSON-RPC error body with the matching HTTP status (401, 403, 405, 413, 415, 429, 503).
 
 A request passes these steps in order. A failure at any step ends the request.
 
 1. **Host.** The request's host is the MCP host name. On that host name every path except `/mcp/<profile>` is 404. On the app host name `/mcp/*` is 404.
 2. **Method and headers.** Only `POST`. A request with a `Cookie` or an `Origin` header is refused (403): no browser may drive this endpoint.
-3. **Key.** `Authorization: Bearer tpk_<43 characters>`. The server looks up the SHA-256 of the key. The agent must exist, be enabled, and its profile must equal the profile in the path. Every failure gives the same 401, before the body is read.
+3. **Key.** `Authorization: Bearer tpk_<43 characters>`. The server looks up the SHA-256 of the key. The agent must exist, be enabled, its profile must equal the profile in the path, and that profile must be in the configuration. One query checks all of it, and every failure gives the same 401, before the body is read.
 4. **Budget.** One request from the agent's budget, or 429.
 5. **Body.** At most 256 KiB, and valid UTF-8. `src/core/strict-json.ts` reads it twice: `jsonc-parser`'s visitor (comments and trailing commas off) walks it and refuses a key that repeats in one object, at any depth and whatever the values; then `JSON.parse` parses it. One object, never a batch.
 6. **Method list and envelope.** `tools/list`, `tools/call`, and what the protocol itself needs: `server/discover`, `initialize`, `notifications/initialized`, `ping`, `notifications/cancelled`. Anything else gets `-32601`. Each method has its own strict Zod schema, which refuses unknown fields: a request has `jsonrpc`, `id` (a string, or an integer a double holds exactly), `method` and `params`; a notification has no `id`. For `tools/call`, `params` may hold only `name`, `arguments` and `_meta`. `_meta` may hold anything: it is never forwarded.
@@ -272,7 +274,8 @@ Only `name` and the validated `arguments` ever reach a tool server. Headers, `_m
 2. Deny: record a `denied` row without arguments, return an error result.
 3. Allow: insert as `approved`, call `Executor.run`, return the outcome.
 4. Ask: insert as `pending` (with limits), send a push to the profile's devices, then hold.
-5. **The hold:** until 45 s after the request arrived, read the call's status with backoff (250 ms, growing by half, at most 2 s). Stop when the status is final, or when the client goes away. Set `waiting_until` so the owner's card knows whether an agent is waiting.
+5. **The hold:** until 45 s after the request arrived, read the call's status with backoff (250 ms, growing by half, at most 2 s). Stop when the status is final, or when the client goes away. `waiting_until` is set once, to the hold's end, and cleared when the hold ends for any reason, so the owner's card knows whether an agent is waiting. A poll is one statement (`pollAgentCall`), so a hold that nobody answers costs about 40 statements. The 45 s are measured on the server, as the length of one request; they are never compared with a time in the database.
+   A run that the request itself starts (an allow rule, or an approved call that nobody is running) is also given only until the hold's end: the agent then gets the in-progress receipt and the run goes on. On Vercel the entry hands such a run to `waitUntil`, so the instance is not frozen under it.
 6. Answer by status:
 
 | Status | Result for the agent |
