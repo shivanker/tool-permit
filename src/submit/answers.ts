@@ -181,7 +181,7 @@ export function answerFor(call: Call, historyKey: Buffer, exposedName: string): 
       }
       return errorResult(
         `The owner denied this call. It did not run. ` +
-          `${call.denyReason !== null && call.denyReason !== '' ? `The owner's reason: ${call.denyReason}` : 'The owner gave no reason.'} ` +
+          `${call.denyReason !== null && call.denyReason !== '' ? `The owner's reason: "${call.denyReason}".` : 'The owner gave no reason.'} ` +
           'Do not retry this call. Ask the user how to continue.',
       )
     case 'expired':
@@ -196,7 +196,7 @@ export function answerFor(call: Call, historyKey: Buffer, exposedName: string): 
       const text = errorText(openCallResult(historyKey, call))
       return errorResult(
         `This call may or may not have been sent: tool-permit cannot tell whether it ran. ` +
-          `${text !== null ? `The tool server said: ${text} ` : ''}` +
+          `${text !== null ? `The tool server said: "${text}". ` : ''}` +
           'Do not retry. Ask the user to check the Sent folder.',
       )
     }
