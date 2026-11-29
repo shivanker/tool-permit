@@ -225,7 +225,12 @@ export function buildAuth(deps: Deps) {
           before: async (session) => {
             let profile: unknown = null
             try {
-              const found = await pool.query<{ profile: string }>('SELECT profile FROM "user" WHERE id = $1', [session.userId])
+              // In Better Auth's open transaction when there is one (a
+              // registration), so the check needs no second connection
+              // from the pool while that one is held.
+              const found = await sql<{ profile: string }>`SELECT profile FROM "user" WHERE id = ${session.userId}`.execute(
+                openTransaction.getStore() ?? kysely,
+              )
               profile = found.rows[0]?.profile
             } catch (error) {
               log.error('session_profile_check_failed', { error: errorName(error) })
