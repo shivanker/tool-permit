@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { createApp } from '../src/app.ts'
+import { createApp } from '../src/create-app.ts'
 import { createLogger } from '../src/core/log.ts'
 import { migrate, syncProfiles } from '../src/migrate.ts'
 import { testConfig } from './helpers/config.ts'

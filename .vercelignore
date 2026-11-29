@@ -1,0 +1,8 @@
+# Not part of the deployment. A leading slash means "at the top only":
+# web/test is needed, because the web app's build checks its types.
+/plan.md
+/.tools
+.env*
+/docs
+/test
+/deploy

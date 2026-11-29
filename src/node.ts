@@ -2,7 +2,7 @@
 // On Vercel, src/index.ts is the entry and the CDN serves public/.
 
 import { serve } from '@hono/node-server'
-import { createApp } from './app.ts'
+import { createApp } from './create-app.ts'
 import { loadConfig } from './config.ts'
 import { createLogger } from './core/log.ts'
 import { createPool } from './db.ts'

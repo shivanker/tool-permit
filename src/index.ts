@@ -5,7 +5,8 @@
 // fails: nothing is served with a half-read configuration.
 
 import { attachDatabasePool } from '@vercel/functions'
-import { createApp } from './app.ts'
+import { Hono } from 'hono'
+import { createApp } from './create-app.ts'
 import { loadConfig } from './config.ts'
 import { createLogger } from './core/log.ts'
 import { createPool } from './db.ts'
@@ -15,6 +16,10 @@ const pool = createPool(config.shared.databaseUrl)
 // Lets Vercel close idle connections before it freezes the instance.
 attachDatabasePool(pool)
 
-const app = createApp({ config, pool, log: createLogger() })
+// Vercel accepts this file as the entry only if it imports hono itself, so
+// a Hono made here hands every request to the app that create-app.ts builds.
+const inner = createApp({ config, pool, log: createLogger() })
+const app = new Hono()
+app.all('*', (c) => inner.fetch(c.req.raw))
 
 export default app

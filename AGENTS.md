@@ -8,7 +8,7 @@ tool-permit v2 is a TypeScript server that holds the owner's credentials, shows 
 
 - `src/`: the server (TypeScript on Node 24, Hono).
   - `index.ts`: the entry for Vercel. `node.ts`: the entry for Docker. `cli.ts`: `migrate`, `setup-link`, `prune`.
-  - `app.ts`: builds the app. The only file that wires the three modules together.
+  - `create-app.ts`: builds the app. The only file that wires the three modules together.
   - `config.ts`: the configuration. The only file that reads `process.env`.
   - `db.ts`, `migrate.ts`: the Postgres pool, a transaction helper, and the migration runner.
   - `core/`: code that the three modules share. It holds no vault key.

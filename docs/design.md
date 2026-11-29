@@ -26,7 +26,7 @@ src/
   index.ts              Vercel entry: export default app
   node.ts               Node entry for Docker: @hono/node-server
   cli.ts                migrate, setup-link, prune
-  app.ts                builds the Hono app; the only file that wires the three modules together
+  create-app.ts         builds the Hono app; the only file that wires the three modules together
   config.ts             the only file that reads process.env
   db.ts                 pg pool and a transaction helper
   migrate.ts            runs migrations/*.sql in order
@@ -58,7 +58,7 @@ Rules, each checked by `test/boundaries.test.ts`:
 
 - `submit` and `decide` import from `core` and from themselves. They never import from `execute` or from each other.
 - `execute` imports from `core` and from itself.
-- `process.env` appears only in `src/config.ts`. `loadConfig()` returns `{ shared, execute }`. `app.ts` hands `execute` (vault key, Google client id and secret) only to `createExecutor`.
+- `process.env` appears only in `src/config.ts`. `loadConfig()` returns `{ shared, execute }`. `create-app.ts` hands `execute` (vault key, Google client id and secret) only to `createExecutor`.
 - Only `src/execute/vault.ts` reads or writes the `secrets` table.
 - Every `UPDATE` of `calls.status` is in `src/core/calls.ts`.
 
@@ -361,7 +361,7 @@ Read once, in `src/config.ts`, with a Zod schema. If a value is missing or wrong
 
 ## Hosting
 
-**Vercel.** One project. `src/index.ts` is the function. `vercel.json` sets the build command (build `web/` into `public/`, then run `migrate` with the unpooled URL), the security headers for static files (the same content security policy that `app.ts` sends), a rewrite of app routes to `index.html`, and the daily cron. Two production domains point at the project: one is `APP_ORIGIN`, the other `MCP_ORIGIN`.
+**Vercel.** One project. `src/index.ts` is the function. `vercel.json` sets the build command (build `web/` into `public/`, then run `migrate` with the unpooled URL), the security headers for static files (the same content security policy that `create-app.ts` sends), a rewrite of app routes to `index.html`, and the daily cron. Two production domains point at the project: one is `APP_ORIGIN`, the other `MCP_ORIGIN`.
 
 **Docker.** `deploy/Dockerfile` builds `web/` and runs `node src/node.ts`, which also serves `public/`. `deploy/compose.yaml` adds Postgres. The container runs `migrate` when it starts and `prune` once a day from a timer in `node.ts`.
 
