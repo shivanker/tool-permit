@@ -72,7 +72,8 @@ describe('security headers on the app host name', () => {
       ['error', await get(app, local.app, '/api/auth/boom')],
       ['mcp on the app host', await get(app, local.app, '/mcp/alice')],
     ]
-    expect(answers.map(([, res]) => res.status)).toEqual([200, 200, 200, 404, 404, 500, 404])
+    // /api/nope is 401: signed out, the owner's API says nothing about which routes exist.
+    expect(answers.map(([, res]) => res.status)).toEqual([200, 200, 200, 401, 404, 500, 404])
     for (const [label, res] of answers) expectAppHeaders(res, label)
   })
 

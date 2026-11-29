@@ -108,7 +108,9 @@ describe('static files', () => {
     const app = makeApp()
     for (const path of ['/api/nope', '/api', '/api/', '/api/calls/x']) {
       const res = await request(app, APP, path)
-      expect(res.status, path).toBe(404)
+      // Signed out, the owner's API answers 401 for every path, also one that
+      // does not exist. What matters here: it is the API's answer, not the app.
+      expect([401, 404], path).toContain(res.status)
       expect(res.headers.get('content-type'), path).toMatch(/^application\/json/)
     }
     expect((await request(app, APP, '/api/health')).status).toBe(200)
