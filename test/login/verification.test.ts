@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { createSetupToken } from '../../src/decide/setup.ts'
-import { Authenticator, Browser, enrol, registerPasskey, signInWithPasskey } from '../helpers/login.ts'
+import { Authenticator, Browser, enrol, registerPasskey, signInWithPasskey, ticketFor } from '../helpers/login.ts'
 import { countRows, passkeysOf, unusedTokens, useLoginFixture } from './fixture.ts'
 
 const f = useLoginFixture()
@@ -64,7 +64,9 @@ describe('registration', () => {
 
   it('the options ask the authenticator for user verification and a discoverable credential', async () => {
     const token = await createSetupToken(f.db.pool, 'alice', false)
-    const response = await newBrowser().request('GET', '/api/auth/passkey/generate-register-options', { query: { context: token } })
+    const browser = newBrowser()
+    const ticket = await ticketFor(browser, token)
+    const response = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: ticket } })
     const options = (await response.json()) as { rp: unknown; authenticatorSelection: unknown }
     expect(options.rp).toEqual({ id: 'localhost', name: 'tool-permit' })
     expect(options.authenticatorSelection).toMatchObject({ residentKey: 'required', requireResidentKey: true, userVerification: 'required' })

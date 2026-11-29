@@ -125,18 +125,47 @@ export class Authenticator {
 }
 
 export interface CeremonyOptions {
-  /** The setup token, as the setup page passes it. */
+  /**
+   * The setup token, as the setup page has it. It is traded for a ticket
+   * first (POST /api/auth/setup/start), and the ticket goes to the
+   * registration as `context`, as the setup page does it.
+   */
   token?: string
+  /** Sent as `context` as it is, with no start step. For tests of what the server takes as `context`. */
+  context?: string
   /** The origin the authenticator puts in its response. Defaults to the app's origin. */
   origin?: string
   /** Defaults to true, as the web app must send it. */
   createSession?: boolean
 }
 
-/** What the web app does to register a passkey: options, then the authenticator, then verify. Returns the verify response. */
+/** What the setup page does first with the token from its link. The browser keeps the nonce cookie. */
+export function startSetup(browser: Browser, token: string, options: RequestOptions = {}): Promise<Response> {
+  return browser.request('POST', '/api/auth/setup/start', { body: { token }, ...options })
+}
+
+/** startSetup, and the ticket from its answer. Throws if the start was refused. */
+export async function ticketFor(browser: Browser, token: string): Promise<string> {
+  const response = await startSetup(browser, token)
+  if (response.status !== 200) throw new Error(`setup/start answered ${response.status}`)
+  const { ticket } = (await response.json()) as { ticket: string }
+  return ticket
+}
+
+/**
+ * What the web app does to register a passkey: with a setup token, the start
+ * step; then the options, the authenticator, and verify. Returns the verify
+ * response, or the first response that was not 200.
+ */
 export async function registerPasskey(browser: Browser, authenticator: Authenticator, options: CeremonyOptions = {}): Promise<Response> {
+  let context = options.context
+  if (options.token !== undefined) {
+    const started = await startSetup(browser, options.token)
+    if (started.status !== 200) return started
+    context = ((await started.json()) as { ticket: string }).ticket
+  }
   const optionsResponse = await browser.request('GET', '/api/auth/passkey/generate-register-options', {
-    query: options.token === undefined ? {} : { context: options.token },
+    query: context === undefined ? {} : { context },
   })
   if (optionsResponse.status !== 200) return optionsResponse
   const response = authenticator.create(options.origin ?? browser.appOrigin, await optionsResponse.json())

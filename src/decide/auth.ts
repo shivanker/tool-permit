@@ -6,8 +6,10 @@
 //
 //   1. its configuration: passkeys only, a fixed origin, user verification
 //      required, strict cookies, rate limits in the database;
-//   2. the check of a one-time setup link (`resolveUser` and
-//      `afterVerification` of the passkey plugin);
+//   2. the check of a one-time setup link: a route of our own that trades
+//      the link's token for a short ticket (`POST /setup/start`), and the
+//      check of that ticket in `resolveUser` and `afterVerification` of the
+//      passkey plugin;
 //   3. an allow-list of routes in front of Better Auth's handler, so that the
 //      many endpoints it registers that we do not use answer 404.
 //
@@ -18,11 +20,14 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { passkey } from '@better-auth/passkey'
 import { betterAuth } from 'better-auth'
 import { APIError, getSessionFromCtx } from 'better-auth/api'
-import { Hono } from 'hono'
+import { type Context, Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
+import { setCookie } from 'hono/cookie'
 import { Kysely, PostgresDialect, sql, type Transaction } from 'kysely'
 import { errorName } from '../core/log.ts'
+import { strictParse } from '../core/strict-json.ts'
 import type { Deps } from '../core/types.ts'
-import { hashSetupToken, parseSetupToken } from './setup.ts'
+import { hashSetupToken, parseRandomValue, parseSetupToken, randomValue, sha256 } from './setup.ts'
 
 /** A signed-in owner. Every query of the decide module filters by `profile`. */
 export interface OwnerSession {
@@ -50,6 +55,8 @@ export const AUTH_BASE_PATH = '/api/auth'
  * with it. The list is in docs/design.md; keep the two the same.
  */
 export const ALLOWED_ROUTES: readonly string[] = [
+  // Ours, not Better Auth's: see `startSetup`.
+  'POST /setup/start',
   'GET /passkey/generate-register-options',
   'POST /passkey/verify-registration',
   'GET /passkey/generate-authenticate-options',
@@ -72,6 +79,15 @@ export const FRESH_SESSION_SECONDS = 10 * 60
 /** Rate limits, per client IP and path, kept in the `rateLimit` table. */
 const RATE_LIMIT = { window: 60, max: 60 }
 const PASSKEY_RATE_LIMIT = { window: 60, max: 10 }
+
+/** How long a setup ticket, and the nonce cookie that goes with it, work. */
+export const SETUP_TICKET_SECONDS = 5 * 60
+
+/** The largest body that POST /setup/start reads. `{"token":"<43 characters>"}` is 54 bytes. */
+const SETUP_START_MAX_BYTES = 1024
+
+/** The one answer to every refused POST /setup/start. It never says which check failed. */
+const NOT_ALLOWED = { error: 'not allowed' }
 
 /**
  * The database transaction that Better Auth has open, if any.
@@ -124,6 +140,11 @@ export function buildAuth(deps: Deps) {
   const secure = new URL(origin).protocol === 'https:'
 
   const kysely = new TrackedKysely({ dialect: new PostgresDialect({ pool }) })
+
+  // The cookie that ties a setup ticket to the browser that asked for it.
+  // Named like Better Auth's cookies, with the __Secure- prefix where the
+  // cookie is Secure.
+  const nonceCookie = `${secure ? '__Secure-' : ''}tool-permit.setup_nonce`
 
   // The profiles in the configuration. A profile that was removed from it
   // keeps its rows in the database (its history points at them), but it must
@@ -206,7 +227,9 @@ export function buildAuth(deps: Deps) {
       enabled: true,
       storage: 'database',
       ...RATE_LIMIT,
-      customRules: { '/passkey/*': PASSKEY_RATE_LIMIT },
+      // `/setup/start` is our route, not Better Auth's; `startSetup` runs a
+      // stand-in request through Better Auth so that this rule counts it.
+      customRules: { '/passkey/*': PASSKEY_RATE_LIMIT, '/setup/start': PASSKEY_RATE_LIMIT },
     },
 
     telemetry: { enabled: false },
@@ -235,10 +258,13 @@ export function buildAuth(deps: Deps) {
         },
         registration: {
           // Registration without a session is allowed, but only through
-          // `resolveUser`, which accepts only a valid setup token.
+          // `resolveUser`, which accepts only a live setup ticket that comes
+          // with its nonce cookie. Never the setup token itself: the plugin
+          // carries `context` in the URL of the options request and stores
+          // it in the `verification` table.
           requireSession: false,
-          resolveUser: async ({ context }) => {
-            const user = await findSetupUser(context)
+          resolveUser: async ({ ctx, context }) => {
+            const user = await findTicketUser(context, ctx.getCookie(nonceCookie))
             if (user === null) throw refused()
             return user
           },
@@ -252,7 +278,7 @@ export function buildAuth(deps: Deps) {
             if (session !== null) {
               await checkSignedInAdd(trx, user.id, session.session.id)
             } else {
-              await consumeSetupToken(trx, user.id, context)
+              await consumeTicket(trx, user.id, context, ctx.getCookie(nonceCookie))
             }
           },
         },
@@ -261,28 +287,123 @@ export function buildAuth(deps: Deps) {
   })
 
   /**
-   * The user that a setup token may register a passkey for, or null. Called
-   * when the browser asks for registration options without a session. The
-   * real check is repeated in `consumeSetupToken`, under a lock.
+   * The conditions under which the setup token `t`, of the profile whose
+   * user is `u`, may still enrol a passkey: unused and unexpired by the
+   * database clock, of a configured profile, and, unless it is a recovery
+   * token, only while the profile has no passkey. That last part is what
+   * makes a second ordinary link, made before the first was used, dead once
+   * the first is used.
    */
-  async function findSetupUser(context: string | null | undefined) {
-    const token = parseSetupToken(context)
-    if (token === null) return null
+  const tokenIsGood = sql`t.used_at IS NULL AND t.expires_at > clock_timestamp()
+    AND t.profile = ANY(${[...configured]}::text[])
+    AND (t.recover OR NOT EXISTS (SELECT 1 FROM passkey p WHERE p."userId" = u.id))`
+
+  /** The same for a ticket `k`: unexpired, with the request's nonce, and its token `t` still good. */
+  const ticketIsGood = (ticket: string, nonce: string) => sql`
+    k.ticket_hash = ${sha256(ticket)} AND k.nonce_hash = ${sha256(nonce)}
+    AND k.expires_at > clock_timestamp() AND k.profile = t.profile AND ${tokenIsGood}`
+
+  /**
+   * POST /setup/start, `{ "token": "<setup token>" }`. Checks the token and,
+   * if it may enrol, makes a ticket that stands in for it during the
+   * enrolment: 256 random bits, valid SETUP_TICKET_SECONDS, usable only with
+   * a nonce cookie set on this answer. Only the hashes of the ticket and the
+   * nonce are stored. The answer is `{ ticket }`.
+   *
+   * This is not a session and holds no right of its own: the ticket only
+   * says which setup token this browser presented, and the token is checked
+   * again each time the ticket is used.
+   */
+  async function startSetup(c: Context): Promise<Response> {
+    const refuse = () => c.json(NOT_ALLOWED, 401)
     try {
-      const found = await pool.query<{ id: string; profile: string; name: string; recover: boolean; passkeys: number }>(
-        `SELECT u.id, u.profile, u.name, t.recover,
-                (SELECT count(*) FROM passkey p WHERE p."userId" = u.id)::int AS passkeys
-         FROM setup_tokens t JOIN "user" u ON u.profile = t.profile
-         WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > clock_timestamp()
-           AND t.profile = ANY($2::text[])`,
-        [hashSetupToken(token), configured],
-      )
+      // Only the app's page calls this: its Origin, and a JSON body (which a
+      // cross-site form cannot send).
+      if (c.req.header('origin') !== origin) return refuse()
+      const mediaType = (c.req.header('content-type') ?? '').split(';')[0]?.trim().toLowerCase()
+      if (mediaType !== 'application/json') return refuse()
+
+      const limited = await rateLimit(c.req.raw)
+      if (limited !== null) return limited
+
+      // Exactly {"token": "..."}: no other key, no repeated key.
+      const parsed = strictParse(await c.req.text())
+      if (!parsed.ok) return refuse()
+      const body = parsed.value
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) return refuse()
+      if (Object.keys(body).length !== 1) return refuse()
+      const token = parseSetupToken((body as { token?: unknown }).token)
+      if (token === null) return refuse()
+
+      const ticket = randomValue()
+      const nonce = randomValue()
+      // The check and the insert in one statement: a ticket exists only for
+      // a token that was good at that moment.
+      const made = await sql<{ profile: string }>`
+        INSERT INTO setup_tickets (ticket_hash, token_hash, profile, nonce_hash, expires_at)
+        SELECT ${sha256(ticket)}, t.token_hash, t.profile, ${sha256(nonce)},
+               clock_timestamp() + make_interval(secs => ${SETUP_TICKET_SECONDS})
+        FROM setup_tokens t JOIN "user" u ON u.profile = t.profile
+        WHERE t.token_hash = ${hashSetupToken(token)} AND ${tokenIsGood}
+        RETURNING profile`.execute(kysely)
+      if (made.rows.length !== 1) return refuse()
+
+      setCookie(c, nonceCookie, nonce, {
+        httpOnly: true,
+        sameSite: 'Strict',
+        secure,
+        // Sent only to the login routes, where the ticket is checked.
+        path: AUTH_BASE_PATH,
+        maxAge: SETUP_TICKET_SECONDS,
+      })
+      c.header('Cache-Control', 'no-store')
+      return c.json({ ticket })
+    } catch (error) {
+      log.error('setup_start_failed', { error: errorName(error) })
+      return refuse()
+    }
+  }
+
+  /**
+   * Better Auth's rate limit, for a route that is not Better Auth's. Its
+   * limiter is not exported, but it runs on every request its handler gets,
+   * before it looks for an endpoint. So a stand-in request with the same
+   * path and client address is counted under the `/setup/start` rule, and
+   * then answers 404, as there is no such endpoint in Better Auth. Returns
+   * Better Auth's 429 when the limit is reached, or null to go on. Any other
+   * answer means Better Auth changed: throw, which refuses.
+   */
+  async function rateLimit(request: Request): Promise<Response | null> {
+    const headers = new Headers()
+    const forwarded = request.headers.get('x-forwarded-for')
+    if (forwarded !== null) headers.set('x-forwarded-for', forwarded)
+    const answer = await auth.handler(new Request(request.url, { method: 'POST', headers }))
+    if (answer.status === 429) return answer
+    if (answer.status === 404) return null
+    throw new Error(`the rate-limit stand-in answered ${answer.status}`)
+  }
+
+  /**
+   * The user that a setup ticket may register a passkey for, or null. Called
+   * when the browser asks for registration options without a session. The
+   * real check is repeated in `consumeTicket`, under a lock.
+   */
+  async function findTicketUser(context: unknown, nonceValue: unknown) {
+    const ticket = parseRandomValue(context)
+    const nonce = parseRandomValue(nonceValue)
+    if (ticket === null || nonce === null) return null
+    try {
+      const found = await sql<{ id: string; profile: string; name: string }>`
+        SELECT u.id, u.profile, u.name
+        FROM setup_tickets k
+        JOIN setup_tokens t ON t.token_hash = k.token_hash
+        JOIN "user" u ON u.profile = t.profile
+        WHERE ${ticketIsGood(ticket, nonce)}`.execute(kysely)
       const row = found.rows[0]
       if (row === undefined) return null
-      if (!row.recover && row.passkeys > 0) return null
       return { id: row.id, name: row.profile, displayName: row.name }
     } catch (error) {
-      log.error('setup_token_check_failed', { error: errorName(error) })
+      log.error('setup_ticket_check_failed', { error: errorName(error) })
       return null
     }
   }
@@ -291,12 +412,12 @@ export function buildAuth(deps: Deps) {
    * A registration through a setup link. Runs in the transaction that then
    * stores the passkey and creates the session; throwing rolls all of it back.
    */
-  async function consumeSetupToken(trx: Transaction<AnyDB>, userId: string, context: string | null | undefined) {
-    const token = parseSetupToken(context)
-    if (token === null) throw refused()
-    const hash = hashSetupToken(token)
+  async function consumeTicket(trx: Transaction<AnyDB>, userId: string, context: unknown, nonceValue: unknown) {
+    const ticket = parseRandomValue(context)
+    const nonce = parseRandomValue(nonceValue)
+    if (ticket === null || nonce === null) throw refused()
 
-    const owner = await sql<{ profile: string }>`SELECT profile FROM setup_tokens WHERE token_hash = ${hash}`.execute(trx)
+    const owner = await sql<{ profile: string }>`SELECT profile FROM setup_tickets WHERE ticket_hash = ${sha256(ticket)}`.execute(trx)
     const profile = owner.rows[0]?.profile
     if (profile === undefined || !isConfigured(profile)) throw refused()
 
@@ -306,23 +427,20 @@ export function buildAuth(deps: Deps) {
     const locked = await sql<{ id: string }>`SELECT id FROM "user" WHERE profile = ${profile} FOR UPDATE`.execute(trx)
     if (locked.rows[0]?.id !== userId) throw refused()
 
-    // The token again, now under the lock: unused and unexpired, by the database clock.
+    // The ticket and its token again, now under the lock.
     const live = await sql<{ recover: boolean }>`
-      SELECT recover FROM setup_tokens
-      WHERE token_hash = ${hash} AND profile = ${profile}
-        AND used_at IS NULL AND expires_at > clock_timestamp()`.execute(trx)
-    const row = live.rows[0]
-    if (row === undefined) throw refused()
+      SELECT t.recover
+      FROM setup_tickets k
+      JOIN setup_tokens t ON t.token_hash = k.token_hash
+      JOIN "user" u ON u.profile = t.profile
+      WHERE u.id = ${userId} AND ${ticketIsGood(ticket, nonce)}`.execute(trx)
+    if (live.rows.length !== 1) throw refused()
 
-    // An ordinary token works only while the profile has no passkey; that is
-    // what makes a second link, made before the first was used, dead once the
-    // first is used. A recovery token works when passkeys exist.
-    if (!row.recover && (await countPasskeys(trx, userId)) > 0) throw refused()
-
-    // Using one token uses them all.
+    // Using one token uses them all, and so ends every ticket of the profile.
     await sql`
       UPDATE setup_tokens SET used_at = clock_timestamp()
       WHERE profile = ${profile} AND used_at IS NULL`.execute(trx)
+    await sql`DELETE FROM setup_tickets WHERE profile = ${profile}`.execute(trx)
   }
 
   /**
@@ -354,13 +472,26 @@ export function buildAuth(deps: Deps) {
 
   const allowed = new Set(ALLOWED_ROUTES)
   const routes = new Hono()
+  // Our own route. Hono's routing picks it; the exact path is checked again
+  // below, as for every other route. The body limit counts the bytes as
+  // they arrive, whatever Content-Length says.
+  routes.post(
+    '/setup/start',
+    bodyLimit({ maxSize: SETUP_START_MAX_BYTES, onError: (c) => c.json(NOT_ALLOWED, 401) }),
+    async (c) => {
+      if (new URL(c.req.url).pathname !== `${AUTH_BASE_PATH}/setup/start`) return c.json({ error: 'not found' }, 404)
+      return startSetup(c)
+    },
+  )
   routes.all('*', async (c) => {
     // The exact path as the browser sent it, not decoded or normalised:
     // Better Auth gets the same request and so the same path.
     const path = new URL(c.req.url).pathname
     const inside = path.startsWith(`${AUTH_BASE_PATH}/`) ? path.slice(AUTH_BASE_PATH.length) : null
     // c.req.method, not Hono's routing, which would let HEAD through as GET.
-    if (inside === null || !allowed.has(`${c.req.method} ${inside}`)) {
+    // `POST /setup/start` is in the list but handled above; a request that
+    // reaches this point with it is spelled differently and is not ours.
+    if (inside === null || inside === '/setup/start' || !allowed.has(`${c.req.method} ${inside}`)) {
       return c.json({ error: 'not found' }, 404)
     }
     return auth.handler(c.req.raw)

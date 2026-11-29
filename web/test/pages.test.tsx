@@ -8,7 +8,7 @@ import { button, click, fakeApi, flush, render, signedIn, type } from './helpers
 // The passkey ceremony needs a real authenticator, so the tests replace the
 // module that talks to Better Auth and check what the pages hand to it.
 const auth = vi.hoisted(() => ({
-  registerWithSetupToken: vi.fn(),
+  registerWithTicket: vi.fn(),
   addPasskey: vi.fn(),
   signInWithPasskey: vi.fn(),
   signOut: vi.fn(),
@@ -21,12 +21,14 @@ beforeEach(() => {
 
 // ---- Setup link -------------------------------------------------------------
 
-const TOKEN = 'tok_' + 'Q'.repeat(43)
+const TOKEN = 'Q'.repeat(43)
+const TICKET = 'T'.repeat(43)
+const START = 'POST /api/auth/setup/start'
 
-test('the setup page takes the token from the fragment, clears the address bar, and passes it as context', async () => {
+test('the setup page takes the token from the fragment, clears the address bar, trades it for a ticket and registers with the ticket', async () => {
   window.history.replaceState(null, '', `/setup#${TOKEN}`)
-  const log = fakeApi({})
-  auth.registerWithSetupToken.mockResolvedValue({ ok: true })
+  const log = fakeApi({ [START]: { body: { ticket: TICKET } } })
+  auth.registerWithTicket.mockResolvedValue({ ok: true })
   auth.addPasskey.mockResolvedValue({ ok: true })
   const { container } = render(<Setup onSignedIn={() => {}} />)
   await flush()
@@ -35,49 +37,76 @@ test('the setup page takes the token from the fragment, clears the address bar, 
   expect(window.location.hash).toBe('')
   expect(window.location.href).not.toContain(TOKEN)
   expect(window.location.pathname).toBe('/setup')
+  // Nothing is sent before the tap.
+  expect(log).toEqual([])
 
   await click(button(container, 'Create a passkey'))
-  expect(auth.registerWithSetupToken).toHaveBeenCalledExactlyOnceWith(TOKEN)
-  // The page itself sends the token nowhere else.
-  expect(JSON.stringify(log)).not.toContain(TOKEN)
+  // The token goes to the start route, in a JSON body, and nowhere else.
+  expect(log).toEqual([{ method: 'POST', path: '/api/auth/setup/start', body: { token: TOKEN }, contentType: 'application/json' }])
+  // The registration gets the ticket, never the token.
+  expect(auth.registerWithTicket).toHaveBeenCalledExactlyOnceWith(TICKET)
 
-  // Then it offers a backup passkey, added while signed in, without the token.
+  // Then it offers a backup passkey, added while signed in, without either.
   expect(container.textContent).toContain('Add a backup passkey')
   await click(button(container, 'Add a backup passkey'))
   expect(auth.addPasskey).toHaveBeenCalledExactlyOnceWith()
   expect(container.textContent).toContain('The backup passkey is added.')
+  expect(log).toHaveLength(1)
 })
 
 test('the setup token is not kept in storage', async () => {
   window.history.replaceState(null, '', `/setup#${TOKEN}`)
-  auth.registerWithSetupToken.mockResolvedValue({ ok: true })
+  fakeApi({ [START]: { body: { ticket: TICKET } } })
+  auth.registerWithTicket.mockResolvedValue({ ok: true })
   const { container } = render(<Setup onSignedIn={() => {}} />)
   await flush()
   await click(button(container, 'Create a passkey'))
   const stored = JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage })
   expect(stored).not.toContain(TOKEN)
+  expect(stored).not.toContain(TICKET)
 })
 
-test('a used, expired or wrong setup link says so clearly', async () => {
+test('a used, expired or wrong setup link says so clearly, and the passkey prompt is not opened', async () => {
   window.history.replaceState(null, '', `/setup#${TOKEN}`)
-  auth.registerWithSetupToken.mockResolvedValue({
-    ok: false,
-    cancelled: false,
-    code: 'BAD_REQUEST',
-    message: 'invalid setup token',
-  })
+  fakeApi({ [START]: { status: 401, body: { error: 'not allowed' } } })
   const { container } = render(<Setup onSignedIn={() => {}} />)
   await flush()
   await click(button(container, 'Create a passkey'))
+  expect(auth.registerWithTicket).not.toHaveBeenCalled()
   expect(container.textContent).toMatch(/This setup link does not work/)
   expect(container.textContent).toMatch(/used already/)
   expect(container.textContent).toMatch(/24 hours/)
   expect(button(container, 'Create a passkey')).toBeUndefined()
 })
 
-test('a cancelled passkey prompt keeps the link usable', async () => {
+test('a refused registration says the link does not work', async () => {
   window.history.replaceState(null, '', `/setup#${TOKEN}`)
-  auth.registerWithSetupToken
+  fakeApi({ [START]: { body: { ticket: TICKET } } })
+  auth.registerWithTicket.mockResolvedValue({ ok: false, cancelled: false, code: 'UNAUTHORIZED', message: 'not allowed' })
+  const { container } = render(<Setup onSignedIn={() => {}} />)
+  await flush()
+  await click(button(container, 'Create a passkey'))
+  expect(container.textContent).toMatch(/This setup link does not work/)
+})
+
+test('a start that fails for another reason (rate limit, server error) keeps the link usable', async () => {
+  window.history.replaceState(null, '', `/setup#${TOKEN}`)
+  let answers = 0
+  fakeApi({ [START]: () => (++answers === 1 ? { status: 429, body: { message: 'Too many requests' } } : { body: { ticket: TICKET } }) })
+  auth.registerWithTicket.mockResolvedValue({ ok: true })
+  const { container } = render(<Setup onSignedIn={() => {}} />)
+  await flush()
+  await click(button(container, 'Create a passkey'))
+  expect(container.textContent).toMatch(/Try again/)
+  expect(auth.registerWithTicket).not.toHaveBeenCalled()
+  await click(button(container, 'Create a passkey'))
+  expect(auth.registerWithTicket).toHaveBeenCalledExactlyOnceWith(TICKET)
+})
+
+test('a cancelled passkey prompt keeps the link usable, and the next try gets a new ticket', async () => {
+  window.history.replaceState(null, '', `/setup#${TOKEN}`)
+  const log = fakeApi({ [START]: { body: { ticket: TICKET } } })
+  auth.registerWithTicket
     .mockResolvedValueOnce({ ok: false, cancelled: true, code: 'ERROR_CEREMONY_ABORTED', message: 'cancelled' })
     .mockResolvedValueOnce({ ok: true })
   const { container } = render(<Setup onSignedIn={() => {}} />)
@@ -85,8 +114,9 @@ test('a cancelled passkey prompt keeps the link usable', async () => {
   await click(button(container, 'Create a passkey'))
   expect(container.textContent).toMatch(/Try again/)
   await click(button(container, 'Create a passkey'))
-  expect(auth.registerWithSetupToken).toHaveBeenCalledTimes(2)
-  expect(auth.registerWithSetupToken).toHaveBeenLastCalledWith(TOKEN)
+  expect(auth.registerWithTicket).toHaveBeenCalledTimes(2)
+  expect(log.filter((r) => r.path === '/api/auth/setup/start')).toHaveLength(2)
+  expect(log.every((r) => JSON.stringify(r.body) === JSON.stringify({ token: TOKEN }))).toBe(true)
 })
 
 test('the setup page without a token explains what is missing', async () => {

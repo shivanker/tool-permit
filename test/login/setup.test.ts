@@ -6,7 +6,7 @@ import pg from 'pg'
 import { describe, expect, it } from 'vitest'
 import { MAX_PASSKEYS } from '../../src/decide/auth.ts'
 import { createSetupToken, hashSetupToken } from '../../src/decide/setup.ts'
-import { Authenticator, Browser, enrol, registerPasskey } from '../helpers/login.ts'
+import { Authenticator, Browser, enrol, registerPasskey, ticketFor } from '../helpers/login.ts'
 import { countRows, passkeysOf, sessionProfile, unusedTokens, useLoginFixture } from './fixture.ts'
 
 const f = useLoginFixture()
@@ -14,10 +14,11 @@ const f = useLoginFixture()
 const newBrowser = () => new Browser(f.app, f.config.shared.appOrigin)
 const link = (profile: string, recover = false) => createSetupToken(f.db.pool, profile, recover)
 
-/** The first half of a registration through a link: options and the authenticator's answer. `verify` sends it. */
+/** The first half of a registration through a link: the ticket, the options and the authenticator's answer. `verify` sends it. */
 async function startRegistration(token: string) {
   const browser = newBrowser()
-  const options = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: token } })
+  const ticket = await ticketFor(browser, token)
+  const options = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: ticket } })
   expect(options.status).toBe(200)
   const response = new Authenticator().create(f.config.shared.appOrigin, await options.json())
   return {
@@ -114,7 +115,8 @@ describe('setup links', () => {
   it('a link that expires between the options and the verification fails', async () => {
     const token = await link('alice')
     const browser = newBrowser()
-    const options = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: token } })
+    const ticket = await ticketFor(browser, token)
+    const options = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: ticket } })
     expect(options.status).toBe(200)
     await f.db.pool.query(`UPDATE setup_tokens SET expires_at = clock_timestamp() - interval '1 second'`)
     const response = new Authenticator().create(f.config.shared.appOrigin, await options.json())

@@ -184,6 +184,14 @@ export interface CallPage {
 export const api = {
   me: () => call<Me>('GET', '/api/me'),
 
+  /**
+   * The first step of a setup link: trades the link's token for a ticket
+   * that works for 5 minutes, in this browser only (the server sets a
+   * cookie with it). The token goes in the body of this one request and
+   * nowhere else; the ticket is what the passkey registration carries.
+   */
+  startSetup: (token: string) => call<{ ticket: string }>('POST', '/api/auth/setup/start', { token }),
+
   openCalls: () => call<CallPage>('GET', '/api/calls?view=open'),
   history: (before: string | null) =>
     call<CallPage>(

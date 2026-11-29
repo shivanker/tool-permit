@@ -1,11 +1,15 @@
 // The setup link: <app>/setup#<token>, printed by `cli.ts setup-link`. The
 // token is in the fragment, which the browser never sends to the server
 // when it loads the page. This page reads it once, removes it from the
-// address bar, keeps it only in memory, and hands it to the passkey
-// registration as `context`. It is never stored or logged.
+// address bar and keeps it only in memory. On "Create a passkey" it sends
+// the token, in a POST body, to /api/auth/setup/start, which answers a
+// ticket that works for 5 minutes in this browser; the ticket, not the
+// token, goes to the passkey registration as `context`. The token is never
+// stored or logged.
 
 import { useEffect, useRef, useState } from 'react'
-import { addPasskey, type AuthResult, registerWithSetupToken } from './auth'
+import { ApiError, api } from './api'
+import { addPasskey, type AuthResult, registerWithTicket } from './auth'
 import { clearAddress } from './router'
 
 type Step =
@@ -49,7 +53,24 @@ export function Setup({ onSignedIn }: { onSignedIn: () => void }) {
   async function register() {
     if (token.current === null) return
     setBusy(true)
-    const result = await registerWithSetupToken(token.current)
+    // A new ticket for every try: a cancelled prompt leaves the token
+    // unused, and the ticket may have run out meanwhile.
+    let ticket: string
+    try {
+      ticket = (await api.startSetup(token.current)).ticket
+    } catch (e) {
+      setBusy(false)
+      if (e instanceof ApiError && e.status === 401) {
+        // The server refused the token: used, expired or wrong.
+        token.current = null
+        setStep({ kind: 'link-failed', detail: e.message })
+      } else {
+        // Offline, rate limited, or a server error: the token may still be good.
+        setStep({ kind: 'ready', message: 'Could not reach the server. Try again in a minute.' })
+      }
+      return
+    }
+    const result = await registerWithTicket(ticket)
     setBusy(false)
     if (result.ok) {
       // Used: the server has marked it, and this page lets go of it too.

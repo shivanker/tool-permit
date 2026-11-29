@@ -49,13 +49,15 @@ export async function signInWithPasskey(): Promise<AuthResult> {
 }
 
 /**
- * Registers the first passkey with a setup token, without a session. The
- * server checks the token in `resolveUser` and again when it stores the
- * passkey, and `createSession` signs this browser in.
+ * Registers the first passkey with a setup ticket (from api.startSetup),
+ * without a session. Never the setup token itself: the passkey plugin puts
+ * `context` in a URL and stores it on the server. The server checks the
+ * ticket in `resolveUser` and again when it stores the passkey, and
+ * `createSession` signs this browser in.
  */
-export async function registerWithSetupToken(token: string): Promise<AuthResult> {
+export async function registerWithTicket(ticket: string): Promise<AuthResult> {
   try {
-    return outcome(await client.passkey.addPasskey({ context: token, createSession: true }))
+    return outcome(await client.passkey.addPasskey({ context: ticket, createSession: true }))
   } catch (e) {
     return failed(e)
   }

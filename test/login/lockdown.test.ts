@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { createLogger } from '../../src/core/log.ts'
 import { ALLOWED_ROUTES, buildAuth } from '../../src/decide/auth.ts'
 import { createSetupToken } from '../../src/decide/setup.ts'
-import { Authenticator, Browser, enrol, registerPasskey } from '../helpers/login.ts'
+import { Authenticator, Browser, enrol, registerPasskey, ticketFor } from '../helpers/login.ts'
 import { countRows, useLoginFixture } from './fixture.ts'
 
 const f = useLoginFixture()
@@ -36,7 +36,7 @@ describe('lockdown', () => {
   it('Better Auth registered more endpoints than we allow, and the allow-list names only real ones', () => {
     const endpoints = registeredEndpoints()
     const registered = new Set(endpoints.flatMap(({ path, methods }) => methods.map((method) => `${method} ${path}`)))
-    for (const route of ALLOWED_ROUTES) expect(registered).toContain(route)
+    for (const route of ALLOWED_ROUTES) if (route !== 'POST /setup/start') expect(registered).toContain(route)
     // If this fails, Better Auth changed and the list below is worth a look.
     expect(endpoints.length).toBeGreaterThan(ALLOWED_ROUTES.length)
   })
@@ -124,7 +124,8 @@ describe('lockdown', () => {
   it('a POST to an allowed route from another origin is refused', async () => {
     const token = await createSetupToken(f.db.pool, 'alice', false)
     const browser = new Browser(f.app, f.config.shared.appOrigin)
-    const options = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: token } })
+    const ticket = await ticketFor(browser, token)
+    const options = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: ticket } })
     const response = new Authenticator().create(f.config.shared.appOrigin, await options.json())
     const verify = await browser.request('POST', '/api/auth/passkey/verify-registration', {
       body: { response, createSession: true },

@@ -5,8 +5,9 @@
 // stores only its SHA-256 in `setup_tokens`, and prints
 // `<APP_ORIGIN>/setup#<token>`. The token is in the fragment, so the browser
 // does not send it to the server when it loads the page. The setup page then
-// hands it to the passkey registration as `context`; src/decide/auth.ts
-// checks it there.
+// trades it for a short ticket (POST /api/auth/setup/start) and hands the
+// ticket, not the token, to the passkey registration as `context`;
+// src/decide/auth.ts checks both.
 
 import { createHash, randomBytes } from 'node:crypto'
 import type { Deps } from '../core/types.ts'
@@ -16,27 +17,39 @@ import type { Queryable } from '../db.ts'
 export const SETUP_TOKEN_HOURS = 24
 
 /** 256 random bits in base64url, without padding: exactly 43 characters. */
-const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/
+const RANDOM_VALUE_PATTERN = /^[A-Za-z0-9_-]{43}$/
 
-/** The SHA-256 of a token, as stored in `setup_tokens.token_hash`. */
-export function hashSetupToken(token: string): Buffer {
-  return createHash('sha256').update(token, 'utf8').digest()
+/** A new random value of 256 bits. Setup tokens, setup tickets and their nonces are all of this shape. */
+export function randomValue(): string {
+  return randomBytes(32).toString('base64url')
+}
+
+/** The SHA-256 of a value. The tables store only this, and a lookup compares hashes, never the values. */
+export function sha256(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest()
 }
 
 /**
- * Reads a token that came from a browser. Returns null for anything that is
- * not the shape we make, so that nothing odd reaches a query.
+ * Reads a random value (a token, a ticket, a nonce) that came from a
+ * browser. Returns null for anything that is not the shape we make, so that
+ * nothing odd reaches a query.
  */
-export function parseSetupToken(value: unknown): string | null {
-  return typeof value === 'string' && TOKEN_PATTERN.test(value) ? value : null
+export function parseRandomValue(value: unknown): string | null {
+  return typeof value === 'string' && RANDOM_VALUE_PATTERN.test(value) ? value : null
 }
+
+/** The SHA-256 of a token, as stored in `setup_tokens.token_hash`. */
+export const hashSetupToken = sha256
+
+/** Reads a setup token that came from a browser, or null. */
+export const parseSetupToken = parseRandomValue
 
 /**
  * Makes a token for the profile and stores its hash. Returns the token; this
  * is the only place it exists in clear.
  */
 export async function createSetupToken(db: Queryable, profile: string, recover: boolean): Promise<string> {
-  const token = randomBytes(32).toString('base64url')
+  const token = randomValue()
   await db.query(
     `INSERT INTO setup_tokens (token_hash, profile, recover, expires_at)
      VALUES ($1, $2, $3, clock_timestamp() + make_interval(hours => $4))`,
