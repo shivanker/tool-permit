@@ -260,6 +260,8 @@ export interface DailyJobAnswer {
   arguments: number
   oauthFlows: number
   setupTokens: number
+  /** What the login's clean-up deleted, by kind. */
+  login: Record<string, number>
 }
 
 /**

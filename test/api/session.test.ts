@@ -196,6 +196,7 @@ describe('the daily job', () => {
       arguments: expect.any(Number),
       oauthFlows: expect.any(Number),
       setupTokens: expect.any(Number),
+      login: { verifications: expect.any(Number), sessions: expect.any(Number), setupTickets: expect.any(Number), rateLimits: expect.any(Number) },
     })
   })
 

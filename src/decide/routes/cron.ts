@@ -8,6 +8,7 @@ import { Hono } from 'hono'
 import { prune } from '../../core/prune.ts'
 import type { Deps } from '../../core/types.ts'
 import type { DailyJobAnswer } from '../api-types.ts'
+import { pruneLogin } from '../auth.ts'
 
 /** True if the header is exactly `Bearer <secret>`. Compares in constant time. */
 export function cronAuthorized(header: string | undefined, secret: string): boolean {
@@ -19,6 +20,11 @@ export function cronAuthorized(header: string | undefined, secret: string): bool
   return timingSafeEqual(given, expected)
 }
 
+/** `{ a: 1 }` as `{ login_a: 1 }`, for one flat log line. */
+function prefixed(prefix: string, counts: object): Record<string, number> {
+  return Object.fromEntries(Object.entries(counts).map(([key, value]) => [`${prefix}_${key}`, value as number]))
+}
+
 export function cronRoutes(deps: Deps): Hono {
   const routes = new Hono()
   routes.get('/cron/daily', async (c) => {
@@ -26,8 +32,10 @@ export function cronRoutes(deps: Deps): Hono {
     if (secret === null) return c.json({ error: 'not found', code: 'not_found' }, 404)
     if (!cronAuthorized(c.req.header('authorization'), secret)) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401)
     const counts = await prune(deps)
-    deps.log.info('daily_job_done', counts)
-    const answer: DailyJobAnswer = counts
+    // The login's own left-overs: expired challenges, sessions and setup tickets.
+    const login = await pruneLogin(deps)
+    deps.log.info('daily_job_done', { ...counts, ...prefixed('login', login) })
+    const answer: DailyJobAnswer = { ...counts, login }
     return c.json(answer)
   })
   return routes

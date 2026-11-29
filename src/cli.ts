@@ -36,8 +36,10 @@ async function main(): Promise<number> {
         return await setupLinkCommand({ config: config.shared, pool, log }, args)
       }
       const { prune } = await import('./core/prune.ts')
-      const counts = await prune({ config: config.shared, pool, log })
-      log.info('pruned', counts)
+      const { pruneLogin } = await import('./decide/auth.ts')
+      const deps = { config: config.shared, pool, log }
+      log.info('pruned', await prune(deps))
+      log.info('pruned_login', { ...(await pruneLogin(deps)) })
       return 0
     } finally {
       await pool.end()
