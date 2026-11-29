@@ -11,7 +11,10 @@
 //      check of that ticket in `resolveUser` and `afterVerification` of the
 //      passkey plugin;
 //   3. an allow-list of routes in front of Better Auth's handler, so that the
-//      many endpoints it registers that we do not use answer 404.
+//      many endpoints it registers that we do not use answer 404;
+//   4. checks after Better Auth on some of those routes: that a sign-in's
+//      credential was not deleted by a recovery meanwhile (`verifySignIn`),
+//      and that a sign-out really ended the session (`signOut`).
 //
 // Users are never made here: `migrate` makes one per profile
 // (src/migrate.ts), and a database hook refuses every other insert.
@@ -551,8 +554,89 @@ export function buildAuth(deps: Deps) {
       return c.json({ error: 'not found' }, 404)
     }
     if (c.req.method === 'POST' && inside === '/sign-out') return signOut(c.req.raw)
+    if (c.req.method === 'POST' && inside === '/passkey/verify-authentication') return verifySignIn(c.req.raw)
     return auth.handler(c.req.raw)
   })
+
+  /**
+   * POST /passkey/verify-authentication, checked after Better Auth.
+   *
+   * The passkey plugin signs in in separate steps, with no transaction
+   * around them: it finds the credential, verifies the signature, updates
+   * the credential's counter, and only then inserts the session. A recovery
+   * link (see `consumeTicket`) deletes the profile's passkeys and sessions.
+   * If the recovery commits after the plugin found the credential but
+   * before it inserts the session, the session is new and the recovery did
+   * not see it: the lost device would be signed in after all.
+   *
+   * So once Better Auth has answered with a new session, look in the
+   * database: the session must still be there and the credential that was
+   * used must still belong to the session's user. One statement, so it sees
+   * one moment. That one check is enough, because the session is committed
+   * before it runs:
+   *   - a recovery that committed before the check deleted the credential
+   *     (or the session), so the check finds nothing and refuses;
+   *   - a recovery that commits after the check deletes this session too, as
+   *     it deletes every session of the profile.
+   * When the check refuses or fails, the session is deleted and the answer
+   * is a 401 without Better Auth's headers, so the browser gets no cookie.
+   * If even the delete fails, the session stays in the table, but nobody
+   * holds its token: it went only into the answer we dropped.
+   */
+  async function verifySignIn(request: Request): Promise<Response> {
+    const refuse = () => Response.json({ message: 'not allowed' }, { status: 401, headers: { 'Cache-Control': 'no-store' } })
+
+    // The credential the browser signed with: `response.id` of the body.
+    // Read from a copy, so Better Auth still gets the body. Strict JSON: a
+    // repeated key could make us read another id than Better Auth reads.
+    let credentialId: string | null = null
+    try {
+      const parsed = strictParse(await request.clone().text())
+      const response = parsed.ok ? (parsed.value as { response?: { id?: unknown } } | null)?.response : undefined
+      const id = typeof response === 'object' && response !== null ? response.id : undefined
+      if (typeof id === 'string' && id !== '') credentialId = id
+    } catch (error) {
+      log.warn('sign_in_body_unreadable', { error: errorName(error) })
+    }
+    if (credentialId === null) return refuse()
+
+    const answer = await auth.handler(request)
+    if (answer.status !== 200) return answer
+
+    let sessionId: string | null = null
+    try {
+      const body = (await answer.clone().json()) as { session?: { id?: unknown } } | null
+      const id = body?.session?.id
+      if (typeof id === 'string' && id !== '') sessionId = id
+    } catch (error) {
+      log.error('sign_in_answer_unreadable', { error: errorName(error) })
+    }
+    // A 200 without a session id means Better Auth changed. The answer is
+    // dropped, and with it the only copy of the session's token.
+    if (sessionId === null) {
+      log.error('sign_in_check_failed', { reason: 'no_session_in_answer' })
+      return refuse()
+    }
+
+    try {
+      const found = await pool.query(
+        `SELECT 1 FROM session s
+         JOIN passkey p ON p."userId" = s."userId"
+         WHERE s.id = $1 AND p."credentialID" = $2`,
+        [sessionId, credentialId],
+      )
+      if (found.rowCount === 1) return answer
+      log.warn('sign_in_refused', { reason: 'credential_gone' })
+    } catch (error) {
+      log.error('sign_in_check_failed', { error: errorName(error) })
+    }
+    try {
+      await pool.query('DELETE FROM session WHERE id = $1', [sessionId])
+    } catch (error) {
+      log.error('sign_in_session_delete_failed', { error: errorName(error) })
+    }
+    return refuse()
+  }
 
   /**
    * POST /sign-out, checked. Better Auth's sign-out catches a failed delete
