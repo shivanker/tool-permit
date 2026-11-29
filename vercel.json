@@ -3,6 +3,18 @@
   "framework": "hono",
   "installCommand": "npm ci --ignore-scripts",
   "buildCommand": "npm run build:vercel",
-  "regions": ["lhr1"],
-  "crons": [{ "path": "/api/cron/daily", "schedule": "0 4 * * *" }]
+  "regions": [
+    "lhr1"
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/daily",
+      "schedule": "0 4 * * *"
+    }
+  ],
+  "functions": {
+    "src/index.ts": {
+      "includeFiles": "public/**"
+    }
+  }
 }
