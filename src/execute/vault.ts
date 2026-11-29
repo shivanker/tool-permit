@@ -16,6 +16,7 @@
 // refresh at once, the first save stands.
 
 import type { OAuthDiscoveryState, OAuthTokens } from '@modelcontextprotocol/client'
+import { bumpPolicyVersion } from '../core/policy.ts'
 import { associatedData, open, seal } from '../core/seal.ts'
 import { type Client, type Pool, type Queryable, tx } from '../db.ts'
 
@@ -168,7 +169,20 @@ export async function tokensCurrent(db: Queryable, profile: string, connectionId
   return result.rowCount === 1
 }
 
-/** Deletes the connection's stored tokens. */
-export async function deleteTokens(db: Queryable, profile: string, connectionId: string): Promise<void> {
-  await db.query('DELETE FROM secrets WHERE connection_id = $1 AND profile = $2', [connectionId, profile])
+/**
+ * Deletes the connection's stored tokens and moves its generation on, in one
+ * transaction. The new generation is what a run's dispatch mark sees (it
+ * cannot read `secrets`): a run that read the old tokens before this commits
+ * is refused at its mark, so nothing goes out with tokens the owner removed.
+ * The next sign-in moves the generation on again, as always.
+ */
+export async function forgetTokens(pool: Pool, profile: string, connectionId: string): Promise<void> {
+  await tx(pool, async (client) => {
+    // The profile's lock first, as every change to a connection takes it
+    // (src/core/policy.ts); then the connection's row, as a sign-in locks it.
+    await bumpPolicyVersion(client, profile)
+    await client.query('SELECT 1 FROM connections WHERE id = $1 AND profile = $2 FOR UPDATE', [connectionId, profile])
+    await client.query('DELETE FROM secrets WHERE connection_id = $1 AND profile = $2', [connectionId, profile])
+    await client.query('UPDATE connections SET generation = generation + 1 WHERE id = $1 AND profile = $2', [connectionId, profile])
+  })
 }

@@ -274,6 +274,8 @@ describe('sealed secrets', () => {
     await h.connect(connectionId)
     await h.executor.forget('alice', connectionId)
     expect(await secretRow(h, connectionId)).toBeNull()
+    // The generation moved on with it, so a run that read the tokens before is refused at its mark.
+    expect((await connectionRow(h, connectionId)).generation).toBe(2)
     h.fake.reset()
     const outcome = await h.callTool({
       profile: 'alice',
@@ -283,7 +285,7 @@ describe('sealed secrets', () => {
       arguments: h.mailArgs(),
       beforeSend: h.counter().beforeSend,
     })
-    expect(outcome).toEqual({ kind: 'failed', error: 'no_token' })
+    expect(outcome).toEqual({ kind: 'failed', error: 'generation_changed' })
     expect(h.fake.toolCalls()).toHaveLength(0)
   })
 })

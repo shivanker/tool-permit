@@ -7,7 +7,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { approveCall, confirmCall, createCall, getCall, openCallConfirmation, openCallResult } from '../../src/core/calls.ts'
 import { createLogger } from '../../src/core/log.ts'
+import { bumpPolicyVersion } from '../../src/core/policy.ts'
 import type { Deps } from '../../src/core/types.ts'
+import { tx } from '../../src/db.ts'
 import { googleEndpoints } from '../../src/execute/google.ts'
 import { runCall } from '../../src/execute/run.ts'
 import { grant, makeAgent } from '../core/fixtures.ts'
@@ -241,6 +243,86 @@ describe('a run', () => {
     await h.executor.run('alice', call.id)
     expect(toolCalls()).toBe(1)
     expect(h.fake.sentMail).toHaveLength(0)
+  })
+})
+
+describe('a change that commits just before the dispatch mark', () => {
+  /**
+   * A pool for the call store whose second transaction (the claim is the
+   * first, the dispatch mark the second) first waits for `change` to commit:
+   * after the run's own checks and before its mark.
+   */
+  function poolWithChangeBeforeMark(change: () => Promise<void>) {
+    let transactions = 0
+    let changed = false
+    const pool = new Proxy(h.db.pool, {
+      get(target, name) {
+        if (name !== 'connect') return Reflect.get(target, name, target)
+        // pool.query calls connect with a callback; only tx() calls it without.
+        return async (...callback: unknown[]) => {
+          if (callback.length > 0) return (target.connect as (...a: unknown[]) => unknown)(...callback)
+          transactions += 1
+          if (transactions === 2) {
+            await change()
+            changed = true
+          }
+          return target.connect()
+        }
+      },
+    })
+    return { pool, changed: () => changed }
+  }
+
+  /** A connection of its own, signed in and granted, with an approved call on it. */
+  async function approvedOnOwnConnection() {
+    const own = await h.createConnection()
+    await h.connect(own)
+    await grant(h.db.pool, 'alice', agentId, own)
+    const made = await createCall(deps, { profile: 'alice', agentId, connectionId: own, tool: 'send_message', arguments: h.mailArgs() })
+    if (!made.ok) throw new Error(`not created: ${made.reason}`)
+    const result = await approveCall(deps, 'alice', made.call.id, made.call.bindingHash.toString('hex'))
+    if (!result.ok) throw new Error(`not approved: ${result.reason}`)
+    h.fake.requests.length = 0
+    return { own, call: result.call }
+  }
+
+  const deleteConnection = async (id: string) => {
+    // As the owner's API deletes one: the tokens first, then the row.
+    await h.executor.forget('alice', id)
+    await tx(h.db.pool, async (client) => {
+      await bumpPolicyVersion(client, 'alice')
+      await client.query(`DELETE FROM connections WHERE id = $1 AND profile = 'alice'`, [id])
+    })
+  }
+
+  test.each([
+    ['a new sign-in', async (id: string) => h.connect(id)],
+    ['a delete of the connection', deleteConnection],
+    ['a forget of its tokens', async (id: string) => h.executor.forget('alice', id)],
+    [
+      'a changed tool definition, stored by another fetch',
+      async (id: string) => {
+        h.fake.switches.toolRevision = 3
+        await h.executor.refreshTools('alice', id)
+      },
+    ],
+  ] as const)('%s: nothing is sent, and the call is failed', async (_name, change) => {
+    const { own, call } = await approvedOnOwnConnection()
+    const held = poolWithChangeBeforeMark(() => change(own))
+    const ctx = {
+      pool: h.db.pool,
+      log: deps.log,
+      shared: h.config.shared,
+      config: h.config.execute,
+      endpoints: googleEndpoints(h.config.shared.testGoogleBaseUrl),
+    }
+    await runCall(ctx, { ...deps, pool: held.pool }, 'alice', call.id)
+
+    expect(held.changed()).toBe(true)
+    expect(toolCalls()).toBe(0)
+    expect(h.fake.sentMail).toHaveLength(0)
+    const row = await h.db.pool.query('SELECT status, error, dispatched_at FROM calls WHERE id = $1', [call.id])
+    expect(row.rows[0]).toEqual({ status: 'failed', error: 'not_dispatched', dispatched_at: null })
   })
 })
 

@@ -88,8 +88,14 @@ export async function runCall(
         ? {}
         : { confirmation: { key: run.confirmation.form.key, requestState: run.confirmation.form.requestState } }),
       beforeSend: async () => {
-        // The dispatch mark: the database says whether this run still holds the call.
-        if (!(await markDispatched(deps, profile, callId, run.runToken))) return false
+        // The dispatch mark: the database says whether this run still holds
+        // the call, and whether the connection is still the one the claim
+        // checked: the same generation (no new sign-in, no forget), still
+        // connected, still there, and still caching the definition the owner
+        // approved. A change that commits after the checks above but before
+        // this mark is seen here, and nothing is sent.
+        const expected = { connectionId: run.connectionId, generation: run.generation, toolHash: before.toolHash }
+        if (!(await markDispatched(deps, profile, callId, run.runToken, expected))) return false
         dispatched = true
         // The mark is committed. If this process was frozen until now, the
         // lease may have passed and the owner may already see `unknown`:

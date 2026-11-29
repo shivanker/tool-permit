@@ -21,7 +21,7 @@ import { googleEndpoints } from './google.ts'
 import { finishConnect, startConnect } from './oauth.ts'
 import { runCall } from './run.ts'
 import { refreshTools } from './tools.ts'
-import { deleteTokens } from './vault.ts'
+import { forgetTokens } from './vault.ts'
 
 export type { CallToolRequest } from './upstream.ts'
 
@@ -64,7 +64,7 @@ export function createExecutor(deps: Deps, config: ExecuteConfig): Executor {
       await refreshTools(ctx, profile, connectionId)
     },
     forget: async (profile, connectionId) => {
-      await deleteTokens(deps.pool, profile, connectionId)
+      await forgetTokens(deps.pool, profile, connectionId)
       deps.log.info('execute.tokens_deleted', { profile, connection: connectionId })
     },
   }
