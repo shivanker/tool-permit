@@ -143,6 +143,30 @@ describe('guarantee 4: a request that cannot be read never creates a call', () =
     expect(await countCalls(db.pool)).toBe(before)
   })
 
+  it('on 2026-07-28 the SDK refuses headers that disagree with the body, before any call is made', async () => {
+    const meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} }
+    const body = JSON.stringify(callRequest('gmail__send_message', SEND_ARGS, { _meta: meta }))
+    const good = { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': 'gmail__send_message' }
+    const cases: Array<Record<string, string>> = [
+      { ...good, 'mcp-name': 'gmail__other' },
+      { ...good, 'mcp-method': 'tools/list' },
+      { 'mcp-method': 'tools/call', 'mcp-name': 'gmail__send_message' },
+      { 'mcp-protocol-version': '2026-07-28', 'mcp-name': 'gmail__send_message' },
+      { ...good, 'mcp-protocol-version': '2025-11-25' },
+    ]
+    for (const headers of cases) {
+      const before = await countCalls(db.pool)
+      const answer = await post(app, 'alice', agent.key, body, { headers })
+      expect(answer.status).toBe(400)
+      expect(answer.body?.result).toBeUndefined()
+      expect(await countCalls(db.pool)).toBe(before)
+    }
+    // With headers that agree, the same body is served.
+    const served = await post(app, 'alice', agent.key, body, { headers: good })
+    expect(served.status).toBe(200)
+    expect(served.body?.result?.isError).not.toBe(true)
+  })
+
   it('the protocol\'s own methods are allowed: initialize on 2025-06-18, ping, and the notifications', async () => {
     const init = await post(app, 'alice', agent.key, {
       jsonrpc: '2.0',
