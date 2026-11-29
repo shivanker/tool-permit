@@ -40,13 +40,28 @@ export async function migrate(pool: Pool): Promise<string[]> {
  * Makes a row for each profile in the configuration, and updates its display
  * name. A profile that is no longer in the configuration stays: its history
  * points at it.
+ *
+ * Each profile also gets its login user (Better Auth's `user` table). This is
+ * the only way a user is ever made: Better Auth's own hook refuses to create
+ * one (src/decide/auth.ts). The email column is required and unique in
+ * Better Auth's schema, but nothing sends mail, so it holds a placeholder
+ * address under the reserved `.invalid` domain.
  */
 export async function syncProfiles(pool: Pool, profiles: Profile[]): Promise<void> {
   for (const profile of profiles) {
-    await pool.query(
-      `INSERT INTO profiles (name, display_name) VALUES ($1, $2)
-       ON CONFLICT (name) DO UPDATE SET display_name = EXCLUDED.display_name`,
-      [profile.name, profile.displayName],
-    )
+    await tx(pool, async (client) => {
+      await client.query(
+        `INSERT INTO profiles (name, display_name) VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET display_name = EXCLUDED.display_name`,
+        [profile.name, profile.displayName],
+      )
+      await client.query(
+        `INSERT INTO "user" (id, name, email, "emailVerified", profile, "createdAt", "updatedAt")
+         VALUES (gen_random_uuid()::text, $2, $1 || '@profiles.invalid', false, $1, clock_timestamp(), clock_timestamp())
+         ON CONFLICT (profile) DO UPDATE SET name = EXCLUDED.name, "updatedAt" = clock_timestamp()
+           WHERE "user".name IS DISTINCT FROM EXCLUDED.name`,
+        [profile.name, profile.displayName],
+      )
+    })
   }
 }
