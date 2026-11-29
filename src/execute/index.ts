@@ -4,8 +4,9 @@
 // modules and their boundary".
 //
 //   vault.ts     the secrets table
-//   google.ts    where Google's sign-in hosts are
+//   google.ts    the exact URLs of Google's OAuth endpoints
 //   fetch.ts     the only fetch: where tokens may go, no redirects, the dispatch fence
+//   http.ts      sends each request once, with node:http / node:https
 //   oauth.ts     the sign-in (startConnect, finishConnect) and the token store for the SDK
 //   tools.ts     refreshTools: the tool list and its hashes
 //   upstream.ts  callTool: one call to the tool server
