@@ -48,10 +48,15 @@ services:
         condition: service_started
     environment:
       PORT: ${FAKE_GOOGLE_PORT:-18490}
-      HOST: 127.0.0.1
+      # All interfaces of the (shared) container, so that the port published on
+      # this machine's 127.0.0.1 reaches it too: the test signs in at the fake
+      # Google from outside, as a browser would.
+      HOST: 0.0.0.0
       PUBLIC_URL: http://127.0.0.1:${FAKE_GOOGLE_PORT:-18490}
       FAKE_GOOGLE_CLIENT_ID: fake-client-id.apps.googleusercontent.com
       FAKE_GOOGLE_CLIENT_SECRET: fake-client-secret
+      # The client's one registered redirect URI, as in Google's console.
+      FAKE_GOOGLE_REDIRECT_URIS: http://localhost:${APP_PORT:-18480}/oauth/callback
     read_only: true
     cap_drop: [ALL]
     security_opt:

@@ -129,4 +129,13 @@ echo "Checking the fake Google is reachable from the app..."
 "${compose[@]}" exec -T app node -e "fetch('http://127.0.0.1:${FAKE_GOOGLE_PORT}/.well-known/openid-configuration').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ||
   fail "the app cannot reach the fake Google"
 
+echo "Sending one mail through the whole stack..."
+# A second link: the first was only looked at. The link is handed over in the
+# environment, so it is not in a process list or in this script's output.
+link="$("${compose[@]}" exec -T app node src/cli.ts setup-link alice)" || fail "setup-link failed"
+if [[ ! -d "$root/node_modules" ]]; then
+  (cd "$root" && npm ci --ignore-scripts >/dev/null 2>&1) || fail "npm ci failed"
+fi
+(cd "$root" && E2E_SETUP_LINK="$link" node test/manual/e2e-send.ts "$app" "$mcp") || fail "the send did not go through"
+
 echo "e2e: all checks passed"
