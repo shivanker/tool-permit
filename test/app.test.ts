@@ -80,6 +80,27 @@ describe('host names', () => {
     expect((await get('localhost:7401', '/mcp/alice')).status).not.toBe(404)
   })
 
+  it('the cron path passes on the deployment\'s own address, and nothing else does', async () => {
+    const lines: string[] = []
+    const app = createApp({ config: testConfig(db.url), pool: db.pool, log: createLogger((line) => lines.push(line)) })
+    const deployment = 'tool-permit-abc123-claws.vercel.app'
+    const send = (path: string, headers: Record<string, string>, method = 'GET') =>
+      app.request(`http://${headers.host}${path}`, { method, headers })
+    const allowed = () => lines.filter((line) => line.includes('"cron_request"')).map((line) => JSON.parse(line).allowed)
+
+    await send('/api/cron/daily', { host: deployment, 'x-vercel-deployment-url': deployment })
+    expect(allowed()).toEqual([true])
+    // Without the header, with another one, or another method: refused by the host check.
+    expect((await send('/api/cron/daily', { host: deployment })).status).toBe(404)
+    expect((await send('/api/cron/daily', { host: deployment, 'x-vercel-deployment-url': 'other.vercel.app' })).status).toBe(404)
+    expect((await send('/api/cron/daily', { host: deployment, 'x-vercel-deployment-url': deployment }, 'POST')).status).toBe(404)
+    expect(allowed()).toEqual([true, false, false])
+    // Every other path on that address is refused, header or not.
+    for (const path of ['/api/health', '/', '/mcp/alice', '/api/cron/daily/x']) {
+      expect((await send(path, { host: deployment, 'x-vercel-deployment-url': deployment })).status, path).toBe(404)
+    }
+  })
+
   it('any other host name gets nothing', async () => {
     expect((await get('evil.example', '/api/health')).status).toBe(404)
     expect((await get('evil.example', '/mcp/alice')).status).toBe(404)

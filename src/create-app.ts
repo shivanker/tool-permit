@@ -61,6 +61,17 @@ export function createApp(options: AppOptions): Hono {
     const forAgents = c.req.path === '/mcp' || c.req.path.startsWith('/mcp/')
     if (host === mcpHost && forAgents) return next()
     if (host === appHost && !forAgents) return next()
+    // Vercel's cron calls the production deployment by its own address
+    // (tool-permit-<id>-<team>.vercel.app), not by a domain, and that address
+    // changes with each deployment. Vercel names it in x-vercel-deployment-url.
+    // Only the cron path is let through there; it checks its own bearer secret
+    // (CRON_SECRET), so a forged header reaches nothing else.
+    if (c.req.path === '/api/cron/daily' && c.req.method === 'GET') {
+      const deployment = c.req.header('x-vercel-deployment-url')
+      const allowed = host !== undefined && host === deployment
+      log.info('cron_request', { host: host ?? null, allowed })
+      if (allowed) return next()
+    }
     return c.json({ error: 'not found' }, 404)
   })
 
