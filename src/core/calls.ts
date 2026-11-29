@@ -435,6 +435,28 @@ export async function getAgentCall(deps: Deps, profile: string, agentId: string,
   return row === undefined ? null : toCall(row)
 }
 
+/**
+ * getAgentCall for a poll: one statement instead of four. It reads the call
+ * and whether its time has passed (an open call past `expires_at`, or a
+ * `running` call past its lease). Only then does it do the full read with the
+ * sweep, which gives the call its final state. A hold reads a call about
+ * thirty times, so this is most of what a held request costs the database.
+ */
+export async function pollAgentCall(deps: Deps, profile: string, agentId: string, id: string): Promise<Call | null> {
+  if (!isUuid(id) || !isUuid(agentId)) return null
+  const result = await deps.pool.query<CallRow & { due: boolean }>(
+    `SELECT ${CALL_COLUMNS},
+            ((status IN ('pending', 'approved', 'needs_confirmation') AND expires_at <= clock_timestamp())
+              OR (status = 'running' AND (lease_until IS NULL OR lease_until <= clock_timestamp()))) AS due
+       FROM calls WHERE id = $1 AND profile = $2 AND agent_id = $3`,
+    [id, profile, agentId],
+  )
+  const row = result.rows[0]
+  if (row === undefined) return null
+  if (row.due) return getAgentCall(deps, profile, agentId, id)
+  return toCall(row)
+}
+
 /** The profile's open calls (`pending`, `approved`, `running`, `needs_confirmation`), oldest first. */
 export async function listOpenCalls(deps: Deps, profile: string): Promise<Call[]> {
   await sweep(deps.pool, profile)

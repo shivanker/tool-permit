@@ -16,6 +16,7 @@ import {
   finishCall,
   getAgentCall,
   getCall,
+  pollAgentCall,
   listHistory,
   listOpenCalls,
   markDispatched,
@@ -973,5 +974,39 @@ describe('reads for the owner and the agent', () => {
     expect(call.approvedIdle).toBe(false)
     await db.pool.query(`UPDATE calls SET decided_at = clock_timestamp() - interval '11 seconds' WHERE id = $1`, [call.id])
     expect((await getCall(world.deps, 'alice', call.id))?.approvedIdle).toBe(true)
+  })
+})
+
+describe('the poll of a hold', () => {
+  it('reads an open call without changing it, and only for the agent that made it', async () => {
+    const world = await makeWorld(db)
+    const call = await create(world)
+    expect(await pollAgentCall(world.deps, 'alice', world.agentId, call.id)).toMatchObject({ id: call.id, status: 'pending' })
+    const other = await makeAgent(db.pool, 'alice', `other-${randomUUID().slice(0, 8)}`)
+    expect(await pollAgentCall(world.deps, 'alice', other, call.id)).toBeNull()
+    expect(await pollAgentCall(world.deps, 'bob', world.agentId, call.id)).toBeNull()
+    expect(await pollAgentCall(world.deps, 'alice', world.agentId, 'not-an-id')).toBeNull()
+  })
+
+  it('gives a call past its time its final state', async () => {
+    const world = await makeWorld(db)
+    const pending = await create(world)
+    await db.pool.query(`UPDATE calls SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [pending.id])
+    expect((await pollAgentCall(world.deps, 'alice', world.agentId, pending.id))?.status).toBe('expired')
+
+    const { call: running } = await claimed(world)
+    await db.pool.query(`UPDATE calls SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1`, [running.id])
+    expect(await pollAgentCall(world.deps, 'alice', world.agentId, running.id)).toMatchObject({ status: 'failed', error: 'runner_stopped' })
+  })
+
+  it('does not hand out a result that is past its time', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    await markDispatched(world.deps, 'alice', call.id, runToken)
+    await finishCall(world.deps, 'alice', call.id, runToken, { kind: 'succeeded', result: { content: [{ type: 'text', text: 'done' }] } })
+    await db.pool.query(`UPDATE calls SET result_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [call.id])
+    const polled = await pollAgentCall(world.deps, 'alice', world.agentId, call.id)
+    expect(polled).toMatchObject({ status: 'succeeded', resultExpired: true })
+    expect(polled?.sealed.result).toBeNull()
   })
 })
