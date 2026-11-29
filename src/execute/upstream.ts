@@ -1,0 +1,150 @@
+// One call to the tool server: one tools/call request, or two only after an
+// HTTP 401 (Google did not take the first; the SDK refreshes the token and
+// sends again). Each request that carries the call is fenced by `beforeSend`,
+// the dispatch mark, awaited immediately before the request goes out.
+//
+// The result is an Outcome, classified by outcome.ts. callTool never throws
+// for anything the tool server or the network does.
+//
+// The run (claim, refresh the tool list, callTool with beforeSend = the
+// dispatch mark, finish) is put together in index.ts.
+
+import { catalogueKind, catalogueTool } from '../core/catalogue.ts'
+import { errorName } from '../core/log.ts'
+import { bumpPolicyVersion } from '../core/policy.ts'
+import type { Outcome } from '../core/types.ts'
+import { tx } from '../db.ts'
+import { connectClient, type ExecuteContext, loadConnection } from './context.ts'
+import { type Attempt, createGuardedFetch } from './fetch.ts'
+import { createRunProvider } from './oauth.ts'
+import { ALLOW_ONCE, CONFIRMATION_KEY, classifyError, classifyResult } from './outcome.ts'
+import { readTokens, updateTokens } from './vault.ts'
+
+const DEFAULT_TIMEOUT_MS = 30_000
+
+export interface CallToolRequest {
+  profile: string
+  connectionId: string
+  /** The connection's generation that the claim read. A token of another generation is not used. */
+  generation: number
+  /** The tool's name at the tool server. It must be in the catalogue. */
+  tool: string
+  /** The arguments exactly as approved. The retry after a confirmation must send the same ones. */
+  arguments: Record<string, unknown>
+  /**
+   * Only for the retry after the owner allowed Google's form: the stored
+   * requestState, sent back unchanged. The answer is always ALLOW_ONCE.
+   */
+  confirmation?: { key: string; requestState: string | null }
+  /** Awaited immediately before each request that carries the call. If it returns false, nothing is sent. */
+  beforeSend: () => Promise<boolean>
+  /** Default 30 s. */
+  timeoutMs?: number
+}
+
+export async function callTool(ctx: ExecuteContext, request: CallToolRequest): Promise<Outcome> {
+  const { profile, connectionId } = request
+  const outcome = await attempt(ctx, request).catch((error: unknown): Outcome => {
+    // Something of ours broke, at a point we did not foresee. We cannot say
+    // that nothing went out.
+    ctx.log.error('execute.call_crashed', { profile, connection: connectionId, error: errorName(error) })
+    return { kind: 'unknown', error: 'unexpected' }
+  })
+  ctx.log.info('execute.call_finished', {
+    profile,
+    connection: connectionId,
+    tool: request.tool,
+    outcome: outcome.kind,
+    error: outcome.kind === 'failed' || outcome.kind === 'unknown' ? outcome.error : undefined,
+  })
+  return outcome
+}
+
+async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<Outcome> {
+  const { profile, connectionId, generation } = request
+  const failed = (error: string): Outcome => ({ kind: 'failed', error })
+
+  // Checks before anything is sent. Each failure here sends nothing.
+  if (ctx.config.google === null) return failed('not_configured')
+  const connection = await loadConnection(ctx.pool, profile, connectionId)
+  if (connection === null) return failed('no_such_connection')
+  const kind = catalogueKind(connection.kind, ctx.shared)
+  if (kind === null || connection.url !== kind.url) return failed('connection_url')
+  if (connection.status !== 'connected') return failed('not_connected')
+  if (connection.generation !== generation) return failed('generation_changed')
+  const tool = catalogueTool(kind, request.tool)
+  if (tool === null) return failed('tool_not_in_catalogue')
+  if (!tool.parse(request.arguments).ok) return failed('arguments_invalid')
+  if (request.confirmation !== undefined && request.confirmation.key !== CONFIRMATION_KEY) return failed('bad_confirmation')
+  const stored = await readTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId)
+  if (stored === null) return failed('no_token')
+  if (stored.generation !== generation) return failed('generation_changed')
+
+  // A refresh is saved under the same generation only (see vault.ts).
+  const { provider, state } = createRunProvider(ctx, stored.value, async (value) => {
+    const saved = await updateTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId, generation, value)
+    ctx.log.info('execute.token_refreshed', { profile, connection: connectionId, saved })
+  })
+  const attempts: Attempt[] = []
+  const guard = createGuardedFetch({
+    connectionUrl: connection.url,
+    endpoints: ctx.endpoints,
+    beforeSend: request.beforeSend,
+    onAttempt: (item) => attempts.push(item),
+  })
+
+  const params: Record<string, unknown> = { name: request.tool, arguments: request.arguments }
+  if (request.confirmation !== undefined) {
+    if (request.confirmation.requestState !== null) params.requestState = request.confirmation.requestState
+    // The only answer tool-permit ever sends.
+    params.inputResponses = { [CONFIRMATION_KEY]: { action: 'accept', content: { [CONFIRMATION_KEY]: ALLOW_ONCE } } }
+  }
+
+  let outcome: Outcome
+  try {
+    const client = await connectClient(connection.url, guard.fetch, provider)
+    try {
+      // allowInputRequired: Google's form comes back to us instead of being
+      // answered by the SDK.
+      const result = await client.request({ method: 'tools/call', params } as never, {
+        allowInputRequired: true,
+        timeout: request.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      })
+      outcome = classifyResult(result)
+    } finally {
+      // Nothing more goes out for this call, even if the SDK still had a
+      // retry on its way.
+      guard.close()
+      await client.close().catch(() => {})
+    }
+  } catch (error) {
+    guard.close()
+    const needsReauth = state.refreshRefused && !state.clientRefused
+    outcome = await classifyError(error, attempts, needsReauth)
+    if (!(outcome.kind === 'failed' && outcome.error === 'not_dispatched')) {
+      ctx.log.warn('execute.call_error', { profile, connection: connectionId, error: errorName(error), attempts: attempts.length })
+    }
+  }
+
+  if (state.refreshRefused && !state.clientRefused) {
+    // The outcome stands even if this fails; the next call finds no usable token again.
+    await markNeedsReauth(ctx, profile, connectionId, generation).catch((error: unknown) => {
+      ctx.log.error('execute.needs_reauth_not_saved', { profile, connection: connectionId, error: errorName(error) })
+    })
+  }
+  return outcome
+}
+
+/** Google refused the refresh token: the connection needs a new sign-in. Only for the same generation. */
+async function markNeedsReauth(ctx: ExecuteContext, profile: string, connectionId: string, generation: number): Promise<void> {
+  const changed = await tx(ctx.pool, async (client) => {
+    const result = await client.query(
+      `UPDATE connections SET status = 'needs_reauth'
+        WHERE id = $1 AND profile = $2 AND generation = $3 AND status = 'connected'`,
+      [connectionId, profile, generation],
+    )
+    if (result.rowCount === 1) await bumpPolicyVersion(client, profile)
+    return result.rowCount === 1
+  })
+  if (changed) ctx.log.warn('execute.needs_reauth', { profile, connection: connectionId, generation })
+}
