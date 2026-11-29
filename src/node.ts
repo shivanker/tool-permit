@@ -13,6 +13,7 @@ import { createLogger, errorName, type Logger } from './core/log.ts'
 import { prune } from './core/prune.ts'
 import type { Deps } from './core/types.ts'
 import { createPool } from './db.ts'
+import { pruneLogin } from './decide/auth.ts'
 import { migrate, syncProfiles } from './migrate.ts'
 
 type Fetch = (request: Request, env: HttpBindings | Http2Bindings) => Response | Promise<Response>
@@ -69,6 +70,8 @@ export function listen(options: ListenOptions): Promise<Server> {
 async function dailyJob(deps: Deps): Promise<void> {
   try {
     deps.log.info('pruned', await prune(deps))
+    // The login's own left-overs: expired challenges, sessions and setup tickets.
+    deps.log.info('pruned_login', { ...(await pruneLogin(deps)) })
   } catch (error) {
     deps.log.error('prune_failed', { error: errorName(error) })
   }
