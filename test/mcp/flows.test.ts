@@ -195,6 +195,26 @@ describe('ask: the request holds while the owner decides', () => {
     expect(((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting).toBe(false)
   })
 
+  it('two requests hold one call: when the later one ends first, the earlier one puts its time back at its next poll', async () => {
+    const w = await world({ hold: 4 })
+    const first = send(w)
+    const call = await theCall(w)
+    await waitFor(async () => ((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting)
+    const firstUntil = ((await getCall(w.deps, 'alice', call.id)) as Call).waitingUntil as Date
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    // A check_call that starts later, and so holds until later; then its client goes away.
+    const controller = new AbortController()
+    const second = post(w.app, 'alice', w.agent.key, callRequest('check_call', { id: call.id }), { signal: controller.signal }).catch(() => null)
+    await waitFor(async () => (((await getCall(w.deps, 'alice', call.id)) as Call).waitingUntil?.getTime() ?? 0) > firstUntil.getTime())
+    controller.abort()
+    await second
+    await waitFor(async () => w.lines.some((line) => line.includes('"event":"hold_ended"') && line.includes('"end":"client_gone"')))
+    // The first request still holds the call: within one poll the card says so again.
+    await waitFor(async () => ((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting, 2_500)
+    expect(resultText(await first)).toContain('It has NOT run')
+    expect(((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting).toBe(false)
+  })
+
   it('a call that is running when the hold ends gets the in-progress receipt, which does not say it has not run; the run goes on in the background', async () => {
     const w = await world({ rule: 'allow', behaviour: 'hang', hold: 1 })
     const started = Date.now()

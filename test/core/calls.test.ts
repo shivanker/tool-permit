@@ -1090,6 +1090,29 @@ describe('reads for the owner and the agent', () => {
     expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(false)
   })
 
+  it('stopWaiting clears only its own time: when the later hold ends first, a time put back by the earlier one stays', async () => {
+    const world = await makeWorld(db)
+    const call = await create(world)
+    const long = (await startWaiting(world.deps, 'alice', call.id, 45)) as Date
+    const short = (await startWaiting(world.deps, 'alice', call.id, 10)) as Date
+    // The later hold ends first. Its time is the stored one, so it clears it:
+    // one column cannot know of the earlier hold.
+    await stopWaiting(world.deps, 'alice', call.id, long)
+    expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(false)
+    // The earlier hold's ending changes nothing now.
+    await stopWaiting(world.deps, 'alice', call.id, short)
+    expect((await getCall(world.deps, 'alice', call.id))?.waitingUntil).toBeNull()
+    // The earlier hold puts its time back (src/submit/hold.ts does at its next poll) ...
+    const again = (await startWaiting(world.deps, 'alice', call.id, 9)) as Date
+    expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(true)
+    // ... and a hold whose time is not the stored one, later or earlier, leaves it.
+    await stopWaiting(world.deps, 'alice', call.id, long)
+    await stopWaiting(world.deps, 'alice', call.id, new Date(again.getTime() - 1_000))
+    expect((await getCall(world.deps, 'alice', call.id))?.waitingUntil?.getTime()).toBe(again.getTime())
+    await stopWaiting(world.deps, 'alice', call.id, again)
+    expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(false)
+  })
+
   it('an approved call that nobody claimed for 10 seconds is marked idle', async () => {
     const world = await makeWorld(db)
     const call = await approved(world)

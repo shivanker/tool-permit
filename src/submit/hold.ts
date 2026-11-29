@@ -83,8 +83,9 @@ export async function holdCall(
   // Tells the owner's card that an agent is waiting, until the deadline. The
   // deadline does not move, so one write keeps it current; the finally below
   // clears it however the hold ends, unless another request holds the call
-  // for longer.
-  const waitingUntil = await startWaiting(deps, agent.profile, callId, (deadline - Date.now()) / 1000)
+  // too. If another request that held it until later ends first, it clears
+  // the time (it cannot know of this hold), and a poll below puts it back.
+  let waitingUntil = await startWaiting(deps, agent.profile, callId, (deadline - Date.now()) / 1000)
   try {
     let delay = FIRST_DELAY_MS
     // At most one run per hold: if a run returns and the call is still
@@ -116,6 +117,18 @@ export async function holdCall(
       // One statement per poll, unless the call's time has passed (then it settles that call).
       call = await pollAgentCall(deps, agent.profile, agent.id, callId)
       polls += 1
+      // The stored time is earlier than this hold's (or gone): another hold
+      // ended and cleared it. Put this hold's time back. A write only then.
+      const remaining = deadline - Date.now()
+      if (
+        call !== null &&
+        !isFinal(call.status) &&
+        waitingUntil !== null &&
+        remaining > 0 &&
+        (call.waitingUntil === null || call.waitingUntil.getTime() < waitingUntil.getTime())
+      ) {
+        waitingUntil = (await startWaiting(deps, agent.profile, callId, remaining / 1000)) ?? waitingUntil
+      }
     }
   } finally {
     try {

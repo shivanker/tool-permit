@@ -625,16 +625,21 @@ export async function startWaiting(deps: Deps, profile: string, id: string, seco
 
 /**
  * Ends the hold that startWaiting returned `until` for: clears `waiting_until`
- * unless another request holds the call for longer (then the stored time is
- * later than `until`, and stays, so the owner's card still says that an agent
- * is waiting).
+ * only if it is still this hold's time. Any other stored time belongs to
+ * another request that still holds the call, and stays, so the owner's card
+ * still says that an agent is waiting.
+ *
+ * One column cannot remember every hold. When the hold whose time is stored
+ * ends first while another, with an earlier time, still holds the call, this
+ * clears it; the other hold puts its own time back at its next poll (see
+ * src/submit/hold.ts), so the card is wrong for at most one poll (2 s).
  */
 export async function stopWaiting(deps: Deps, profile: string, id: string, until: Date): Promise<void> {
   if (!isUuid(id)) return
   await tx(
     deps.pool,
     async (client) => {
-      await client.query('UPDATE calls SET waiting_until = NULL WHERE id = $1 AND profile = $2 AND waiting_until <= $3', [id, profile, until])
+      await client.query('UPDATE calls SET waiting_until = NULL WHERE id = $1 AND profile = $2 AND waiting_until = $3', [id, profile, until])
     },
     { statementTimeoutMs: REQUEST_STATEMENT_TIMEOUT_MS },
   )
