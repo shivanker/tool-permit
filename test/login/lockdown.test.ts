@@ -183,4 +183,20 @@ describe('lockdown', () => {
     const rows = await f.db.pool.query('SELECT count(*)::int AS n FROM "rateLimit"')
     expect(rows.rows[0].n).toBeGreaterThan(0)
   })
+  it("a body larger than 64 KiB to one of Better Auth's routes is refused before it reads it", async () => {
+    const { authenticator } = await enrol(f.app, f.db.pool, f.config, 'alice')
+    await f.db.pool.query('DELETE FROM session')
+    const browser = new Browser(f.app, f.config.shared.appOrigin)
+    const options = await browser.request('GET', '/api/auth/passkey/generate-authenticate-options')
+    const response = authenticator.get(f.config.shared.appOrigin, await options.json())
+    // A good sign-in with padding: the size alone refuses it.
+    const big = await browser.request('POST', '/api/auth/passkey/verify-authentication', {
+      body: { response: { ...response, padding: 'x'.repeat(65 * 1024) } },
+    })
+    expect(big.status).toBe(413)
+    expect(await countRows(f, 'session')).toBe(0)
+    for (const path of ['/api/auth/passkey/verify-registration', '/api/auth/sign-out']) {
+      expect((await browser.request('POST', path, { body: { padding: 'x'.repeat(65 * 1024) } })).status).toBe(413)
+    }
+  })
 })

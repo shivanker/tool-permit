@@ -89,6 +89,13 @@ export const SETUP_TICKET_SECONDS = 5 * 60
 /** The largest body that POST /setup/start reads. `{"token":"<43 characters>"}` is 54 bytes. */
 const SETUP_START_MAX_BYTES = 1024
 
+/**
+ * The largest body that a request to Better Auth may have. The owner API's
+ * own limit does not cover /api/auth, which is mounted before it. A passkey
+ * response is a few kilobytes.
+ */
+const LIBRARY_MAX_BYTES = 64 * 1024
+
 /** The one answer to every refused POST /setup/start. It never says which check failed. */
 const NOT_ALLOWED = { error: 'not allowed' }
 
@@ -564,24 +571,28 @@ export function buildAuth(deps: Deps) {
       return startSetup(c)
     },
   )
-  routes.all('*', async (c) => {
-    // The exact path as the browser sent it, not decoded or normalised:
-    // Better Auth gets the same request and so the same path.
-    const path = new URL(c.req.url).pathname
-    const inside = path.startsWith(`${AUTH_BASE_PATH}/`) ? path.slice(AUTH_BASE_PATH.length) : null
-    // c.req.method, not Hono's routing, which would let HEAD through as GET.
-    // `POST /setup/start` is in the list but handled above; a request that
-    // reaches this point with it is spelled differently and is not ours.
-    if (inside === null || inside === '/setup/start' || !allowed.has(`${c.req.method} ${inside}`)) {
-      return c.json({ error: 'not found' }, 404)
-    }
-    if (c.req.method === 'POST' && inside === '/sign-out') return signOut(c.req.raw)
-    if (c.req.method === 'POST' && inside === '/passkey/verify-authentication') return verifySignIn(c.req.raw)
-    if (c.req.method === 'GET' && (inside === '/get-session' || inside === '/passkey/list-user-passkeys')) {
-      return readAsConfiguredProfile(c.req.raw)
-    }
-    return auth.handler(c.req.raw)
-  })
+  routes.all(
+    '*',
+    bodyLimit({ maxSize: LIBRARY_MAX_BYTES, onError: (c) => c.json({ error: 'the body is too large' }, 413) }),
+    async (c) => {
+      // The exact path as the browser sent it, not decoded or normalised:
+      // Better Auth gets the same request and so the same path.
+      const path = new URL(c.req.url).pathname
+      const inside = path.startsWith(`${AUTH_BASE_PATH}/`) ? path.slice(AUTH_BASE_PATH.length) : null
+      // c.req.method, not Hono's routing, which would let HEAD through as GET.
+      // `POST /setup/start` is in the list but handled above; a request that
+      // reaches this point with it is spelled differently and is not ours.
+      if (inside === null || inside === '/setup/start' || !allowed.has(`${c.req.method} ${inside}`)) {
+        return c.json({ error: 'not found' }, 404)
+      }
+      if (c.req.method === 'POST' && inside === '/sign-out') return signOut(c.req.raw)
+      if (c.req.method === 'POST' && inside === '/passkey/verify-authentication') return verifySignIn(c.req.raw)
+      if (c.req.method === 'GET' && (inside === '/get-session' || inside === '/passkey/list-user-passkeys')) {
+        return readAsConfiguredProfile(c.req.raw)
+      }
+      return auth.handler(c.req.raw)
+    },
+  )
 
   /**
    * GET /get-session and GET /passkey/list-user-passkeys: Better Auth reads
