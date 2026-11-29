@@ -11,7 +11,7 @@
 // this one request open). It is never compared with a time in the database;
 // `waiting_until` is set from the database's own clock.
 
-import { type Call, getAgentCall, pollAgentCall, setWaitingUntil } from '../core/calls.ts'
+import { type Call, getAgentCall, pollAgentCall, startWaiting, stopWaiting } from '../core/calls.ts'
 import { errorName } from '../core/log.ts'
 import { type Deps, type Runner, isFinal } from '../core/types.ts'
 import type { Agent } from './auth.ts'
@@ -82,8 +82,9 @@ export async function holdCall(
   let end: HoldEnd = 'deadline'
   // Tells the owner's card that an agent is waiting, until the deadline. The
   // deadline does not move, so one write keeps it current; the finally below
-  // clears it however the hold ends.
-  await setWaitingUntil(deps, agent.profile, callId, (deadline - Date.now()) / 1000)
+  // clears it however the hold ends, unless another request holds the call
+  // for longer.
+  const waitingUntil = await startWaiting(deps, agent.profile, callId, (deadline - Date.now()) / 1000)
   try {
     let delay = FIRST_DELAY_MS
     // At most one run per hold: if a run returns and the call is still
@@ -118,7 +119,7 @@ export async function holdCall(
     }
   } finally {
     try {
-      await setWaitingUntil(deps, agent.profile, callId, 0)
+      if (waitingUntil !== null) await stopWaiting(deps, agent.profile, callId, waitingUntil)
     } catch (error) {
       deps.log.warn('hold_clear_failed', { agent: agent.name, profile: agent.profile, call: callId, error: errorName(error) })
     }

@@ -24,6 +24,8 @@ import {
   openCallConfirmation,
   openCallResult,
   setWaitingUntil,
+  startWaiting,
+  stopWaiting,
   sweep,
 } from '../../src/core/calls.ts'
 import { toolDefinitionHash } from '../../src/core/hash.ts'
@@ -988,6 +990,22 @@ describe('reads for the owner and the agent', () => {
     await setWaitingUntil(world.deps, 'alice', call.id, 45)
     expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(true)
     await setWaitingUntil(world.deps, 'alice', call.id, 0)
+    expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(false)
+  })
+
+  it('startWaiting keeps the later of two holds, and stopWaiting clears only its own', async () => {
+    const world = await makeWorld(db)
+    const call = await create(world)
+    const long = (await startWaiting(world.deps, 'alice', call.id, 45)) as Date
+    const short = (await startWaiting(world.deps, 'alice', call.id, 10)) as Date
+    expect(short.getTime()).toBeLessThan(long.getTime())
+    expect((await getCall(world.deps, 'alice', call.id))?.waitingUntil?.getTime()).toBe(long.getTime())
+    await stopWaiting(world.deps, 'alice', call.id, short)
+    expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(true)
+    await stopWaiting(world.deps, 'alice', call.id, long)
+    expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(false)
+    // Another profile's call does not exist.
+    expect(await startWaiting(world.deps, 'bob', call.id, 45)).toBeNull()
     expect((await getCall(world.deps, 'alice', call.id))?.agentWaiting).toBe(false)
   })
 

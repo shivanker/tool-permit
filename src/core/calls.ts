@@ -595,6 +595,51 @@ export async function setWaitingUntil(deps: Deps, profile: string, id: string, s
   )
 }
 
+/**
+ * Records that an agent's request is held for the call until `seconds` from
+ * now, by the database clock, and returns that time (null if there is no such
+ * call). Two requests can hold one call (a tool call and a check_call), so a
+ * later time that is already stored is kept. The time is cut to whole
+ * milliseconds, so that the Date returned is exactly the stored value and
+ * stopWaiting can compare with it.
+ */
+export async function startWaiting(deps: Deps, profile: string, id: string, seconds: number): Promise<Date | null> {
+  if (!isUuid(id)) return null
+  return tx(
+    deps.pool,
+    async (client) => {
+      const result = await client.query<{ until: Date }>(
+        `WITH mine AS (SELECT date_trunc('milliseconds', clock_timestamp() + make_interval(secs => $3)) AS until)
+         UPDATE calls SET waiting_until = GREATEST(calls.waiting_until, mine.until)
+           FROM mine
+          WHERE calls.id = $1 AND calls.profile = $2
+          RETURNING mine.until`,
+        [id, profile, Math.max(0, seconds)],
+      )
+      return result.rows[0]?.until ?? null
+    },
+    // Only for its limits: the UPDATE can wait for the row's lock.
+    { statementTimeoutMs: REQUEST_STATEMENT_TIMEOUT_MS },
+  )
+}
+
+/**
+ * Ends the hold that startWaiting returned `until` for: clears `waiting_until`
+ * unless another request holds the call for longer (then the stored time is
+ * later than `until`, and stays, so the owner's card still says that an agent
+ * is waiting).
+ */
+export async function stopWaiting(deps: Deps, profile: string, id: string, until: Date): Promise<void> {
+  if (!isUuid(id)) return
+  await tx(
+    deps.pool,
+    async (client) => {
+      await client.query('UPDATE calls SET waiting_until = NULL WHERE id = $1 AND profile = $2 AND waiting_until <= $3', [id, profile, until])
+    },
+    { statementTimeoutMs: REQUEST_STATEMENT_TIMEOUT_MS },
+  )
+}
+
 // ---------------------------------------------------------------------------
 // The owner's transitions
 

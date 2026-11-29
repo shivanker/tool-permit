@@ -178,6 +178,20 @@ describe('ask: the request holds while the owner decides', () => {
     expect(outcome.body?.result?.content).toEqual([{ type: 'text', text: 'Message sent.' }])
   })
 
+  it('two requests hold one call: when the first ends, the owner\'s card still shows that an agent waits', async () => {
+    const w = await world({ hold: 2 })
+    const first = send(w)
+    const call = await theCall(w)
+    await waitFor(async () => ((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting)
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    // A check_call that starts later, and so holds until later.
+    const second = checkCall(w, call.id)
+    expect(resultText(await first)).toContain('It has NOT run')
+    expect(((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting).toBe(true)
+    expect(resultText(await second)).toContain('It has NOT run')
+    expect(((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting).toBe(false)
+  })
+
   it('a call that is running when the hold ends gets the in-progress receipt, which does not say it has not run', async () => {
     const w = await world({ rule: 'allow', behaviour: 'hang', hold: 1 })
     const answer = await send(w)
