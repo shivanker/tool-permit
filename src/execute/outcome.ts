@@ -143,23 +143,29 @@ export function classifyResult(result: unknown): Outcome {
 export type ServerAnswer = { kind: 'result'; result: unknown } | { kind: 'error'; code: unknown } | { kind: 'foreign' } | null
 
 /**
- * Reads the answer from the JSON-RPC messages the SDK received, in order.
- * Messages that are not responses (requests or notifications from the
- * server) do not answer anything and are skipped.
+ * The answer so far, after one more JSON-RPC message the SDK received. Kept
+ * as messages arrive, so nothing but this needs to be remembered: the one
+ * answer with our id, or that another response came. Messages that are not
+ * responses (requests or notifications from the server) answer nothing and
+ * change nothing.
  */
+export function nextAnswer(previous: ServerAnswer, message: unknown, requestId: string | number | undefined): ServerAnswer {
+  if (previous?.kind === 'foreign') return previous
+  if (!isObject(message) || !('id' in message) || !('result' in message || 'error' in message)) return previous
+  // Exactly our id, of the same type: the SDK looks an answer up by
+  // Number(id), so "1" would settle the request sent as 1.
+  if (requestId === undefined || typeof message.id !== typeof requestId || message.id !== requestId) return { kind: 'foreign' }
+  // A second answer to our request: which one did the server mean?
+  if (previous !== null) return { kind: 'foreign' }
+  return 'error' in message
+    ? { kind: 'error', code: isObject(message.error) ? message.error.code : undefined }
+    : { kind: 'result', result: message.result }
+}
+
+/** The answer in a list of messages, in order (nextAnswer applied to each). */
 export function answerTo(messages: readonly unknown[], requestId: string | number | undefined): ServerAnswer {
   let answer: ServerAnswer = null
-  for (const message of messages) {
-    if (!isObject(message) || !('id' in message) || !('result' in message || 'error' in message)) continue
-    // Exactly our id, of the same type: the SDK looks an answer up by
-    // Number(id), so "1" would settle the request sent as 1.
-    if (requestId === undefined || typeof message.id !== typeof requestId || message.id !== requestId) return { kind: 'foreign' }
-    if (answer !== null) return { kind: 'foreign' }
-    answer =
-      'error' in message
-        ? { kind: 'error', code: isObject(message.error) ? message.error.code : undefined }
-        : { kind: 'result', result: message.result }
-  }
+  for (const message of messages) answer = nextAnswer(answer, message, requestId)
   return answer
 }
 

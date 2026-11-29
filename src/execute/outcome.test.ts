@@ -6,12 +6,12 @@
 import { ProtocolError, SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client'
 import { describe, expect, test } from 'vitest'
 import { type Attempt, NotSentError, RedirectRefusedError } from './fetch.ts'
-import { answerTo, classifyError, classifyResult, parseConfirmation } from './outcome.ts'
+import { answerTo, classifyError, classifyResult, nextAnswer, parseConfirmation } from './outcome.ts'
 
-const answered = (status: number): Attempt => ({ state: 'answered', status, requestId: 1 })
-const broken: Attempt = { state: 'error', status: null, requestId: 1 }
-const notSent: Attempt = { state: 'not_sent', status: null, requestId: 1 }
-const inFlight: Attempt = { state: 'in_flight', status: null, requestId: 1 }
+const answered = (status: number): Attempt => ({ state: 'answered', status, requestId: 1, stream: null })
+const broken: Attempt = { state: 'error', status: null, requestId: 1, stream: null }
+const notSent: Attempt = { state: 'not_sent', status: null, requestId: 1, stream: null }
+const inFlight: Attempt = { state: 'in_flight', status: null, requestId: 1, stream: null }
 /** The server's error answer to our request, with this code. */
 const serverError = (code: number) => ({ kind: 'error' as const, code })
 
@@ -231,5 +231,18 @@ describe('answerTo', () => {
     expect(answerTo([notification, request], 1)).toBeNull()
     expect(answerTo([notification, result(1)], 1)).toEqual({ kind: 'result', result: { content: [] } })
     expect(answerTo([], 1)).toBeNull()
+  })
+})
+
+describe('nextAnswer', () => {
+  const result = { jsonrpc: '2.0', id: 1, result: { content: [] } }
+  test('keeps only the answer: notifications change nothing, a second answer or another id is foreign for good', () => {
+    const first = nextAnswer(null, result, 1)
+    expect(first).toEqual({ kind: 'result', result: { content: [] } })
+    expect(nextAnswer(first, { jsonrpc: '2.0', method: 'notifications/message', params: {} }, 1)).toBe(first)
+    const second = nextAnswer(first, result, 1)
+    expect(second).toEqual({ kind: 'foreign' })
+    expect(nextAnswer(second, { jsonrpc: '2.0', method: 'notifications/message' }, 1)).toEqual({ kind: 'foreign' })
+    expect(nextAnswer(nextAnswer(null, { ...result, id: 2 }, 1), result, 1)).toEqual({ kind: 'foreign' })
   })
 })

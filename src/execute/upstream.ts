@@ -9,15 +9,16 @@
 // The run (claim, refresh the tool list, callTool with beforeSend = the
 // dispatch mark, finish) is put together in index.ts.
 
+import type { Client } from '@modelcontextprotocol/client'
 import { catalogueKind, catalogueTool } from '../core/catalogue.ts'
 import { errorName } from '../core/log.ts'
 import { bumpPolicyVersion } from '../core/policy.ts'
 import type { Outcome } from '../core/types.ts'
 import { tx } from '../db.ts'
-import { connectClient, type ExecuteContext, loadConnection } from './context.ts'
+import { type ClientObserver, connectClient, type ExecuteContext, loadConnection } from './context.ts'
 import { type Attempt, createGuardedFetch, NotSentError } from './fetch.ts'
 import { createRunProvider } from './oauth.ts'
-import { ALLOW_ONCE, answerTo, CONFIRMATION_KEY, classifyError, classifyResult } from './outcome.ts'
+import { ALLOW_ONCE, CONFIRMATION_KEY, classifyError, classifyResult, nextAnswer, type ServerAnswer } from './outcome.ts'
 import { lockTokenRevision, readTokens, tokensCurrent, updateTokens } from './vault.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -112,6 +113,21 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
       return current.value
     },
   )
+  // What the tool server answered to the request we sent, kept as messages
+  // arrive. Only an answer whose id is exactly that of our request counts,
+  // not whatever the SDK settled the request with (it matches ids by
+  // Number(id)); a response with another id, or a second answer, makes it
+  // `foreign` (see nextAnswer in outcome.ts). Nothing else is kept.
+  //
+  // Also kept: the errors the transport reported while a stream answered the
+  // call (an event that does not parse, which the SDK skips, or the stream
+  // breaking), and whether the SDK has handed on every event of the stream
+  // that answered the last request and stopped reading it.
+  const seen: { answer: ServerAnswer; streamErrors: number; streamProcessed: boolean } = {
+    answer: null,
+    streamErrors: 0,
+    streamProcessed: false,
+  }
   const attempts: Attempt[] = []
   const guard = createGuardedFetch({
     connectionUrl: connection.url,
@@ -123,7 +139,12 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
       // The dispatch mark comes last.
       return request.beforeSend()
     },
-    onAttempt: (item) => attempts.push(item),
+    onAttempt: (item) => {
+      attempts.push(item)
+      // A new request: whatever stream answered an earlier one is not its answer.
+      seen.streamProcessed = false
+      seen.streamErrors = 0
+    },
   })
 
   const params: Record<string, unknown> = { name: request.tool, arguments: request.arguments }
@@ -133,47 +154,89 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
     params.inputResponses = { [CONFIRMATION_KEY]: { action: 'accept', content: { [CONFIRMATION_KEY]: ALLOW_ONCE } } }
   }
 
-  // Every JSON-RPC message the SDK receives, in order. The outcome is read
-  // from the one whose id is exactly that of the request we sent, not from
-  // whatever the SDK settled the request with (it matches ids by Number(id)).
-  const received: unknown[] = []
-  // A response with another id ends the wait at once: it decides nothing.
+  // Wakes the wait for the end of a stream (below) when something changed.
+  let wake = () => {}
+  // A foreign answer, or a stream that is over without an answer, ends the
+  // SDK's wait at once.
   const stop = new AbortController()
-  const observe = (message: unknown) => {
-    received.push(message)
-    if (answerTo(received, attempts.at(-1)?.requestId)?.kind === 'foreign') stop.abort(new Error('a response with another id'))
+  const observer: ClientObserver = {
+    message: (message) => {
+      seen.answer = nextAnswer(seen.answer, message, attempts.at(-1)?.requestId)
+      if (seen.answer?.kind === 'foreign') stop.abort(new Error('a response with another id'))
+      wake()
+    },
+    error: () => {
+      if (attempts.at(-1)?.stream) seen.streamErrors += 1
+      wake()
+    },
+    streamProcessed: () => {
+      seen.streamProcessed = true
+      if (seen.answer === null) stop.abort(new Error('the stream ended without an answer'))
+      wake()
+    },
   }
 
+  const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS
   let outcome: Outcome
+  let client: Client | null = null
   try {
-    const client = await connectClient(connection.url, guard.fetch, provider, observe)
+    client = await connectClient(connection.url, guard.fetch, provider, observer)
+    const deadline = Date.now() + timeoutMs
+    let failure: { error: unknown } | null = null
     try {
       // allowInputRequired: Google's form comes back to us instead of being
       // answered by the SDK.
-      await client.request({ method: 'tools/call', params } as never, {
-        allowInputRequired: true,
-        timeout: request.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        signal: stop.signal,
+      await client.request({ method: 'tools/call', params } as never, { allowInputRequired: true, timeout: timeoutMs, signal: stop.signal })
+    } catch (error) {
+      failure = { error }
+    }
+
+    // The SDK settles the request with the first answer that matches. If
+    // that answer came as an event stream, it is provisional until the
+    // stream has ended: a second answer, an event that does not parse, or a
+    // stream that breaks off may still follow it, and any of them makes the
+    // call unknown. A JSON answer is complete once the SDK has it: the SDK
+    // reads the whole body first.
+    const last = attempts.at(-1)
+    if (last?.stream && seen.answer !== null) {
+      await new Promise<void>((resolve) => {
+        const settled = () => seen.streamProcessed || seen.answer?.kind === 'foreign'
+        if (settled()) return resolve()
+        const finish = () => {
+          clearTimeout(timer)
+          wake = () => {}
+          resolve()
+        }
+        const timer = setTimeout(finish, Math.max(0, deadline - Date.now()))
+        wake = () => {
+          if (settled()) finish()
+        }
       })
+    }
+    const unclear = last?.stream ? streamProblem(last.stream.state, seen.streamProcessed, seen.streamErrors, seen.answer) : null
+
+    const needsReauth = state.refreshRefused && !state.clientRefused
+    if (seen.answer?.kind === 'foreign') outcome = { kind: 'unknown', error: 'foreign_response' }
+    else if (unclear !== null) outcome = { kind: 'unknown', error: unclear }
+    else if (failure === null) {
       // The SDK accepted an answer. Classify the raw result in the envelope
       // with our id: the SDK's decoded copy drops fields it does not expect.
-      const answer = answerTo(received, attempts.at(-1)?.requestId)
-      if (answer?.kind === 'result') outcome = classifyResult(answer.result)
-      else if (answer?.kind === 'foreign') outcome = { kind: 'unknown', error: 'foreign_response' }
-      else outcome = { kind: 'unknown', error: 'bad_response' }
-    } finally {
-      // Nothing more goes out for this call, even if the SDK still had a
-      // retry on its way.
-      guard.close()
-      await client.close().catch(() => {})
+      outcome = seen.answer?.kind === 'result' ? classifyResult(seen.answer.result) : { kind: 'unknown', error: 'bad_response' }
+    } else {
+      outcome = classifyError(failure.error, attempts, needsReauth, seen.answer)
+      if (!(outcome.kind === 'failed' && outcome.error === 'not_dispatched')) {
+        ctx.log.warn('execute.call_error', { profile, connection: connectionId, error: errorName(failure.error), attempts: attempts.length })
+      }
     }
   } catch (error) {
+    // The client could not be made, or something of ours broke above.
+    // classifyError says `failed` only if no request carrying the call started.
+    outcome = classifyError(error, attempts, state.refreshRefused && !state.clientRefused, seen.answer)
+  } finally {
+    // Nothing more goes out for this call, and nothing more is read, even if
+    // the SDK still had a retry on its way.
     guard.close()
-    const needsReauth = state.refreshRefused && !state.clientRefused
-    outcome = classifyError(error, attempts, needsReauth, answerTo(received, attempts.at(-1)?.requestId))
-    if (!(outcome.kind === 'failed' && outcome.error === 'not_dispatched')) {
-      ctx.log.warn('execute.call_error', { profile, connection: connectionId, error: errorName(error), attempts: attempts.length })
-    }
+    await client?.close().catch(() => {})
   }
 
   if (state.refreshRefused && !state.clientRefused) {
@@ -183,6 +246,26 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
     })
   }
   return outcome
+}
+
+/**
+ * Why an answer that came as a stream cannot be taken as it is, or null if
+ * it can: the stream must have ended as HTTP says a body ends (read by the
+ * guard, see fetch.ts), the SDK must have handed on all of it, and none of
+ * its events may have failed to parse.
+ */
+function streamProblem(
+  state: 'reading' | 'ended' | 'broken',
+  processed: boolean,
+  errors: number,
+  answer: ServerAnswer,
+): string | null {
+  // The deadline came before the end (or the SDK gave up waiting first).
+  if (!processed) return 'timeout'
+  if (state !== 'ended') return 'stream_broken'
+  if (errors > 0) return 'bad_event'
+  if (answer === null) return 'no_answer'
+  return null
 }
 
 /**

@@ -132,6 +132,17 @@ export interface FakeGoogleSwitches {
     | 'oversized'
     /** The mail goes out; the answer is an event stream whose notifications pass 1 MiB before the answer. */
     | 'oversized_stream'
+    /** The mail goes out; the answer is one event stream with the events in `stream`, in order. */
+    | 'stream'
+  /**
+   * The events of the `stream` answer: `refusal` (-32602 under the sent id),
+   * `success` (a result under the sent id), `malformed` (an event whose data
+   * is not JSON), `pause` (100 ms, so that the client has handled what came
+   * before), `cut` (the connection is closed: the stream does not end),
+   * `open` (nothing more is sent, and the stream is left open). Without
+   * `cut` or `open` the stream ends as it should.
+   */
+  stream: ('refusal' | 'success' | 'malformed' | 'pause' | 'cut' | 'open')[]
   /** Answer 401 to every tools/call, whatever the token. */
   rejectAllTokens: boolean
   /** Answer the MCP endpoint as Server-Sent Events instead of JSON. Google does both. */
@@ -212,6 +223,7 @@ function defaultSwitches(accounts: FakeAccount[]): FakeGoogleSwitches {
     toolRevision: 0,
     toolsList: 'normal',
     toolCall: 'normal',
+    stream: [],
     rejectAllTokens: false,
     sse: false,
     refresh: 'normal',
@@ -662,6 +674,8 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         for (let index = 0; index < 18; index++) res.write('x'.repeat(64 * 1024))
         res.end('"}]}}')
         return
+      case 'stream':
+        return streamAnswer(req, res, id, result)
       case 'oversized_stream': {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
         const progress = { jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: 'x'.repeat(64 * 1024) } }
@@ -678,6 +692,25 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       default:
         return sendRpc(res, 200, rpcResult(id, result))
     }
+  }
+
+  // The `stream` switch: one event stream with the chosen events, in order.
+  const streamAnswer = async (req: IncomingMessage, res: ServerResponse, id: unknown, result: Record<string, unknown>) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+    const event = (data: string) => `event: message\ndata: ${data}\n\n`
+    for (const step of fake.switches.stream) {
+      // The client may have gone away during a pause.
+      if (res.destroyed) return
+      if (step === 'refusal') res.write(event(JSON.stringify(rpcError(id, -32602, 'Invalid params'))))
+      if (step === 'success') res.write(event(JSON.stringify(rpcResult(id, result))))
+      if (step === 'malformed') res.write(event('{"jsonrpc":"2.0","id":'))
+      // Long enough for the client to have handled what came before.
+      if (step === 'pause') await new Promise((resolve) => setTimeout(resolve, 100))
+      // Once what came before has left, the connection goes: no end of the chunked body.
+      if (step === 'cut') return void res.write('', () => req.socket.destroy())
+      if (step === 'open') return
+    }
+    res.end()
   }
 
   const toolsCall = (req: IncomingMessage, rec: RecordedRequest, res: ServerResponse, rpc: Record<string, unknown>) => {

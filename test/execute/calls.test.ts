@@ -92,6 +92,20 @@ describe('succeeded', () => {
   })
 })
 
+describe('a streamed answer that ends cleanly decides', () => {
+  test('a refusal alone on a stream that ends cleanly is failed', async () => {
+    h.fake.switches.toolCall = 'stream'
+    h.fake.switches.stream = ['refusal']
+    expect((await call()).outcome).toEqual({ kind: 'failed', error: 'rpc_-32602' })
+  })
+
+  test('a success alone on a stream that ends cleanly is succeeded', async () => {
+    h.fake.switches.toolCall = 'stream'
+    h.fake.switches.stream = ['success']
+    expect((await call()).outcome.kind).toBe('succeeded')
+  })
+})
+
 describe('failed: nothing can have been sent', () => {
   test('beforeSend returning false sends nothing', async () => {
     const { outcome, marks } = await call({}, [false])
@@ -251,8 +265,29 @@ describe('unknown: it may have run', () => {
   test('an event stream longer than 1 MiB is unknown, before its answer is read', async () => {
     h.fake.switches.toolCall = 'oversized_stream'
     const started = Date.now()
-    expect((await call({ timeoutMs: 5_000 })).outcome.kind).toBe('unknown')
-    expect(Date.now() - started).toBeLessThan(6_000)
+    expect((await call({ timeoutMs: 5_000 })).outcome).toEqual({ kind: 'unknown', error: 'stream_broken' })
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect(h.fake.sentMail).toHaveLength(1)
+    expect(calls()).toBe(1)
+  })
+
+  test.each([
+    ['a refusal, then a success, on one stream', ['refusal', 'pause', 'success'], 'foreign_response'],
+    ['a refusal and a success in one read', ['refusal', 'success'], 'foreign_response'],
+    ['a success, then a refusal', ['success', 'pause', 'refusal'], 'foreign_response'],
+    ['a malformed event after a refusal', ['refusal', 'pause', 'malformed'], 'bad_event'],
+    ['a malformed event after a success', ['success', 'pause', 'malformed'], 'bad_event'],
+    ['a malformed event before a refusal', ['malformed', 'refusal'], 'bad_event'],
+    ['a stream cut after a refusal', ['refusal', 'pause', 'cut'], 'stream_broken'],
+    ['a stream cut after a success', ['success', 'pause', 'cut'], 'stream_broken'],
+    ['a stream left open after a refusal', ['refusal', 'open'], 'timeout'],
+  ] as const)('a streamed answer stays provisional until its stream ends cleanly: %s is unknown', async (_name, stream, error) => {
+    h.fake.switches.toolCall = 'stream'
+    h.fake.switches.stream = [...stream]
+    const started = Date.now()
+    const { outcome } = await call({ timeoutMs: 1_000 })
+    expect(outcome).toEqual({ kind: 'unknown', error })
+    expect(Date.now() - started).toBeLessThan(3_000)
     expect(h.fake.sentMail).toHaveLength(1)
     expect(calls()).toBe(1)
   })

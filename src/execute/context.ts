@@ -1,7 +1,13 @@
 // What the parts of the execute module share: the context they run in, the
 // connection row, and how an MCP client for a tool server is made.
 
-import { Client, type FetchLike, type OAuthClientProvider, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
+import {
+  type AuthProvider,
+  Client,
+  type FetchLike,
+  type OAuthClientProvider,
+  StreamableHTTPClientTransport,
+} from '@modelcontextprotocol/client'
 import type { ExecuteConfig, SharedConfig } from '../config.ts'
 import type { Logger } from '../core/log.ts'
 import type { Pool, Queryable } from '../db.ts'
@@ -45,6 +51,23 @@ export async function loadConnection(db: Queryable, profile: string, connectionI
 /** The version that Google's servers speak, and the only one we offer. */
 export const PROTOCOL_VERSION = '2026-07-28'
 
+/** What a caller of connectClient may watch, besides the result the SDK hands back. */
+export interface ClientObserver {
+  /** Every JSON-RPC message the SDK receives, before the SDK handles it. */
+  message(message: unknown): void
+  /**
+   * Every error the transport reports. Among them: an event of a response
+   * stream that does not parse, which the SDK reports here and then skips.
+   */
+  error(error: unknown): void
+  /**
+   * The SDK has handed on every event of a response stream and stopped
+   * reading it (at its end, or because it broke). Not called for a JSON
+   * answer, which the SDK reads whole before it hands on its message.
+   */
+  streamProcessed(): void
+}
+
 /**
  * A client for one request to a tool server. It speaks 2026-07-28 only and
  * declares form elicitation, as Google requires for send_message. The SDK's
@@ -54,9 +77,8 @@ export const PROTOCOL_VERSION = '2026-07-28'
 export async function connectClient(
   url: string,
   fetch: FetchLike,
-  authProvider?: OAuthClientProvider,
-  /** Sees every JSON-RPC message the SDK receives, before the SDK handles it. */
-  observe?: (message: unknown) => void,
+  authProvider?: AuthProvider | OAuthClientProvider,
+  observer?: ClientObserver,
 ): Promise<Client> {
   const client = new Client(
     { name: 'tool-permit', version: '2' },
@@ -81,14 +103,32 @@ export async function connectClient(
   await client.connect(transport, {
     prior: { kind: 'modern', discover: { supportedVersions: [PROTOCOL_VERSION], capabilities: { tools: {} } } },
   })
-  if (observe !== undefined) {
-    // connect() installed the SDK's handler; ours runs first and hands on
-    // the same message. Each answer the SDK acts on passes through here.
+  if (observer !== undefined) {
+    // connect() installed the SDK's handlers; ours run first and hand on the
+    // same message or error. Each answer the SDK acts on passes through here.
     const deliver = transport.onmessage
     transport.onmessage = (message) => {
-      observe(message)
+      observer.message(message)
       deliver?.(message)
     }
+    const report = transport.onerror
+    transport.onerror = (error) => {
+      observer.error(error)
+      report?.(error)
+    }
+    // The SDK tells whoever sent a request when it has finished reading that
+    // request's response stream; the client's request() does not pass that
+    // on, so it is added to every send here (the resend after a 401 reuses
+    // the same options).
+    const send = transport.send.bind(transport)
+    transport.send = (message, options) =>
+      send(message, {
+        ...options,
+        onRequestStreamEnd: () => {
+          options?.onRequestStreamEnd?.()
+          observer.streamProcessed()
+        },
+      })
   }
   return client
 }

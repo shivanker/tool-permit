@@ -68,6 +68,16 @@ export interface Attempt {
    * type, can decide the outcome (see upstream.ts).
    */
   requestId: string | number
+  /**
+   * For an answer that came as an event stream: how its body ended, as read
+   * through the guard's own wrapper of it (not as the SDK reports it).
+   * `reading` until the last byte; `ended` when the body ended as HTTP says
+   * a body ends; `broken` for anything else (the connection was cut, the
+   * size limit or the deadline was passed, or the reader gave up). Null for
+   * an answer that is not a stream, whose body the SDK reads whole before it
+   * hands on a message.
+   */
+  stream: { state: 'reading' | 'ended' | 'broken' } | null
 }
 
 export interface GuardOptions {
@@ -145,6 +155,36 @@ function bodyText(body: RequestInit['body']): Body | null {
   if (typeof body === 'string') return { type: 'text', text: body }
   if (body instanceof URLSearchParams) return { type: 'form', text: body.toString() }
   throw new NotSentError('policy_body')
+}
+
+/**
+ * The same bytes, handed on as the reader asks for them, with a record of how
+ * the body ended: `ended` only when the source said it was done.
+ */
+function watchedBody(body: ReadableStream<Uint8Array>, watch: { state: 'reading' | 'ended' | 'broken' }): ReadableStream<Uint8Array> {
+  const reader = body.getReader()
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      let chunk: Awaited<ReturnType<typeof reader.read>>
+      try {
+        chunk = await reader.read()
+      } catch (error) {
+        watch.state = 'broken'
+        controller.error(error)
+        return
+      }
+      if (chunk.done) {
+        watch.state = 'ended'
+        controller.close()
+      } else {
+        controller.enqueue(chunk.value)
+      }
+    },
+    cancel(reason) {
+      if (watch.state === 'reading') watch.state = 'broken'
+      return reader.cancel(reason)
+    },
+  })
 }
 
 /** The OAuth error codes the token endpoint may answer that the SDK acts on. Anything else is `server_error`. */
@@ -377,7 +417,7 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
       // The dispatch mark. It must be the last thing before the request goes out.
       if (!(await options.beforeSend())) throw new NotSentError('not_dispatched')
       if (closed) throw new NotSentError('closed')
-      attempt = { state: 'in_flight', status: null, requestId: callId }
+      attempt = { state: 'in_flight', status: null, requestId: callId, stream: null }
       options.onAttempt?.(attempt)
     }
 
@@ -412,6 +452,13 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
       throw new RedirectRefusedError(response.status)
     }
     if (endpoint === 'token') return minimalTokenAnswer(response)
+    if (attempt && response.body !== null && contentTypeOf(response.headers) === 'text/event-stream') {
+      // The answer to the call comes as a stream: upstream.ts decides only
+      // once this stream has ended cleanly.
+      const stream: NonNullable<Attempt['stream']> = { state: 'reading' }
+      attempt.stream = stream
+      return new Response(watchedBody(response.body, stream), { status: response.status, statusText: response.statusText, headers: response.headers })
+    }
     return response
   }
 
