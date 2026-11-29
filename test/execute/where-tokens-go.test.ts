@@ -112,8 +112,8 @@ describe('the guarded fetch', () => {
   test('refuses other origins, plain http, credentials in the URL and Request objects, before sending', async () => {
     const { fetch } = guard()
     expect(await reason(fetch(`${other.baseUrl}/x`))).toBe('policy_not_https')
-    expect(await reason(fetch('https://attacker.example/x'))).toBe('policy_origin')
-    expect(await reason(fetch('https://www.googleapis.com/gmail/v1/users/me/messages'))).toBe('policy_origin')
+    expect(await reason(fetch('https://attacker.example/x'))).toBe('policy_endpoint')
+    expect(await reason(fetch('https://www.googleapis.com/gmail/v1/users/me/messages'))).toBe('policy_endpoint')
     expect(await reason(fetch('http://gmailmcp.googleapis.com/mcp/v1'))).toBe('policy_not_https')
     expect(await reason(fetch('https://user:pass@gmailmcp.googleapis.com/mcp/v1'))).toBe('policy_credentials_in_url')
     expect(await reason(fetch(new Request('https://gmailmcp.googleapis.com/mcp/v1')))).toBe('policy_request_object')
@@ -121,15 +121,22 @@ describe('the guarded fetch', () => {
 
   test('a tools/call needs the fence, and a POST to the MCP endpoint must be JSON text', async () => {
     const call = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {} })
-    expect(await reason(guard().fetch('https://gmailmcp.googleapis.com/mcp/v1', { method: 'POST', body: call }))).toBe('no_dispatch_fence')
+    const json = { 'content-type': 'application/json' }
+    const mcp = 'https://gmailmcp.googleapis.com/mcp/v1'
+    expect(await reason(guard().fetch(mcp, { method: 'POST', headers: json, body: call }))).toBe('no_dispatch_fence')
     const refuse = guard(async () => false).fetch
-    expect(await reason(refuse('https://gmailmcp.googleapis.com/mcp/v1', { method: 'POST', body: call }))).toBe('not_dispatched')
-    expect(await reason(refuse('https://gmailmcp.googleapis.com/mcp/v1', { method: 'POST' }))).toBe('policy_body')
-    expect(await reason(refuse('https://gmailmcp.googleapis.com/mcp/v1', { method: 'POST', body: new Blob(['{}']) }))).toBe('policy_body')
-    expect(await reason(refuse('https://gmailmcp.googleapis.com/mcp/v1', { method: 'POST', body: new URLSearchParams() }))).toBe(
-      'policy_credentials_endpoint',
-    )
-    expect(await reason(refuse('https://gmailmcp.googleapis.com/other', { method: 'POST', body: call }))).toBe('policy_path')
+    expect(await reason(refuse(mcp, { method: 'POST', headers: json, body: call }))).toBe('not_dispatched')
+    expect(await reason(refuse(mcp, { method: 'POST', headers: json }))).toBe('policy_body')
+    expect(await reason(refuse(mcp, { method: 'POST', headers: json, body: new Blob(['{}']) }))).toBe('policy_body')
+    expect(await reason(refuse(mcp, { method: 'POST', headers: json, body: new URLSearchParams() }))).toBe('policy_body')
+    expect(await reason(refuse(mcp, { method: 'POST', body: new URLSearchParams() }))).toBe('policy_credentials_endpoint')
+    // One content type: JSON. A call sent as another type is not let past the fence.
+    expect(await reason(refuse(mcp, { method: 'POST', body: call }))).toBe('policy_body')
+    expect(await reason(refuse(mcp, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: call }))).toBe('policy_body')
+    // One method: POST.
+    expect(await reason(refuse(mcp, { method: 'PUT', headers: json, body: call }))).toBe('policy_method')
+    expect(await reason(refuse(mcp))).toBe('policy_method')
+    expect(await reason(refuse('https://gmailmcp.googleapis.com/other', { method: 'POST', headers: json, body: call }))).toBe('policy_endpoint')
   })
 
   test('in tests, plain http is allowed for the fake Google\'s origin only, and a redirect there throws', async () => {
@@ -137,8 +144,9 @@ describe('the guarded fetch', () => {
       connectionUrl: `${other.baseUrl}/mcp/v1`,
       endpoints: googleEndpoints(other.baseUrl),
     })
-    const response = await recorderGuard.fetch(`${other.baseUrl}/ok`)
+    const response = await recorderGuard.fetch(`${other.baseUrl}/.well-known/openid-configuration`)
     expect(response.status).toBe(200)
+    await response.text()
     // A server on the test origin that redirects to the recorder.
     const redirecting = createServer((_req, res) => {
       res.writeHead(302, { location: `${other.baseUrl}/stolen` })
@@ -152,7 +160,7 @@ describe('the guarded fetch', () => {
     } finally {
       await new Promise((resolve) => redirecting.close(resolve))
     }
-    expect(other.requests.map((request) => request.path)).toEqual(['/ok'])
+    expect(other.requests.map((request) => request.path)).toEqual(['/.well-known/openid-configuration'])
   })
 
   // The rules about where credentials may go. Production endpoints, so that
@@ -164,15 +172,15 @@ describe('the guarded fetch', () => {
     const { fetch } = guard()
     const post = (url: string) => fetch(url, { method: 'POST', headers: basic, body: refreshForm() })
     expect(await reason(post('https://accounts.google.com/.well-known/openid-configuration'))).toBe('policy_credentials_endpoint')
-    expect(await reason(post('https://accounts.google.com/token'))).toBe('policy_origin')
-    expect(await reason(post('https://oauth2.googleapis.com/token/'))).toBe('policy_origin')
-    expect(await reason(post('https://oauth2.googleapis.com/revoke'))).toBe('policy_origin')
+    expect(await reason(post('https://accounts.google.com/token'))).toBe('policy_endpoint')
+    expect(await reason(post('https://oauth2.googleapis.com/token/'))).toBe('policy_endpoint')
+    expect(await reason(post('https://oauth2.googleapis.com/revoke'))).toBe('policy_endpoint')
     expect(await reason(post('https://www.googleapis.com/oauth2/v3/certs'))).toBe('policy_credentials_endpoint')
     // The tool server's origin, the MCP endpoint itself included, never gets the client's credentials.
     expect(await reason(post('https://gmailmcp.googleapis.com/mcp/v1'))).toBe('policy_credentials_endpoint')
-    expect(await reason(post('https://gmailmcp.googleapis.com/token'))).toBe('policy_credentials_endpoint')
+    expect(await reason(post('https://gmailmcp.googleapis.com/token'))).toBe('policy_endpoint')
     // Not by GET either, and not with the credentials in the query.
-    expect(await reason(fetch('https://oauth2.googleapis.com/token', { headers: basic }))).toBe('policy_credentials_endpoint')
+    expect(await reason(fetch('https://oauth2.googleapis.com/token', { headers: basic }))).toBe('policy_method')
     expect(await reason(fetch('https://oauth2.googleapis.com/token?refresh_token=1%2F%2Fsecret'))).toBe('policy_query')
   })
 
@@ -184,10 +192,30 @@ describe('the guarded fetch', () => {
     expect(await reason(form('https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1'))).toBe(
       'policy_credentials_endpoint',
     )
-    expect(await reason(fetch('https://oauth2.googleapis.com/token'))).toBe('policy_token_request')
-    expect(await reason(fetch('https://oauth2.googleapis.com/token', { method: 'POST', body: '{"refresh_token":"x"}' }))).toBe(
-      'policy_token_request',
+    expect(await reason(fetch('https://oauth2.googleapis.com/token'))).toBe('policy_method')
+    expect(await reason(fetch('https://oauth2.googleapis.com/token', { method: 'POST', body: '{"refresh_token":"x"}' }))).toBe('policy_body')
+    const asJson = { 'content-type': 'application/json' }
+    expect(await reason(fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: asJson, body: '{"refresh_token":"x"}' }))).toBe(
+      'policy_body',
     )
+  })
+
+  test('a form written as a string is held to the same rule as URLSearchParams: the token endpoint only', async () => {
+    const { fetch } = guard()
+    const form = { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' }
+    const text = 'grant_type=refresh_token&refresh_token=1%2F%2Fsecret'
+    for (const url of [
+      'https://gmailmcp.googleapis.com/mcp/v1',
+      'https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1',
+      'https://accounts.google.com/.well-known/openid-configuration',
+      'https://www.googleapis.com/oauth2/v3/certs',
+    ]) {
+      expect(await reason(fetch(url, { method: 'POST', headers: form, body: text }))).toBe('policy_credentials_endpoint')
+      // The media type is compared without case or parameters.
+      expect(await reason(fetch(url, { method: 'POST', headers: { 'content-type': 'Application/X-WWW-Form-Urlencoded' }, body: text }))).toBe(
+        'policy_credentials_endpoint',
+      )
+    }
   })
 
   test('discovery and the key list are plain GETs of the exact URLs, without credentials', async () => {
@@ -195,11 +223,14 @@ describe('the guarded fetch', () => {
     for (const url of ['https://accounts.google.com/.well-known/openid-configuration', 'https://www.googleapis.com/oauth2/v3/certs']) {
       expect(await reason(fetch(url, { headers: basic }))).toBe('policy_credentials_endpoint')
       expect(await reason(fetch(url, { headers: { authorization: 'Bearer ya29.secret' } }))).toBe('policy_bearer_origin')
-      expect(await reason(fetch(url, { method: 'POST', body: 'x' }))).toBe('policy_public_request')
+      expect(await reason(fetch(url, { method: 'POST', body: 'x' }))).toBe('policy_method')
+      expect(await reason(fetch(url, { headers: { 'content-type': 'application/json' } }))).toBe('policy_body')
       expect(await reason(fetch(`${url}?x=1`))).toBe('policy_query')
     }
-    expect(await reason(fetch('https://www.googleapis.com/oauth2/v1/certs'))).toBe('policy_origin')
-    expect(await reason(fetch('https://accounts.google.com/o/oauth2/v2/auth'))).toBe('policy_origin')
+    expect(await reason(fetch('https://www.googleapis.com/oauth2/v1/certs'))).toBe('policy_endpoint')
+    expect(await reason(fetch('https://accounts.google.com/o/oauth2/v2/auth'))).toBe('policy_endpoint')
+    // The tool server's origin serves only its MCP endpoint and its metadata.
+    expect(await reason(fetch('https://gmailmcp.googleapis.com/.well-known/openid-configuration'))).toBe('policy_endpoint')
   })
 
   test('the access token goes to the connection\'s URL only, not to other paths of its origin', async () => {
@@ -208,7 +239,7 @@ describe('the guarded fetch', () => {
     expect(await reason(fetch('https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1', { headers }))).toBe(
       'policy_bearer_origin',
     )
-    expect(await reason(fetch('https://gmailmcp.googleapis.com/mcp/v2', { method: 'POST', headers, body: '{}' }))).toBe('policy_bearer_origin')
+    expect(await reason(fetch('https://gmailmcp.googleapis.com/mcp/v2', { method: 'POST', headers, body: '{}' }))).toBe('policy_endpoint')
   })
 
   test('with the fake\'s endpoints, a token request to the pinned token endpoint goes out', async () => {
@@ -217,6 +248,51 @@ describe('the guarded fetch', () => {
     expect(response.status).toBe(401)
     await response.text()
     expect(h.fake.requests.map((request) => request.path)).toEqual(['/token'])
+  })
+
+  test('a form written as a string goes to the pinned token endpoint like any other', async () => {
+    const fakeGuard = createGuardedFetch({ connectionUrl: h.fake.mcpUrl, endpoints: googleEndpoints(h.fake.baseUrl) })
+    const response = await fakeGuard.fetch(`${h.fake.baseUrl}/token`, {
+      method: 'POST',
+      headers: { ...basic, 'content-type': 'application/x-www-form-urlencoded' },
+      body: refreshForm().toString(),
+    })
+    expect(response.status).toBe(401)
+    await response.text()
+    expect(h.fake.requests.map((request) => request.path)).toEqual(['/token'])
+  })
+
+  test('with the fake\'s endpoints, a form written as a string to the tool server\'s origin is refused, and nothing reaches it', async () => {
+    const fakeGuard = createGuardedFetch({ connectionUrl: h.fake.mcpUrl, endpoints: googleEndpoints(h.fake.baseUrl) })
+    const form = { 'content-type': 'application/x-www-form-urlencoded' }
+    for (const path of ['/.well-known/oauth-protected-resource/mcp/v1', '/mcp/v1']) {
+      expect(await reason(fakeGuard.fetch(`${h.fake.baseUrl}${path}`, { method: 'POST', headers: form, body: refreshForm().toString() }))).toBe(
+        'policy_credentials_endpoint',
+      )
+    }
+    expect(h.fake.requests).toEqual([])
+  })
+
+  test('Host, Cookie, Proxy-* and connection headers that a caller supplies are not sent: Node derives Host from the URL', async () => {
+    const fakeGuard = createGuardedFetch({ connectionUrl: h.fake.mcpUrl, endpoints: googleEndpoints(h.fake.baseUrl) })
+    const response = await fakeGuard.fetch(`${h.fake.baseUrl}/.well-known/openid-configuration`, {
+      headers: {
+        host: 'accounts.google.com',
+        cookie: 'SID=stolen',
+        'proxy-authorization': 'Basic eDp5',
+        'proxy-connection': 'keep-alive',
+        connection: 'upgrade',
+        upgrade: 'websocket',
+        'x-kept': 'yes',
+      },
+    })
+    expect(response.status).toBe(200)
+    await response.text()
+    const [request] = h.fake.requests
+    expect(request!.headers.host).toBe(new URL(h.fake.baseUrl).host)
+    expect(request!.headers['x-kept']).toBe('yes')
+    for (const name of ['cookie', 'proxy-authorization', 'proxy-connection', 'upgrade']) expect(request!.headers[name]).toBeUndefined()
+    expect(request!.headers.connection).toBe('close')
   })
 
   test('after close, nothing goes out', async () => {

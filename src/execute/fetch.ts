@@ -3,15 +3,21 @@
 // are enforced here, in one place, whatever the SDK decides to do:
 //
 // - Only https. Plain http only for the fake Google in tests, on localhost.
-// - Only the connection's origin and the exact URLs pinned in google.ts. No
-//   query strings.
+// - Only these exact URLs, no query strings, each with one method and one
+//   content type (see ENDPOINT_RULES):
+//     the connection's URL (the MCP endpoint): POST, JSON;
+//     the pinned token endpoint: POST, a form;
+//     the tool server's protected-resource metadata, the discovery documents
+//     and the key list: GET, no body.
+//   The rule is chosen by the URL, never by how the caller built the body,
+//   so a form written as a string is held to the same rule as one written as
+//   URLSearchParams.
 // - The access token (`Authorization: Bearer`) goes to the connection's URL
-//   and nowhere else.
-// - Client authentication (any other Authorization header) and form bodies
-//   (a code, a PKCE verifier, a refresh token, the client secret) go to the
-//   pinned token endpoint, by POST, and nowhere else; and that endpoint gets
-//   nothing else.
-// - Discovery and the key list are plain GETs, without credentials.
+//   and nowhere else. Client authentication (any other Authorization header)
+//   goes to the token endpoint and nowhere else. The other endpoints get no
+//   Authorization header.
+// - Host, Cookie, Proxy-* and the connection-level headers a caller supplies
+//   are dropped: Node derives Host and the TLS server name from the URL.
 // - Anything else throws before it is sent.
 // - No redirect is ever followed. A 3xx answer throws.
 // - Each request is sent once, by http.ts, never by Node's global fetch
@@ -204,12 +210,87 @@ function toolCallOf(body: Body | null): { kind: 'not_json' } | { kind: 'other' }
   return { kind: 'call', id }
 }
 
+/** The endpoints the guard knows. `document`: protected-resource metadata, discovery, the key list. */
+type Endpoint = 'mcp' | 'token' | 'document'
+
+interface EndpointRule {
+  method: 'GET' | 'POST'
+  /** The one content type of the body (its media type, lower case), or null for no body. */
+  contentType: string | null
+  /** Which Authorization header it may get: the access token, the client's credentials, or none. */
+  authorization: 'bearer' | 'client' | 'none'
+}
+
+const FORM_TYPE = 'application/x-www-form-urlencoded'
+
+const ENDPOINT_RULES: Record<Endpoint, EndpointRule> = {
+  mcp: { method: 'POST', contentType: 'application/json', authorization: 'bearer' },
+  token: { method: 'POST', contentType: FORM_TYPE, authorization: 'client' },
+  document: { method: 'GET', contentType: null, authorization: 'none' },
+}
+
+/**
+ * Where the SDK looks for the tool server's protected-resource metadata
+ * (RFC 9728): under the MCP endpoint's path, then at the root of its origin.
+ */
+function resourceMetadataUrls(connection: URL): string[] {
+  const path = connection.pathname.endsWith('/') ? connection.pathname.slice(0, -1) : connection.pathname
+  return [`${connection.origin}/.well-known/oauth-protected-resource${path}`, `${connection.origin}/.well-known/oauth-protected-resource`]
+}
+
+/** The media type of the Content-Type header, in lower case, without parameters; null if there is none. */
+function contentTypeOf(headers: Headers): string | null {
+  const value = headers.get('content-type')
+  if (value === null) return null
+  return value.split(';')[0]!.trim().toLowerCase()
+}
+
+/**
+ * Headers a caller may not set: Node writes them from the URL and the body
+ * (Host also names the TLS server), and the others belong to the connection
+ * or to a browser, not to a request we send.
+ */
+const DROPPED_HEADERS = new Set([
+  'host',
+  'cookie',
+  'cookie2',
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'te',
+  'trailer',
+  'upgrade',
+  'expect',
+  'content-length',
+])
+
+/** The caller's headers, without those Node or the connection decide. */
+function callerHeaders(init: RequestInit['headers']): Headers {
+  const headers = new Headers()
+  new Headers(init).forEach((value, name) => {
+    if (DROPPED_HEADERS.has(name) || name.startsWith('proxy-')) return
+    headers.append(name, value)
+  })
+  return headers
+}
+
 export function createGuardedFetch(options: GuardOptions): GuardedFetch {
   const connection = new URL(options.connectionUrl)
   const { endpoints } = options
   let closed = false
 
-  const check = (url: URL, method: string, headers: Headers, body: Body | null): void => {
+  // The exact URLs this guard sends to, each with its rule.
+  const metadataUrls = resourceMetadataUrls(connection)
+  const endpointOf = (url: URL): Endpoint | null => {
+    const href = `${url.origin}${url.pathname}`
+    if (href === `${connection.origin}${connection.pathname}`) return 'mcp'
+    if (href === endpoints.tokenEndpoint) return 'token'
+    if (metadataUrls.includes(href) || endpoints.discoveryUrls.includes(href) || href === endpoints.jwksUri) return 'document'
+    return null
+  }
+
+  const check = (url: URL, method: string, headers: Headers, body: Body | null): Endpoint => {
     if (url.username !== '' || url.password !== '') throw new NotSentError('policy_credentials_in_url')
     const plainHttpAllowed =
       url.protocol === 'http:' &&
@@ -220,26 +301,29 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     // Nothing we send needs a query string, so nothing can hide in one.
     if (url.search !== '' || url.hash !== '') throw new NotSentError('policy_query')
 
-    const toConnectionOrigin = url.origin === connection.origin
-    const toConnectionUrl = toConnectionOrigin && url.pathname === connection.pathname
-    const toTokenEndpoint = url.href === endpoints.tokenEndpoint
-    const toPublicDocument = endpoints.discoveryUrls.includes(url.href) || url.href === endpoints.jwksUri
-    if (!toConnectionOrigin && !toTokenEndpoint && !toPublicDocument) throw new NotSentError('policy_origin')
+    const endpoint = endpointOf(url)
+    if (endpoint === null) throw new NotSentError('policy_endpoint')
+    const rule = ENDPOINT_RULES[endpoint]
 
+    // Who may get which credentials comes first, so that the reason names it.
     const authorization = headers.get('authorization')
     const bearer = hasBearer(headers)
-    // The access token goes to the tool server and to nobody else.
-    if (bearer && !toConnectionUrl) throw new NotSentError('policy_bearer_origin')
-    // The client's credentials, a code, a verifier or a refresh token: the
-    // token endpoint, by POST, and nowhere else.
-    const clientCredentials = (authorization !== null && !bearer) || body?.type === 'form'
-    if (clientCredentials && !(toTokenEndpoint && method === 'POST')) throw new NotSentError('policy_credentials_endpoint')
-    // And the token endpoint gets a form by POST, never the access token.
-    if (toTokenEndpoint && (method !== 'POST' || body?.type !== 'form' || bearer)) throw new NotSentError('policy_token_request')
-    // Discovery and the key list: plain GETs, no credentials, no body.
-    if (toPublicDocument && (method !== 'GET' || body !== null || authorization !== null)) {
-      throw new NotSentError('policy_public_request')
+    // The access token goes to the tool server's MCP endpoint and to nobody else.
+    if (bearer && rule.authorization !== 'bearer') throw new NotSentError('policy_bearer_origin')
+    // The client's credentials go to the token endpoint and nowhere else.
+    if (authorization !== null && !bearer && rule.authorization !== 'client') throw new NotSentError('policy_credentials_endpoint')
+    // A form (a code, a verifier, a refresh token, the client secret) only
+    // to the token endpoint, however it was written.
+    if (contentTypeOf(headers) === FORM_TYPE && endpoint !== 'token') throw new NotSentError('policy_credentials_endpoint')
+
+    if (method !== rule.method) throw new NotSentError('policy_method')
+    if (rule.contentType === null) {
+      // A plain GET: no body, and nothing that claims to be one.
+      if (body !== null || headers.has('content-type')) throw new NotSentError('policy_body')
+    } else if (body === null || contentTypeOf(headers) !== rule.contentType) {
+      throw new NotSentError('policy_body')
     }
+    return endpoint
   }
 
   const guarded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -248,25 +332,22 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     // body and headers we would not see the same way, so it is refused.
     if (input instanceof Request) throw new NotSentError('policy_request_object')
     const url = new URL(String(input))
-    const headers = new Headers(init?.headers)
+    const headers = callerHeaders(init?.headers)
     const method = (init?.method ?? 'GET').toUpperCase()
     const body = bodyText(init?.body)
-    check(url, method, headers, body)
+    // As fetch would: a URLSearchParams body is a form unless the caller says otherwise.
     if (body !== null && body.type === 'form' && !headers.has('content-type')) {
       headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
     }
+    const endpoint = check(url, method, headers, body)
 
     let callId: string | number | null = null
-    if (method === 'POST' && url.origin === connection.origin) {
+    if (endpoint === 'mcp') {
+      // The MCP endpoint: the SDK sends JSON text, and nothing else is let
+      // through, so a call can never slip past the dispatch fence.
       const toolCall = toolCallOf(body)
-      if (url.pathname === connection.pathname) {
-        // The MCP endpoint: the SDK sends JSON text, and nothing else is let through.
-        if (toolCall.kind === 'not_json') throw new NotSentError('policy_body')
-        if (toolCall.kind === 'call') callId = toolCall.id
-      } else if (toolCall.kind === 'call') {
-        // A call to another path of the tool server's origin: not ours.
-        throw new NotSentError('policy_path')
-      }
+      if (toolCall.kind === 'not_json') throw new NotSentError('policy_body')
+      if (toolCall.kind === 'call') callId = toolCall.id
     }
 
     let attempt: Attempt | null = null
@@ -301,7 +382,7 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
       await response.body?.cancel().catch(() => {})
       throw new RedirectRefusedError(response.status)
     }
-    if (url.href === endpoints.tokenEndpoint) return minimalTokenAnswer(response)
+    if (endpoint === 'token') return minimalTokenAnswer(response)
     return response
   }
 
