@@ -110,8 +110,9 @@ export function createSubmitRoutes(
   })
 
   // The path exists, but only for POST.
-  mcp.all('/:profile', (c) => {
-    log.info('mcp_refused', { reason: 'method', method: c.req.method.slice(0, 16), status: 405 })
+  mcp.all('/:profile', () => {
+    // A fixed label: the method is the caller's own text, sent before any key was checked.
+    log.info('mcp_refused', { reason: 'method_not_allowed', status: 405 })
     return rpcError(405, -32000, 'Method not allowed', null, { Allow: 'POST' })
   })
   mcp.all('*', () => rpcError(404, -32000, 'Not found'))

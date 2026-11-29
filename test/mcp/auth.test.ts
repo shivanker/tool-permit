@@ -157,6 +157,13 @@ describe('no browser may drive the endpoint', () => {
       expect(response.status).toBe(405)
       expect(response.headers.get('allow')).toBe('POST')
     }
+    // The method is the caller's text, and the key has not been checked: the
+    // log line has a fixed label instead.
+    const response = await app.request('http://localhost/mcp/alice', { method: 'PROPFIND' })
+    expect(response.status).toBe(405)
+    const line = lines.filter((item) => item.includes('"status":405')).at(-1) as string
+    expect(line).toContain('"reason":"method_not_allowed"')
+    expect(line).not.toContain('PROPFIND')
   })
 
   it('other paths under /mcp are 404', async () => {
