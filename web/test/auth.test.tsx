@@ -12,7 +12,7 @@ const client = vi.hoisted(() => ({
 vi.mock('better-auth/client', () => ({ createAuthClient: () => client }))
 vi.mock('@better-auth/passkey/client', () => ({ passkeyClient: () => ({}) }))
 
-const { addPasskey, registerWithTicket } = await import('../src/auth.ts')
+const { addPasskey, registerWithTicket, signOut } = await import('../src/auth.ts')
 
 beforeEach(() => {
   client.signIn.passkey.mockReset()
@@ -37,4 +37,23 @@ test('registering with a ticket sends the ticket as context and asks for a sessi
 test('a refused registration is reported with its code', async () => {
   client.passkey.addPasskey.mockResolvedValue({ data: null, error: { status: 401, code: 'UNAUTHORIZED', message: 'not allowed' } })
   expect(await addPasskey()).toEqual({ ok: false, cancelled: false, code: 'UNAUTHORIZED', message: 'not allowed' })
+})
+
+test('a sign-out the server confirmed is ok', async () => {
+  client.signOut.mockResolvedValue({ data: { success: true }, error: null })
+  expect(await signOut()).toEqual({ ok: true })
+  expect(client.signOut).toHaveBeenCalledOnce()
+})
+
+test('a sign-out the server could not do is reported, not hidden', async () => {
+  client.signOut.mockResolvedValue({ data: null, error: { status: 500, statusText: 'Internal Server Error', message: 'sign-out failed' } })
+  expect(await signOut()).toEqual({ ok: false, message: 'sign-out failed' })
+
+  client.signOut.mockResolvedValue({ data: null, error: { status: 500, statusText: 'Internal Server Error' } })
+  expect(await signOut()).toEqual({ ok: false, message: 'The server answered 500.' })
+})
+
+test('a sign-out request that never reached the server is reported', async () => {
+  client.signOut.mockRejectedValue(new TypeError('Failed to fetch'))
+  expect(await signOut()).toEqual({ ok: false, message: 'Failed to fetch' })
 })

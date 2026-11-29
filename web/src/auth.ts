@@ -79,6 +79,23 @@ export async function addPasskey(): Promise<AuthResult> {
   }
 }
 
-export async function signOut(): Promise<void> {
-  await client.signOut().catch(() => undefined)
+/** The outcome of a sign-out. `ok` only when the server said the session ended. */
+export type SignOutResult = { ok: true } | { ok: false; message: string }
+
+/**
+ * Signs out. The server answers 500 when it could not end the session; the
+ * client library reports that as `error`, and a request that never reached
+ * the server as a rejection. Either way the session may still be valid (a
+ * reload would sign the owner back in), so this says it failed and the page
+ * stays signed in.
+ */
+export async function signOut(): Promise<SignOutResult> {
+  try {
+    const result = await client.signOut()
+    if (!result.error) return { ok: true }
+    const message = typeof result.error.message === 'string' && result.error.message !== '' ? result.error.message : null
+    return { ok: false, message: message ?? `The server answered ${result.error.status}.` }
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : String(e) }
+  }
 }

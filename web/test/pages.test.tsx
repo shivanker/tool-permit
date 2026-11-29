@@ -1,7 +1,9 @@
-// Tests of the setup page, the OAuth return page and the agents page.
+// Tests of the setup page, the settings page, the OAuth return page and the agents page.
 import { beforeEach, expect, test, vi } from 'vitest'
 import { Agents } from '../src/Agents.tsx'
 import { OAuthCallback } from '../src/OAuthCallback.tsx'
+import type { usePush } from '../src/push.ts'
+import { Settings } from '../src/Settings.tsx'
 import { Setup } from '../src/Setup.tsx'
 import { button, click, fakeApi, flush, render, signedIn, type } from './helpers.tsx'
 
@@ -125,6 +127,43 @@ test('the setup page without a token explains what is missing', async () => {
   await flush()
   expect(container.textContent).toMatch(/needs the whole setup link/)
   expect(button(container, 'Create a passkey')).toBeUndefined()
+})
+
+// ---- Settings ---------------------------------------------------------------
+
+const push = {
+  state: { kind: 'unsupported', hint: 'No notifications in this test.' },
+  busy: false,
+  message: null,
+  turnOn: async () => {},
+  turnOff: async () => {},
+  test: async () => {},
+} as unknown as ReturnType<typeof usePush>
+
+test('settings shows the signed-out screen only after the server confirmed the sign-out', async () => {
+  window.history.replaceState(null, '', '/settings')
+  const signedOut = vi.fn()
+  auth.signOut.mockResolvedValueOnce({ ok: false, message: 'sign-out failed' }).mockResolvedValueOnce({ ok: true })
+  const { container } = render(signedIn(<Settings push={push} />, { signedOut }))
+
+  await click(button(container, 'Sign out'))
+  expect(signedOut).not.toHaveBeenCalled()
+  expect(window.location.pathname).toBe('/settings')
+  expect(container.textContent).toMatch(/Sign-out failed: sign-out failed You are still signed in/)
+
+  await click(button(container, 'Sign out'))
+  expect(signedOut).toHaveBeenCalledOnce()
+  expect(window.location.pathname).toBe('/')
+})
+
+test('settings adds a backup passkey through the wrapper and reloads who is signed in', async () => {
+  const reloadMe = vi.fn()
+  auth.addPasskey.mockResolvedValue({ ok: true })
+  const { container } = render(signedIn(<Settings push={push} />, { reloadMe }))
+  await click(button(container, 'Add a backup passkey'))
+  expect(auth.addPasskey).toHaveBeenCalledExactlyOnceWith()
+  expect(container.textContent).toContain('The passkey is added.')
+  expect(reloadMe).toHaveBeenCalledOnce()
 })
 
 // ---- OAuth return -----------------------------------------------------------
