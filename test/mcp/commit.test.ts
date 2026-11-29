@@ -88,13 +88,22 @@ function appWith(deps: Deps, pool: Pool) {
   return submitApp(lossy, fakeRunner(lossy))
 }
 
-const isCommit = (sql: string) => sql === 'COMMIT'
 const isInsert = (sql: string) => sql.includes('INSERT INTO calls')
+// The COMMIT of the transaction that inserts the call. A new predicate for
+// each pool: it is called for every statement, and the request's other
+// transactions (the budget's) commit before the call's.
+const isCommit = (): ((sql: string) => boolean) => {
+  let inserted = false
+  return (sql) => {
+    if (isInsert(sql)) inserted = true
+    return inserted && sql === 'COMMIT'
+  }
+}
 
 describe('the answer to a new call\'s COMMIT is lost', () => {
   it('the commit went through and the database stays away: the agent gets the id and "not certain", and check_call later finds the call', async () => {
     const w = await world()
-    const answer = await post(appWith(w.deps, lossyPool(isCommit, 'after_commit', true)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    const answer = await post(appWith(w.deps, lossyPool(isCommit(), 'after_commit', true)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
     const text = resultText(answer)
     expect(answer.body?.result?.isError).toBe(true)
     expect(text).toContain('not certain whether the call was stored')
@@ -112,7 +121,7 @@ describe('the answer to a new call\'s COMMIT is lost', () => {
 
   it('the commit did not go through and the database stays away: the same answer, and check_call then says it may be sent again', async () => {
     const w = await world()
-    const answer = await post(appWith(w.deps, lossyPool(isCommit, 'before_send', true)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    const answer = await post(appWith(w.deps, lossyPool(isCommit(), 'before_send', true)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
     const text = resultText(answer)
     expect(text).toContain('not certain whether the call was stored')
     const id = /Call id: ([0-9a-f-]{36})/.exec(text)?.[1]
@@ -127,7 +136,7 @@ describe('the answer to a new call\'s COMMIT is lost', () => {
 
   it('the commit went through and the database answers again at once: the endpoint finds the call and holds as usual', async () => {
     const w = await world()
-    const answer = await post(appWith(w.deps, lossyPool(isCommit, 'after_commit', false)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    const answer = await post(appWith(w.deps, lossyPool(isCommit(), 'after_commit', false)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
     expect(answer.body?.result?.isError).not.toBe(true)
     expect(resultText(answer)).toContain('It has NOT run')
     expect((await callRows(db.pool, w.agent.id)).length).toBe(1)
@@ -135,7 +144,7 @@ describe('the answer to a new call\'s COMMIT is lost', () => {
 
   it('the commit did not go through and the database answers again at once: it is certain that nothing was stored', async () => {
     const w = await world()
-    const answer = await post(appWith(w.deps, lossyPool(isCommit, 'before_send', false)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    const answer = await post(appWith(w.deps, lossyPool(isCommit(), 'before_send', false)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
     expect(resultText(answer)).toContain('Nothing was stored and nothing ran')
     expect(await callRows(db.pool, w.agent.id)).toEqual([])
   })

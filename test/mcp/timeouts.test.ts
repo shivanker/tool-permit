@@ -123,6 +123,38 @@ describe('a statement that waits for a row lock', () => {
   }, 20_000)
 })
 
+describe('the budget, with the agent\'s row locked', () => {
+  it('is refused with 503 within the statement limit, and the request goes no further', async () => {
+    const w = await world()
+    const app = submitApp(w.deps, fakeRunner(w.deps))
+    const client: pg.Client = await separateClient(db)
+    await client.query('BEGIN')
+    await client.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [w.agent.id])
+    // Without the limit, the request would wait this long.
+    const timer = setTimeout(() => void client.query('ROLLBACK').catch(() => {}), 15_000)
+    try {
+      const started = Date.now()
+      const response = await app.request(
+        new Request('http://localhost/mcp/alice', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${w.agent.key}` },
+          body: JSON.stringify(callRequest(w.tool, SEND_ARGS)),
+        }),
+      )
+      expect(response.status).toBe(503)
+      expect(Date.now() - started).toBeGreaterThanOrEqual(4_900)
+      expect(Date.now() - started).toBeLessThan(8_000)
+      expect(w.lines.some((line) => line.includes('"event":"mcp_unavailable"'))).toBe(true)
+    } finally {
+      clearTimeout(timer)
+      await client.query('ROLLBACK').catch(() => {})
+      await client.end().catch(() => {})
+    }
+    const count = await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM calls WHERE agent_id = $1', [w.agent.id])
+    expect(count.rows[0]?.n).toBe(0)
+  }, 20_000)
+})
+
 describe('a body that stalls', () => {
   it('is refused with 408 after 5 s, and makes no call', async () => {
     const w = await world()

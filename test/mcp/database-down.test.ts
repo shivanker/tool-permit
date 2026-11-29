@@ -69,7 +69,15 @@ function failingPool(fails: (sql: string) => boolean): Pool {
     query,
     connect: async () => {
       const client = await real.connect()
-      const original = client.query.bind(client)
+      const query = client.query
+      const release = client.release
+      const original = query.bind(client)
+      // The client goes back to the shared pool: undo the wrapping then.
+      client.release = ((destroy?: boolean | Error) => {
+        client.query = query
+        client.release = release
+        return release.call(client, destroy)
+      }) as typeof client.release
       client.query = (async (sql: unknown, params?: unknown) => {
         check(sql)
         return original(sql as string, params as unknown[])
@@ -125,7 +133,11 @@ describe('guarantee 22: with the database down, every request is refused', () =>
   })
 
   it('a database that fails after the key check: the list is an error, a call is refused, and no call is made', async () => {
-    const pool = failingPool((sql) => !sql.includes('FROM agents WHERE key_hash') && !sql.startsWith('UPDATE agents a'))
+    // The key check and the budget work (the budget's UPDATE runs in a
+    // transaction of its own, so BEGIN and COMMIT work too); every other statement fails.
+    const pool = failingPool(
+      (sql) => !sql.includes('FROM agents WHERE key_hash') && !sql.includes('UPDATE agents a') && !sql.startsWith('BEGIN') && sql !== 'COMMIT',
+    )
     const runner = fakeRunner(depsWith(db.pool))
     const app = submitApp(depsWith(pool), runner)
     const before = await countCalls(db.pool)
