@@ -68,6 +68,35 @@ describe('sign-in', () => {
     expect(await sessionProfile(f, cookie)).toBeNull()
   })
 
+  it('sign-out that cannot delete the session answers 500 and keeps the cookie, so the browser can try again', async () => {
+    const { browser } = await enrol(f.app, f.db.pool, f.config, 'alice')
+    const cookie = browser.cookieHeader()
+    await f.db.pool.query(`
+      CREATE FUNCTION refuse_session_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'no deletes in this test'; END $$;
+      CREATE TRIGGER refuse_session_delete BEFORE DELETE ON session FOR EACH ROW EXECUTE FUNCTION refuse_session_delete();`)
+    try {
+      const response = await browser.request('POST', '/api/auth/sign-out', { body: {} })
+      expect(response.status).toBe(500)
+      expect(await response.json()).toEqual({ error: 'sign-out failed' })
+      // Better Auth's cookie-clearing headers are not passed on.
+      expect(response.headers.getSetCookie()).toEqual([])
+      expect(browser.sessionCookie()).toBeDefined()
+      expect(await sessionProfile(f, cookie)).toBe('alice')
+    } finally {
+      await f.db.pool.query('DROP TRIGGER refuse_session_delete ON session; DROP FUNCTION refuse_session_delete()')
+    }
+    // Once the database works again, the same request signs out.
+    expect((await browser.request('POST', '/api/auth/sign-out', { body: {} })).status).toBe(200)
+    expect(browser.sessionCookie()).toBeUndefined()
+    expect(await sessionProfile(f, cookie)).toBeNull()
+  })
+
+  it('sign-out without a session answers as Better Auth does', async () => {
+    const browser = new Browser(f.app, f.config.shared.appOrigin)
+    expect((await browser.request('POST', '/api/auth/sign-out', { body: {} })).status).toBe(200)
+  })
+
   it('sign-out from another origin is refused', async () => {
     const { browser } = await enrol(f.app, f.db.pool, f.config, 'alice')
     const response = await browser.request('POST', '/api/auth/sign-out', { body: {}, origin: 'http://evil.localhost:7400' })

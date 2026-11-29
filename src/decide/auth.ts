@@ -494,8 +494,37 @@ export function buildAuth(deps: Deps) {
     if (inside === null || inside === '/setup/start' || !allowed.has(`${c.req.method} ${inside}`)) {
       return c.json({ error: 'not found' }, 404)
     }
+    if (c.req.method === 'POST' && inside === '/sign-out') return signOut(c.req.raw)
     return auth.handler(c.req.raw)
   })
+
+  /**
+   * POST /sign-out, checked. Better Auth's sign-out catches a failed delete
+   * of the session row, clears the cookie anyway and answers success; the
+   * session would then stay valid while the owner thinks it ended. So read
+   * the session first, let Better Auth sign out, then look in the database:
+   * if the row is still there, or anything cannot be read, answer 500
+   * without Better Auth's headers. The browser keeps its cookie and can try
+   * again.
+   */
+  async function signOut(request: Request): Promise<Response> {
+    const failed = () => Response.json({ error: 'sign-out failed' }, { status: 500, headers: { 'Cache-Control': 'no-store' } })
+    try {
+      // Better Auth's own reading, without our profile check: a session of
+      // a removed profile must end too. It throws when it cannot read.
+      const before = await auth.api.getSession({ headers: request.headers, query: { disableCookieCache: true } })
+      const answer = await auth.handler(request)
+      // No session to end (or a refusal, such as the origin check): nothing to verify.
+      if (before === null || answer.status !== 200) return answer
+      const left = await pool.query('SELECT 1 FROM session WHERE id = $1', [before.session.id])
+      if (left.rowCount === 0) return answer
+      log.error('sign_out_failed', { reason: 'session_remains' })
+      return failed()
+    } catch (error) {
+      log.error('sign_out_failed', { error: errorName(error) })
+      return failed()
+    }
+  }
 
   const ownerAuth: Auth = {
     routes,
