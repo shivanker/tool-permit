@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import { type Call, createCall, getAgentCall } from '../core/calls.ts'
 import { catalogueKind, catalogueTool, exposedToolName, splitToolName } from '../core/catalogue.ts'
+import { cachedToolHash } from '../core/hash.ts'
 import { errorName } from '../core/log.ts'
 import type { Deps, Runner, ToolResult } from '../core/types.ts'
 import { REQUEST_STATEMENT_TIMEOUT_MS, commitWasAttempted, queryWithin } from '../db.ts'
@@ -98,14 +99,16 @@ export async function callTool(context: CallContext, name: string, args: unknown
     const split = splitToolName(name)
     if (split === null) return NO_SUCH_TOOL
     // One query: the connection must exist, be granted to this agent and be
-    // connected, and its kind must offer the tool. Every other case gets the
-    // same answer at once, before any lock is taken, so neither the text nor
-    // the time tells a connection that exists from one that does not.
+    // connected, its kind must offer the tool, and its cached tool list (what
+    // the tool server last said it has) must have it, as tools/list shows.
+    // Every other case gets the same answer at once, before the arguments
+    // are checked and before any lock is taken, so neither the text nor the
+    // time tells a connection that exists from one that does not.
     // createCall checks all of it again under its locks.
-    const connection = await queryWithin<{ id: string; kind: string }>(
+    const connection = await queryWithin<{ id: string; kind: string; tools: unknown }>(
       deps.pool,
       REQUEST_STATEMENT_TIMEOUT_MS,
-      `SELECT c.id, c.kind FROM connections c
+      `SELECT c.id, c.kind, c.tools FROM connections c
          JOIN grants g ON g.connection_id = c.id AND g.profile = c.profile
         WHERE c.profile = $1 AND c.name = $2 AND g.agent_id = $3 AND c.status = 'connected' AND c.account_sub IS NOT NULL`,
       [agent.profile, split.connectionName, agent.id],
@@ -113,6 +116,7 @@ export async function callTool(context: CallContext, name: string, args: unknown
     const found = connection.rows[0]
     const kind = found === undefined ? null : catalogueKind(found.kind, deps.config)
     if (found === undefined || kind === null || catalogueTool(kind, split.toolName) === null) return NO_SUCH_TOOL
+    if (cachedToolHash(found.tools, split.toolName) === null) return NO_SUCH_TOOL
     const connectionId = found.id
 
     const created = await createCall(deps, {

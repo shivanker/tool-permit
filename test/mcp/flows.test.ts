@@ -360,7 +360,17 @@ describe('a connection that is not the agent\'s to use', () => {
     const unconnected = await makeConnection(db.pool, w.deps, 'alice', `down-${suffix}`)
     await grant(db.pool, 'alice', w.agent.id, unconnected.id)
     await db.pool.query(`UPDATE connections SET status = 'needs_reauth' WHERE id = $1`, [unconnected.id])
-    const names = [`other-${suffix}__send_message`, `down-${suffix}__send_message`, `none-${suffix}__send_message`, w.tool.replace('send_message', 'reply')]
+    // Granted and connected, but the tool server's cached tool list lacks send_message.
+    const toolless = await makeConnection(db.pool, w.deps, 'alice', `bare-${suffix}`)
+    await grant(db.pool, 'alice', w.agent.id, toolless.id)
+    await db.pool.query(`UPDATE connections SET tools = '[]'::jsonb WHERE id = $1`, [toolless.id])
+    const names = [
+      `other-${suffix}__send_message`,
+      `down-${suffix}__send_message`,
+      `none-${suffix}__send_message`,
+      `bare-${suffix}__send_message`,
+      w.tool.replace('send_message', 'reply'),
+    ]
 
     // While the profile's row is locked, any creation would wait for it.
     const holder = await separateClient(db)
