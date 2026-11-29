@@ -15,7 +15,8 @@ concurrency:
 
 # This workflow publishes no image. The rust-v1 deployment pulls
 # ghcr.io/shivanker/tool-permit:main and :latest, so nothing here may push
-# to those tags.
+# to ghcr.io/shivanker/tool-permit at all. The e2e job builds its image
+# locally and throws it away.
 jobs:
   server:
     runs-on: ubuntu-latest
@@ -63,3 +64,12 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+
+  # Builds the image locally, starts the Compose test stack and checks it from
+  # outside. It logs in to no registry and pushes nothing.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/e2e.sh
