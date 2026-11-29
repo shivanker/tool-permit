@@ -235,6 +235,9 @@ Otherwise the request throws and the SDK has seen nothing of it: the call is `un
 
 The list of `failed` cases is an allow-list. When in doubt, the outcome is `unknown`.
 
+An answer counts only as the tool server wrote it. A numeric `id` and an error's `code` are read from their text, so a number that would merely round to ours is not ours. Only HTTP 200 (and 400, with a JSON-RPC error) carries an answer: any other 2xx to a request is refused, because 206 is a part of an answer and 202 or 204 promise none. A notification of a shape that the SDK would throw away refuses the whole answer, since the two readers would otherwise disagree about what came before the response. A page of the tool list that names a continuation cursor a second time refuses the list: a list that goes round in a circle is never stored as the whole list.
+
+
 ### Google's confirmation form
 
 - `execute` declares form elicitation and handles `input_required` itself; the SDK's automatic answering is off.

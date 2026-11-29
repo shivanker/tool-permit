@@ -228,7 +228,7 @@ function hasBearer(headers: Headers): boolean {
  * string or a number. `id` is the request's id, or null for a notification;
  * `call` says whether it is a tools/call.
  */
-function mcpMessageOf(body: Body | null): { id: null; call: false } | { id: string | number; call: boolean } {
+function mcpMessageOf(body: Body | null): { id: null; call: false; list: false } | { id: string | number; call: boolean; list: boolean } {
   if (body === null || body.type !== 'text') throw new NotSentError('policy_body')
   let parsed: unknown
   try {
@@ -240,9 +240,9 @@ function mcpMessageOf(body: Body | null): { id: null; call: false } | { id: stri
   if (typeof parsed !== 'object' || parsed === null) throw new NotSentError('policy_body')
   const message = parsed as { method?: unknown; id?: unknown }
   const call = message.method === 'tools/call'
-  if (message.id === undefined && !call) return { id: null, call: false }
+  if (message.id === undefined && !call) return { id: null, call: false, list: false }
   if (typeof message.id !== 'string' && typeof message.id !== 'number') throw new NotSentError('policy_body')
-  return { id: message.id, call }
+  return { id: message.id, call, list: message.method === 'tools/list' }
 }
 
 /** The endpoints the guard knows. `document`: protected-resource metadata, discovery, the key list. */
@@ -326,8 +326,12 @@ function callerHeaders(init: RequestInit['headers']): Headers {
   return headers
 }
 
-/** The statuses whose body the SDK reads as the answer to its request: 2xx, and 400 (a JSON-RPC error sent with it). */
-const carriesAnswer = (status: number) => (status >= 200 && status < 300) || status === 400
+/**
+ * The statuses whose body is the answer to a request: 200, and 400 (a
+ * JSON-RPC error sent with it). No other 2xx is one: 206 is a part of an
+ * answer, 202 and 204 say that none will come on this response.
+ */
+const carriesAnswer = (status: number) => status === 200 || status === 400
 
 /**
  * An answer of the MCP endpoint, read whole and checked, as a new Response
@@ -350,9 +354,16 @@ async function checkedAnswer(
   response: Response,
   requestId: string | number | null,
   attempt: Attempt | null,
-): Promise<{ response: Response; bytes: number }> {
+): Promise<{ response: Response; bytes: number; answer: VerifiedAnswer | null }> {
   const { status, statusText } = response
   const type = contentTypeOf(response.headers)
+  if (requestId !== null && status > 200 && status < 300) {
+    // A request was sent and this is not its answer. Handing on a part of
+    // one (206) could decide the call; waiting for one that will not come
+    // (202, 204) only runs into the timeout.
+    await response.body?.cancel().catch(() => {})
+    throw new AnswerRefusedError('no_answer')
+  }
   const answers = requestId !== null && carriesAnswer(status)
   const stream = answers && status !== 400 && type === 'text/event-stream'
   let bytes: Uint8Array
@@ -365,6 +376,7 @@ async function checkedAnswer(
     throw error
   }
   const headers = new Headers(response.headers)
+  let answer: VerifiedAnswer | null = null
   if (answers) {
     let text: string
     try {
@@ -376,18 +388,21 @@ async function checkedAnswer(
     if (!stream && !json) throw new AnswerRefusedError('bad_response')
     const check = stream ? checkEventStreamAnswer(text, requestId) : checkJsonAnswer(text, requestId)
     if (!check.ok) throw new AnswerRefusedError(check.problem)
+    answer = check.answer
     if (attempt) attempt.answer = check.answer
     headers.set('content-type', stream ? 'text/event-stream' : 'application/json')
   }
   // A status without a body (204, 205) cannot be given one, even an empty one.
   const body = status === 204 || status === 205 ? null : bytes
-  return { response: new Response(body, { status, statusText, headers }), bytes: bytes.byteLength }
+  return { response: new Response(body, { status, statusText, headers }), bytes: bytes.byteLength, answer }
 }
 
 export function createGuardedFetch(options: GuardOptions): GuardedFetch {
   const connection = new URL(options.connectionUrl)
   const { endpoints } = options
   let closed = false
+  // The continuation cursors that pages of the tool list have named so far.
+  const listCursors = new Set<string>()
   // One per request sent, so that close() can end those still being read.
   const inflight = new Set<AbortController>()
   // What is left of the budget for the MCP endpoint's answers, if there is one.
@@ -507,6 +522,17 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     if (mcp === null) return response
     const checked = await checkedAnswer(response, mcp.id, attempt)
     if (budget !== null) budget.bytesLeft -= checked.bytes
+    if (mcp.list && checked.answer?.kind === 'result') {
+      // A page of the tool list that names a cursor it or an earlier page
+      // already named would go round in a circle. The SDK then stops and
+      // returns what it has as if it were the whole list; here the list is
+      // refused instead, so a part of a list is never stored as the list.
+      const next = (checked.answer.result as { nextCursor?: unknown }).nextCursor
+      if (next !== undefined) {
+        if (typeof next !== 'string' || next === '' || listCursors.has(next)) throw new AnswerRefusedError('bad_response')
+        listCursors.add(next)
+      }
+    }
     return checked.response
   }
 

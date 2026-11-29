@@ -229,7 +229,10 @@ describe('the SDK sees only a complete, verified answer of the MCP endpoint', ()
   })
 
   test('a body that is not UTF-8, or a 2xx of another content type, is refused', async () => {
-    const latin1 = Buffer.concat([Buffer.from(answer.slice(0, -2)), Buffer.from([0xff]), Buffer.from('}}')])
+    // The bad byte is inside a string, so only the strict decoding can refuse
+    // it: decoded leniently, the text would still be valid JSON.
+    const [head, tail] = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [], note: 'X' } }).split('X') as [string, string]
+    const latin1 = Buffer.concat([Buffer.from(head), Buffer.from([0xff]), Buffer.from(tail)])
     expect(await listGuard(await answering(http('200 OK', 'application/json', latin1))).list().catch((caught: unknown) => caught)).toBeInstanceOf(
       AnswerRefusedError,
     )
@@ -246,6 +249,33 @@ describe('the SDK sees only a complete, verified answer of the MCP endpoint', ()
     const doubled = '{"jsonrpc":"2.0","id":2,"id":1,"error":{"code":-32602,"message":"x"}}'
     const refusedAnswer = await listGuard(await answering(http('400 Bad Request', 'application/json', doubled))).list().catch((caught: unknown) => caught)
     expect((refusedAnswer as AnswerRefusedError).problem).toBe('bad_response')
+  })
+
+  test('a 2xx other than 200 is not an answer: a part of one (206) or none (202, 204) is refused', async () => {
+    const refusal = JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'x' } })
+    for (const status of ['206 Partial Content', '202 Accepted', '201 Created']) {
+      const error = await listGuard(await answering(http(status, 'application/json', refusal))).list().catch((caught: unknown) => caught)
+      expect(error, status).toBeInstanceOf(AnswerRefusedError)
+      expect((error as AnswerRefusedError).problem, status).toBe('no_answer')
+    }
+    const stream = await listGuard(await answering(http('206 Partial Content', 'text/event-stream', `event: message\ndata: ${refusal}\n\n`)))
+      .list()
+      .catch((caught: unknown) => caught)
+    expect(stream).toBeInstanceOf(AnswerRefusedError)
+  })
+
+  test('a page of the tool list that names a cursor again is refused: a list that goes round in a circle is never the whole list', async () => {
+    const page = (cursor: unknown) => JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [], nextCursor: cursor } })
+    const { list } = listGuard(await answering(http('200 OK', 'application/json', page('page-2'))))
+    expect((await list()).status).toBe(200)
+    const again = await list().catch((caught: unknown) => caught)
+    expect(again).toBeInstanceOf(AnswerRefusedError)
+    expect((again as AnswerRefusedError).problem).toBe('bad_response')
+    // A cursor that is not a non-empty text is refused at once.
+    for (const cursor of [5, '', null]) {
+      const error = await listGuard(await answering(http('200 OK', 'application/json', page(cursor)))).list().catch((caught: unknown) => caught)
+      expect(error, String(cursor)).toBeInstanceOf(AnswerRefusedError)
+    }
   })
 
   test('a status that carries no answer is handed on as it came', async () => {

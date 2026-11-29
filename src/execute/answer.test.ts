@@ -59,6 +59,41 @@ describe('a JSON answer', () => {
   })
 })
 
+describe('an answer as the SDK would read it', () => {
+  const withCode = (code: string) => `{"jsonrpc":"2.0","id":1,"error":{"code":${code},"message":"Invalid params"}}`
+
+  test('an error code counts only as written: one that would round to a refusal is not one', () => {
+    expect(checkJsonAnswer(withCode('-32602'), 1)).toEqual(REFUSAL)
+    for (const code of ['-32602.0000000000000001', '-32602.0', '-3.2602e4', '-32602e0']) {
+      expect(checkJsonAnswer(withCode(code), 1).ok, code).toBe(false)
+      expect(checkEventStreamAnswer(event(withCode(code)), 1).ok, code).toBe(false)
+    }
+  })
+
+  test('an error needs an integer code and a message; a result must be an object', () => {
+    for (const body of [
+      '{"jsonrpc":"2.0","id":1,"error":{"code":"-32602","message":"x"}}',
+      '{"jsonrpc":"2.0","id":1,"error":{"code":-32602}}',
+      '{"jsonrpc":"2.0","id":1,"error":"refused"}',
+      '{"jsonrpc":"2.0","id":1,"result":"sent"}',
+      '{"jsonrpc":"2.0","id":1,"result":[]}',
+      '{"jsonrpc":"2.0","id":1,"result":null}',
+    ]) {
+      expect(checkJsonAnswer(body, 1), body).toEqual(refused('bad_response'))
+    }
+  })
+
+  test('a notification that the SDK would throw away refuses the answer that follows it', () => {
+    // The SDK drops a notification whose params are not an object and reads
+    // on to the refusal; here the two readers would disagree, so nothing counts.
+    for (const params of ['"text"', '5', '[1]', 'null']) {
+      const odd = `{"jsonrpc":"2.0","method":"notifications/message","params":${params}}`
+      expect(checkEventStreamAnswer(event(odd) + event(refusal()), 1), params).toEqual(refused('bad_event'))
+    }
+    expect(checkEventStreamAnswer(event('{"jsonrpc":"2.0","method":"notifications/message"}') + event(refusal()), 1)).toEqual(REFUSAL)
+  })
+})
+
 describe('an event stream', () => {
   test('one response with the sent id, among notifications, is the answer', () => {
     expect(checkEventStreamAnswer(event(success()), 1)).toEqual(SUCCESS)

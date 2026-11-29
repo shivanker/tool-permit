@@ -60,7 +60,10 @@ type Message =
  * problem to report for text that is not a message.
  */
 function readMessage(text: string, unreadable: 'bad_response' | 'bad_event'): Message {
-  const parsed = strictParse(text, { exactIntegerAt: [['id']] })
+  // `error.code` is read the same way as `id`: a code such as
+  // -32602.0000000000000001 would otherwise round to a code that means
+  // "refused, nothing was done".
+  const parsed = strictParse(text, { exactIntegerAt: [['id'], ['error', 'code']] })
   if (!parsed.ok) return { kind: 'refused', problem: parsed.error === 'inexact_integer' ? 'foreign_response' : unreadable }
   const message = parsed.value
   // One object: the SDK sends one request per POST, so a batch is not an answer to it.
@@ -68,16 +71,26 @@ function readMessage(text: string, unreadable: 'bad_response' | 'bad_event'): Me
   const hasId = Object.hasOwn(message, 'id')
   if (Object.hasOwn(message, 'method')) {
     // A notification (a method, no id) answers nothing and changes nothing.
-    if (!hasId && typeof message.method === 'string') return { kind: 'notification' }
+    // Its `params`, if any, must be an object: the SDK throws away a
+    // notification of another shape and reads on, and what the SDK would
+    // skip must not count as read here.
+    const paramsOk = !Object.hasOwn(message, 'params') || isObject(message.params)
+    if (!hasId && typeof message.method === 'string' && paramsOk) return { kind: 'notification' }
     return { kind: 'refused', problem: hasId ? 'server_request' : unreadable }
   }
   const hasResult = Object.hasOwn(message, 'result')
   const hasError = Object.hasOwn(message, 'error')
   // A response has an id and exactly one of result and error.
   if (!hasId || hasResult === hasError) return { kind: 'refused', problem: unreadable }
+  // As the SDK reads them: a result is an object; an error is an object with
+  // an integer code and a message.
+  if (hasResult && !isObject(message.result)) return { kind: 'refused', problem: unreadable }
+  if (hasError && !(isObject(message.error) && Number.isSafeInteger(message.error.code) && typeof message.error.message === 'string')) {
+    return { kind: 'refused', problem: unreadable }
+  }
   const answer: VerifiedAnswer = hasResult
     ? { kind: 'result', result: message.result }
-    : { kind: 'error', code: isObject(message.error) ? message.error.code : undefined }
+    : { kind: 'error', code: (message.error as Record<string, unknown>).code }
   return { kind: 'response', id: message.id, answer }
 }
 
