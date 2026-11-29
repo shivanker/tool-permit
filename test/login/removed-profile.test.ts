@@ -74,6 +74,48 @@ describe('a profile removed from the configuration', () => {
     expect(left.rowCount).toBe(0)
   })
 
+  it('the two passkey options routes answer a session of it as signed out: no credential ids', async () => {
+    const bob = await enrol(f.app, f.db.pool, f.config, 'bob')
+    const credential = (await f.db.pool.query<{ id: string }>(
+      `SELECT p."credentialID" AS id FROM passkey p JOIN "user" u ON u.id = p."userId" WHERE u.profile = 'bob'`,
+    )).rows[0]?.id as string
+    expect(credential).toBeTruthy()
+    const get = (app: ReturnType<typeof appFor>, path: string, cookie: string | null) =>
+      app.request(`${f.config.shared.appOrigin}/api/auth${path}`, {
+        headers: { host: new URL(f.config.shared.appOrigin).host, ...(cookie === null ? {} : { cookie }) },
+      })
+
+    // The control: with bob configured, both routes list his credential.
+    const configured = appFor(f.config)
+    const register = await get(configured, '/passkey/generate-register-options', bob.cookie)
+    expect(register.status).toBe(200)
+    expect(await register.text()).toContain(credential)
+    const authenticate = await get(configured, '/passkey/generate-authenticate-options', bob.cookie)
+    expect(authenticate.status).toBe(200)
+    expect(await authenticate.text()).toContain(credential)
+
+    // Removed: the same status as with no cookie, and no credential id.
+    const removed = appFor(withoutBob())
+    for (const path of ['/passkey/generate-register-options', '/passkey/generate-authenticate-options']) {
+      const signedOut = await get(removed, path, null)
+      const answer = await get(removed, path, bob.cookie)
+      expect(answer.status).toBe(signedOut.status)
+      const text = await answer.text()
+      expect(text).not.toContain(credential)
+      expect(text).not.toContain('allowCredentials')
+      // A challenge cookie at most; no session cookie is set or cleared.
+      expect(answer.headers.getSetCookie().every((line) => !line.includes('session_token'))).toBe(true)
+    }
+  })
+
+  it('with it removed, a setup link of another profile still enrols through the options routes', async () => {
+    const browser = new Browser(appFor(withoutBob()), f.config.shared.appOrigin)
+    const token = await createSetupToken(f.db.pool, 'alice', false)
+    const response = await registerPasskey(browser, new Authenticator(), { token })
+    expect(response.status).toBe(200)
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+  })
+
   it('a fresh sign-in with the old passkey gets no session', async () => {
     const { authenticator } = await enrol(f.app, f.db.pool, f.config, 'bob')
     await f.db.pool.query('DELETE FROM session')

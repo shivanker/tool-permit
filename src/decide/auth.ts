@@ -169,6 +169,31 @@ export async function pruneLogin(deps: Deps): Promise<LoginPruneCounts> {
   }
 }
 
+/**
+ * The GET routes on which Better Auth answers with the signed-in user's data,
+ * and so must answer a session of a removed profile as signed out
+ * (`readAsConfiguredProfile`).
+ */
+const READ_AS_CONFIGURED_PROFILE = new Set([
+  '/get-session',
+  '/passkey/list-user-passkeys',
+  '/passkey/generate-register-options',
+  '/passkey/generate-authenticate-options',
+])
+
+/**
+ * The `name=value` pairs of the cookie `name` in a Cookie header, as they
+ * were sent, or null if there is none. Every other cookie is left out.
+ */
+function onlyCookie(header: string | null, name: string): string | null {
+  if (header === null) return null
+  const kept = header
+    .split(';')
+    .map((pair) => pair.trim())
+    .filter((pair) => pair.indexOf('=') > 0 && pair.slice(0, pair.indexOf('=')) === name)
+  return kept.length === 0 ? null : kept.join('; ')
+}
+
 export function createAuth(deps: Deps): Auth {
   return buildAuth(deps).auth
 }
@@ -587,23 +612,25 @@ export function buildAuth(deps: Deps) {
       }
       if (c.req.method === 'POST' && inside === '/sign-out') return signOut(c.req.raw)
       if (c.req.method === 'POST' && inside === '/passkey/verify-authentication') return verifySignIn(c.req.raw)
-      if (c.req.method === 'GET' && (inside === '/get-session' || inside === '/passkey/list-user-passkeys')) {
-        return readAsConfiguredProfile(c.req.raw)
-      }
+      if (c.req.method === 'GET' && READ_AS_CONFIGURED_PROFILE.has(inside)) return readAsConfiguredProfile(c.req.raw)
       return auth.handler(c.req.raw)
     },
   )
 
   /**
-   * GET /get-session and GET /passkey/list-user-passkeys: Better Auth reads
-   * the session itself and knows nothing of the configuration. A session of
-   * a profile that was removed from it must answer like no session, as
+   * The GET routes of READ_AS_CONFIGURED_PROFILE. Better Auth reads the
+   * session itself and knows nothing of the configuration: for a session it
+   * answers with that user's data (the session, the passkeys, or, in the two
+   * options routes, the user's credential ids). A session of a profile that
+   * was removed from the configuration must answer like no session, as
    * `getSession` below does for our own routes (`migrate` deletes such
    * sessions, but until it runs this is the check that counts). So read the
    * session first; if its profile is not configured, hand Better Auth the
-   * same request without its cookies, which gives exactly its signed-out
-   * answer. If the session cannot be read, answer 500 and nothing else.
-   * (POST /sign-out does not come here: such a session can still end.)
+   * same request with only the setup nonce cookie, which gives exactly its
+   * signed-out answer (and keeps the signed-out ticket flow of
+   * `generate-register-options` working). If the session cannot be read,
+   * answer 500 and nothing else. (POST /sign-out does not come here: such a
+   * session can still end.)
    */
   async function readAsConfiguredProfile(request: Request): Promise<Response> {
     try {
@@ -611,6 +638,8 @@ export function buildAuth(deps: Deps) {
       if (session === null || isConfigured(session.user.profile)) return await auth.handler(request)
       const headers = new Headers(request.headers)
       headers.delete('cookie')
+      const nonce = onlyCookie(request.headers.get('cookie'), nonceCookie)
+      if (nonce !== null) headers.set('cookie', nonce)
       return await auth.handler(new Request(request.url, { method: 'GET', headers }))
     } catch (error) {
       log.error('session_check_failed', { error: errorName(error) })
