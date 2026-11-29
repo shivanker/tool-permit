@@ -22,11 +22,18 @@ export const ALLOW_ONCE = 'ALLOW_ONCE'
  */
 const FAILED_RPC_CODES = new Set([-32601, -32602, -32020, -32021, -32022])
 
-/** Google's reasons, in `_meta["google.com/error"]`, that mean the action did not run. */
-const FAILED_GOOGLE_REASONS: Record<string, string> = {
-  UserDeniedAction: 'user_denied',
-  AdminPolicyBlock: 'admin_policy_block',
-}
+/**
+ * Google's reasons, in `_meta["google.com/error"]`, that mean the action did
+ * not run. A Map, not a plain object: the reason is text from the tool
+ * server, and a plain object would also "find" inherited names such as
+ * `__proto__` or `constructor`.
+ */
+const FAILED_GOOGLE_REASONS = new Map([
+  ['UserDeniedAction', 'user_denied'],
+  ['AdminPolicyBlock', 'admin_policy_block'],
+])
+/** The ErrorInfo domain of Google's MCP servers. A reason under another domain means something else. */
+const GOOGLE_MCP_DOMAIN = 'mcp.googleapis.com'
 
 /** Thrown by the token store when a sign-in would be needed: the refresh failed. */
 export class ReauthRequiredError extends Error {
@@ -76,17 +83,28 @@ export function parseConfirmation(result: Record<string, unknown>): Confirmation
   }
 }
 
-/** The single ErrorInfo reason in Google's `_meta["google.com/error"]`, or null. */
-function googleReason(meta: unknown): string | null {
+/**
+ * The single ErrorInfo in Google's `_meta["google.com/error"]` as
+ * { reason, domain }, or null.
+ */
+function googleErrorInfo(meta: unknown): { reason: string; domain: unknown } | null {
   if (!isObject(meta)) return null
   const error = meta['google.com/error']
   if (!isObject(error) || !Array.isArray(error.details)) return null
-  const reasons = error.details
-    .filter((detail) => isObject(detail) && detail['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo')
-    .map((detail) => (detail as Record<string, unknown>).reason)
-  // Two reasons that disagree are not something we understand.
-  if (reasons.length !== 1 || typeof reasons[0] !== 'string') return null
-  return reasons[0]
+  const infos = error.details.filter(
+    (detail): detail is Record<string, unknown> => isObject(detail) && detail['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo',
+  )
+  // Two ErrorInfos that may disagree are not something we understand.
+  if (infos.length !== 1) return null
+  const info = infos[0]!
+  return typeof info.reason === 'string' ? { reason: info.reason, domain: info.domain } : null
+}
+
+/** The `failed` error for an error result, if Google's ErrorInfo says the action did not run; else null. */
+function failedGoogleReason(meta: unknown): string | null {
+  const info = googleErrorInfo(meta)
+  if (info === null || info.domain !== GOOGLE_MCP_DOMAIN) return null
+  return FAILED_GOOGLE_REASONS.get(info.reason) ?? null
 }
 
 /** Classifies an answer that arrived: a complete result or an input_required one. */
@@ -103,10 +121,9 @@ export function classifyResult(result: unknown): Outcome {
   if (result.structuredContent !== undefined) toolResult.structuredContent = result.structuredContent
   if (result.isError === true) {
     toolResult.isError = true
-    const reason = googleReason(result._meta)
-    const failed = reason === null ? undefined : FAILED_GOOGLE_REASONS[reason]
+    const failed = failedGoogleReason(result._meta)
     // Any other error result: the tool may have sent the mail and then failed.
-    return failed === undefined ? { kind: 'unknown', error: 'error_result', result: toolResult } : { kind: 'failed', error: failed }
+    return failed === null ? { kind: 'unknown', error: 'error_result', result: toolResult } : { kind: 'failed', error: failed }
   }
   return { kind: 'succeeded', result: toolResult }
 }

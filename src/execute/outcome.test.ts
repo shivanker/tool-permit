@@ -90,19 +90,36 @@ describe('classifyResult', () => {
     expect(parseConfirmation(form)).toBeNull()
   })
 
+  const withReasons = (...reasons: string[]) => withDomain('mcp.googleapis.com', ...reasons)
+  const withDomain = (domain: string, ...reasons: string[]) => ({
+    isError: true,
+    content: [{ type: 'text', text: 'x' }],
+    _meta: {
+      'google.com/error': { details: reasons.map((reason) => ({ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason, domain })) },
+    },
+  })
+
   test('an error result is failed only with exactly one of Google\'s two reasons; otherwise unknown', () => {
-    const withReasons = (...reasons: string[]) => ({
-      isError: true,
-      content: [{ type: 'text', text: 'x' }],
-      _meta: {
-        'google.com/error': { details: reasons.map((reason) => ({ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason })) },
-      },
-    })
     expect(classifyResult(withReasons('UserDeniedAction'))).toEqual({ kind: 'failed', error: 'user_denied' })
     expect(classifyResult(withReasons('AdminPolicyBlock'))).toEqual({ kind: 'failed', error: 'admin_policy_block' })
     expect(classifyResult(withReasons('QuotaExceeded')).kind).toBe('unknown')
     expect(classifyResult(withReasons('UserDeniedAction', 'Other')).kind).toBe('unknown')
     expect(classifyResult({ isError: true, content: [] }).kind).toBe('unknown')
+  })
+
+  test.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf'])(
+    'a reason that is the name of an inherited property (%s) is unknown',
+    (reason) => {
+      expect(classifyResult(withReasons(reason))).toMatchObject({ kind: 'unknown', error: 'error_result' })
+    },
+  )
+
+  test('Google\'s reason under another domain, or with no domain, is unknown', () => {
+    expect(classifyResult(withDomain('googleapis.com', 'UserDeniedAction')).kind).toBe('unknown')
+    expect(classifyResult(withDomain('attacker.example', 'AdminPolicyBlock')).kind).toBe('unknown')
+    const noDomain = withReasons('UserDeniedAction') as any
+    delete noDomain._meta['google.com/error'].details[0].domain
+    expect(classifyResult(noDomain).kind).toBe('unknown')
   })
 
   test('something that is not a result is unknown', () => {
