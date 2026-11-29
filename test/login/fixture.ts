@@ -3,7 +3,7 @@
 
 import type { Hono } from 'hono'
 import { afterAll, afterEach, beforeAll, expect } from 'vitest'
-import { createApp } from '../../src/app.ts'
+import { createApp } from '../../src/create-app.ts'
 import type { Config } from '../../src/config.ts'
 import { createLogger } from '../../src/core/log.ts'
 import { syncProfiles } from '../../src/migrate.ts'

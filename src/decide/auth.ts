@@ -41,7 +41,7 @@ export interface Auth {
   passkeyCount(profile: string): Promise<number>
 }
 
-/** Where the routes are mounted (src/app.ts mounts the decide routes at /api, which mount these at /auth). */
+/** Where the routes are mounted (src/create-app.ts mounts the decide routes at /api, which mount these at /auth). */
 export const AUTH_BASE_PATH = '/api/auth'
 
 /**
