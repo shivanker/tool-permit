@@ -103,6 +103,23 @@ export async function updateTokens(
   return result.rowCount === 1
 }
 
+/**
+ * Whether the tokens of `generation` are still the stored ones and their
+ * connection is still connected. Checked before each request that carries a
+ * call, so that a `forget` or a new sign-in since the claim stops a call in
+ * flight, also after a refresh.
+ */
+export async function tokensCurrent(db: Queryable, profile: string, connectionId: string, generation: number): Promise<boolean> {
+  const result = await db.query(
+    `SELECT 1 FROM secrets s
+       JOIN connections c ON c.id = s.connection_id AND c.profile = s.profile
+      WHERE s.connection_id = $1 AND s.profile = $2 AND s.kind = $3 AND s.generation = $4
+        AND c.generation = $4 AND c.status = 'connected'`,
+    [connectionId, profile, KIND, generation],
+  )
+  return result.rowCount === 1
+}
+
 /** Deletes the connection's stored tokens. */
 export async function deleteTokens(db: Queryable, profile: string, connectionId: string): Promise<void> {
   await db.query('DELETE FROM secrets WHERE connection_id = $1 AND profile = $2', [connectionId, profile])

@@ -15,10 +15,10 @@ import { bumpPolicyVersion } from '../core/policy.ts'
 import type { Outcome } from '../core/types.ts'
 import { tx } from '../db.ts'
 import { connectClient, type ExecuteContext, loadConnection } from './context.ts'
-import { type Attempt, createGuardedFetch } from './fetch.ts'
+import { type Attempt, createGuardedFetch, NotSentError } from './fetch.ts'
 import { createRunProvider } from './oauth.ts'
 import { ALLOW_ONCE, answerTo, CONFIRMATION_KEY, classifyError, classifyResult } from './outcome.ts'
-import { readTokens, updateTokens } from './vault.ts'
+import { readTokens, tokensCurrent, updateTokens } from './vault.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
@@ -84,16 +84,26 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
   if (stored === null) return failed('no_token')
   if (stored.generation !== generation) return failed('generation_changed')
 
-  // A refresh is saved under the same generation only (see vault.ts).
+  // A refresh is saved under the same generation only (see vault.ts). If the
+  // vault refuses it (the owner forgot the connection or signed in again
+  // meanwhile), the refreshed token is not used: this throws inside the SDK's
+  // refresh, before the second request, so nothing more is sent.
   const { provider, state } = createRunProvider(ctx, stored.value, async (value) => {
     const saved = await updateTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId, generation, value)
     ctx.log.info('execute.token_refreshed', { profile, connection: connectionId, saved })
+    if (!saved) throw new NotSentError('token_not_saved')
   })
   const attempts: Attempt[] = []
   const guard = createGuardedFetch({
     connectionUrl: connection.url,
     endpoints: ctx.endpoints,
-    beforeSend: request.beforeSend,
+    beforeSend: async () => {
+      // Before each request (the first, and the one after a refresh): the
+      // claimed generation must still be the stored one, and connected.
+      if (!(await tokensCurrent(ctx.pool, profile, connectionId, generation))) throw new NotSentError('generation_changed')
+      // The dispatch mark comes last.
+      return request.beforeSend()
+    },
     onAttempt: (item) => attempts.push(item),
   })
 

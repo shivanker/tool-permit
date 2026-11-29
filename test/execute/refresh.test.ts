@@ -3,6 +3,9 @@
 // for a new sign-in. See docs/design.md, "Connecting Google", "Refresh".
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
+import { createLogger } from '../../src/core/log.ts'
+import { createExecuteContext } from '../../src/execute/index.ts'
+import { callTool } from '../../src/execute/upstream.ts'
 import { readTokens } from '../../src/execute/vault.ts'
 import { bearerOf, connectionRow, expectCleanLog, type Harness, policyVersion, startHarness } from './harness.ts'
 
@@ -124,19 +127,73 @@ describe('refresh', () => {
     expect(await connectionRow(h, connectionId)).toMatchObject({ status: 'connected', generation: generation + 1 })
   })
 
-  test('a refresh that finishes after a new sign-in does not overwrite it', async () => {
+  test('a refresh that finishes after a new sign-in does not overwrite it, and its token is not used', async () => {
+    const { connectionId, generation } = await connected()
+    h.fake.expireAccessTokens()
+    const release = h.fake.holdRefresh()
+    const counter = h.counter()
+    const pending = send(connectionId, generation, counter.beforeSend)
+    await waitFor(() => h.fake.requests.some((request) => (request.body as { grant_type?: string } | null)?.grant_type === 'refresh_token'))
+    await h.connect(connectionId)
+    const afterSignIn = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
+    expect(afterSignIn!.generation).toBe(generation + 1)
+    h.fake.requests.length = 0
+    release()
+    // The first request was refused with 401 and the second never left.
+    expect(await pending).toEqual({ kind: 'failed', error: 'token_not_saved' })
+    expect(counter.calls()).toBe(1)
+    expect(h.fake.toolCalls()).toHaveLength(0)
+    expect(h.fake.sentMail).toHaveLength(0)
+    const final = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
+    expect(final).toEqual(afterSignIn)
+  })
+
+  test('a forget during the refresh: the refreshed token is not used, nothing more is sent', async () => {
     const { connectionId, generation } = await connected()
     h.fake.expireAccessTokens()
     const release = h.fake.holdRefresh()
     const pending = send(connectionId, generation, h.counter().beforeSend)
     await waitFor(() => h.fake.requests.some((request) => (request.body as { grant_type?: string } | null)?.grant_type === 'refresh_token'))
-    await h.connect(connectionId)
-    const afterSignIn = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
-    expect(afterSignIn!.generation).toBe(generation + 1)
+    await h.executor.forget('alice', connectionId)
+    h.fake.requests.length = 0
     release()
-    await pending
-    const final = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
-    expect(final).toEqual(afterSignIn)
+    expect(await pending).toEqual({ kind: 'failed', error: 'token_not_saved' })
+    expect(h.fake.toolCalls()).toHaveLength(0)
+    expect(h.fake.sentMail).toHaveLength(0)
+  })
+
+  test('a forget that lands just before a request stops it, also after the refresh was saved', async () => {
+    const { connectionId, generation } = await connected()
+    h.fake.expireAccessTokens()
+    // A pool that runs the forget right before the check that precedes the
+    // second request: the moment between a saved refresh and the send.
+    let checks = 0
+    const pool = new Proxy(h.db.pool, {
+      get(target, name) {
+        if (name !== 'query') return Reflect.get(target, name, target)
+        return async (text: unknown, values?: unknown[]) => {
+          if (typeof text === 'string' && /JOIN connections c ON/.test(text) && ++checks === 2) {
+            await h.executor.forget('alice', connectionId)
+          }
+          return target.query(text as string, values)
+        }
+      },
+    })
+    const ctx = { ...createExecuteContext({ config: h.config.shared, pool: h.db.pool, log: createLogger(() => {}) }, h.config.execute), pool }
+    const counter = h.counter()
+    const outcome = await callTool(ctx, {
+      profile: 'alice',
+      connectionId,
+      generation,
+      tool: 'send_message',
+      arguments: h.mailArgs(),
+      beforeSend: counter.beforeSend,
+    })
+    expect(checks).toBe(2)
+    expect(outcome).toEqual({ kind: 'failed', error: 'generation_changed' })
+    expect(counter.calls()).toBe(1)
+    expect(h.fake.toolCalls()).toHaveLength(1)
+    expect(h.fake.sentMail).toHaveLength(0)
   })
 })
 
