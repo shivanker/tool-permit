@@ -3,7 +3,10 @@
 // These are instructions to a language model, so they are plain sentences
 // that say what is true and what to do next. Three rules:
 // - Never claim that a call did not run unless that is certain (the store
-//   says `pending`, `denied`, `expired` or `failed`, or no call was made).
+//   says `pending`, `denied`, `expired` or `failed`, or no call was made),
+//   and say only what is certain: a `pending` call may be approved while the
+//   answer travels, and a `failed` call may have reached the tool server,
+//   which did not perform it.
 // - A receipt always says: do not call the tool again, call check_call.
 // - Never echo the agent's arguments, and never name what exists to an agent
 //   that may not see it (every kind of "not found" reads the same).
@@ -48,7 +51,7 @@ export function checkCallDescription(holdSeconds: number): string {
     `Gets the outcome of an earlier tool call that returned a receipt instead of a result. ` +
     `Pass the call id from the receipt. It waits up to ${holdSeconds} seconds for the outcome. ` +
     `If the call is still not finished, it returns another receipt; you may do other work and call ${CHECK_CALL} again later. ` +
-    `It never runs or repeats the call itself.`
+    `It never sends a call a second time. If the owner approved the call and nothing is running it yet, ${CHECK_CALL} may start that one run.`
   )
 }
 
@@ -149,7 +152,8 @@ export function failedAfterCall(id: string): ToolResult {
 export function receipt(call: Call, exposedName: string): ToolResult {
   if (call.status === 'pending') {
     return textResult(
-      `As of now, the owner has not decided on this call. It has NOT run: nothing was sent. It is stored and waits for the owner's approval. ` +
+      `At the last check, the owner had not decided on this call, so it had NOT run: nothing was sent. ` +
+        `It is stored and waits for the owner's approval, which may come at any moment. ` +
         `Call id: ${call.id}. ` +
         `Do not call ${exposedName} again for this request: that would create a second request. ` +
         `${checkCallLine(call.id)} If you have other work, do it first and call ${CHECK_CALL} later.`,
@@ -212,11 +216,12 @@ export function answerFor(call: Call, historyKey: Buffer, exposedName: string): 
       )
     case 'expired':
       return errorResult(
-        'Nobody approved this call in time, so it expired. It did not run. If it is still needed, ask the user before you call the tool again.',
+        'This call expired before it completed: it was not approved, run or confirmed in time. The tool server did not perform its action. ' +
+          'If it is still needed, ask the user before you call the tool again.',
       )
     case 'failed':
       return errorResult(
-        `This call was not sent and did not run. The reason: ${call.error ?? 'not recorded'}. You may call the tool again if it is still needed.`,
+        `This call failed: the tool server did not perform its action. The reason: ${call.error ?? 'not recorded'}. You may call the tool again if it is still needed.`,
       )
     case 'unknown': {
       const text = errorText(openCallResult(historyKey, call))

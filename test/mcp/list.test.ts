@@ -86,5 +86,8 @@ describe('tools/list', () => {
       required: ['id'],
       additionalProperties: false,
     })
+    // It may start the one run of an approved call that nobody runs, so it must not claim that it never runs a call.
+    expect(check.description).toContain('It never sends a call a second time')
+    expect(check.description).not.toContain('never runs')
   })
 })

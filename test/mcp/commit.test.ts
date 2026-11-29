@@ -116,7 +116,7 @@ describe('the answer to a new call\'s COMMIT is lost', () => {
 
     // With the database back, check_call gives the receipt for it.
     const check = await post(appWith(w.deps, db.pool), 'alice', w.agent.key, callRequest('check_call', { id }))
-    expect(resultText(check)).toContain('It has NOT run')
+    expect(resultText(check)).toContain('it had NOT run')
   })
 
   it('the commit did not go through and the database stays away: the same answer, and check_call then says it may be sent again', async () => {
@@ -157,7 +157,7 @@ describe('the answer to a new call\'s COMMIT is lost', () => {
     const w = await world()
     const answer = await post(appWith(w.deps, lossyPool(isCommit(), 'after_commit', false)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
     expect(answer.body?.result?.isError).not.toBe(true)
-    expect(resultText(answer)).toContain('It has NOT run')
+    expect(resultText(answer)).toContain('it had NOT run')
     expect((await callRows(db.pool, w.agent.id)).length).toBe(1)
   })
 

@@ -162,9 +162,9 @@ describe('ask: the request holds while the owner decides', () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(900)
     expect(answer.body?.result?.isError).not.toBe(true)
     const text = resultText(answer)
-    expect(text).toContain('It has NOT run')
+    expect(text).toContain('it had NOT run')
     // The state at the moment of the answer, not a promise about later.
-    expect(text).toMatch(/^As of now, the owner has not decided/)
+    expect(text).toMatch(/^At the last check, the owner had not decided/)
     expect(text).toContain(`Do not call ${w.tool} again`)
     expect(text).toContain('check_call')
     const id = receiptId(answer)
@@ -174,7 +174,7 @@ describe('ask: the request holds while the owner decides', () => {
 
     // A check before the owner decides holds and gives the receipt again.
     const again = await checkCall(w, id)
-    expect(resultText(again)).toContain('It has NOT run')
+    expect(resultText(again)).toContain('it had NOT run')
 
     await ownerApproves(w, call)
     const outcome = await checkCall(w, id)
@@ -189,9 +189,9 @@ describe('ask: the request holds while the owner decides', () => {
     await new Promise((resolve) => setTimeout(resolve, 700))
     // A check_call that starts later, and so holds until later.
     const second = checkCall(w, call.id)
-    expect(resultText(await first)).toContain('It has NOT run')
+    expect(resultText(await first)).toContain('it had NOT run')
     expect(((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting).toBe(true)
-    expect(resultText(await second)).toContain('It has NOT run')
+    expect(resultText(await second)).toContain('it had NOT run')
     expect(((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting).toBe(false)
   })
 
@@ -211,7 +211,7 @@ describe('ask: the request holds while the owner decides', () => {
     await waitFor(async () => w.lines.some((line) => line.includes('"event":"hold_ended"') && line.includes('"end":"client_gone"')))
     // The first request still holds the call: within one poll the card says so again.
     await waitFor(async () => ((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting, 2_500)
-    expect(resultText(await first)).toContain('It has NOT run')
+    expect(resultText(await first)).toContain('it had NOT run')
     expect(((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting).toBe(false)
   })
 
@@ -424,21 +424,22 @@ describe('the answer for each final status', () => {
     expect(answer.text).not.toContain('Message sent.')
   })
 
-  it('expired: nobody approved it in time; it did not run', async () => {
+  it('expired: it expired before it completed; the tool server did not perform it', async () => {
     const w = await world({ hold: 1 })
     const id = receiptId(await send(w))
     await db.pool.query(`UPDATE calls SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [id])
     const answer = await checkCall(w, id)
     expect(answer.body?.result?.isError).toBe(true)
-    expect(resultText(answer)).toContain('expired')
-    expect(resultText(answer)).toContain('did not run')
+    expect(resultText(answer)).toContain('This call expired before it completed')
+    expect(resultText(answer)).toContain('did not perform its action')
   })
 
-  it('failed: it was not sent, with the error code', async () => {
+  it('failed: the tool server did not perform it, with the error code', async () => {
     const w = await world({ rule: 'allow', behaviour: { kind: 'failed', error: 'http_403' } })
     const answer = await send(w)
     expect(answer.body?.result?.isError).toBe(true)
-    expect(resultText(answer)).toContain('was not sent')
+    expect(resultText(answer)).toContain('the tool server did not perform its action')
+    expect(resultText(answer)).not.toContain('was not sent')
     expect(resultText(answer)).toContain('http_403')
   })
 
@@ -461,14 +462,14 @@ describe('guarantee 18: an agent over its limits is refused, and other agents ar
     const w = await world({ hold: 1 })
     // Five calls that wait for the owner, at once.
     const five = await Promise.all([0, 1, 2, 3, 4].map(() => send(w)))
-    for (const answer of five) expect(resultText(answer)).toContain('It has NOT run')
+    for (const answer of five) expect(resultText(answer)).toContain('it had NOT run')
     const sixth = await send(w)
     expect(sixth.body?.result?.isError).toBe(true)
     expect(resultText(sixth)).toContain('Too many of your calls are waiting')
     expect((await callRows(db.pool, w.agent.id)).length).toBe(5)
 
     const other = await world({ hold: 1 })
-    expect(resultText(await send(other))).toContain('It has NOT run')
+    expect(resultText(await send(other))).toContain('it had NOT run')
   })
 
   it('an agent with an empty budget gets 429, and another agent does not', async () => {
@@ -491,7 +492,7 @@ describe('the notifier', () => {
       },
     })
     const answer = await send(w)
-    expect(resultText(answer)).toContain('It has NOT run')
+    expect(resultText(answer)).toContain('it had NOT run')
     expect(w.lines.some((line) => line.includes('"event":"notify_failed"'))).toBe(true)
   })
 
@@ -500,7 +501,7 @@ describe('the notifier', () => {
     const started = Date.now()
     const answer = await send(w)
     expect(Date.now() - started).toBeLessThan(4_500)
-    expect(resultText(answer)).toContain('It has NOT run')
+    expect(resultText(answer)).toContain('it had NOT run')
     expect(w.lines.some((line) => line.includes('"event":"notify_slow"'))).toBe(true)
   })
 })

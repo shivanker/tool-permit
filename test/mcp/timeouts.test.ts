@@ -71,7 +71,7 @@ describe('a statement that waits for a row lock', () => {
       const answer = await post(app, 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
       // A 1 s hold and one 5 s statement, not the 15 s of the lock.
       expect(Date.now() - started).toBeLessThan(9_000)
-      expect(resultText(answer)).toContain('It has NOT run')
+      expect(resultText(answer)).toContain('it had NOT run')
       expect(w.lines.some((line) => line.includes('"event":"hold_clear_failed"'))).toBe(true)
       receiptId(answer)
     } finally {
