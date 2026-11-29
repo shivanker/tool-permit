@@ -12,3 +12,6 @@ node_modules/
 
 # Test and tool output
 /coverage/
+
+# Keys of the local stack for manual tests
+/.local-stack/

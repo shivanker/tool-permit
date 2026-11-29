@@ -470,8 +470,8 @@ Exact versions in `package.json`, a committed lock file, `npm ci` everywhere. No
 
 ## Open points, settled in M0
 
-- Whether Claude Code and Codex follow the receipt and `check_call` pattern.
-- The real shape of Gmail's form for `send_message`, and how long a challenge lives.
-- That the SDK's OAuth client works with Google's pre-registered client, sends our scope, and returns an `id_token`.
+- ~~Whether Claude Code and Codex follow the receipt and `check_call` pattern.~~ **They do** (2026-11-29, Claude Code 2.1.332 and Codex CLI 0.172.0, against `test/manual/local-stack.ts` with the fake Google). Each made one call, got the receipt after the 45 s hold, called `check_call` once and reported the result; neither sent the call again. A denial was reported with the owner's reason and not retried. A call whose agent was killed during the hold stayed `pending` and ran when the owner approved it. Claude Code speaks revision 2026-07-28 (`server/discover` first); Codex speaks the older protocol (`initialize`). The 45 s hold fits Codex's 60 s tool timeout.
+- The real shape of Gmail's form for `send_message`, and how long a challenge lives. Open until a real Google account is connected.
+- That the SDK's OAuth client works with Google's pre-registered client, sends our scope, and returns an `id_token`. Open until then too.
 - ~~That Vercel serves `public/` next to the function and two domains reach one deployment.~~ Settled: two domains reach one deployment; the function serves `public/` itself (see "Hosting").
 - Cold start, and what a 45 s hold costs on Neon.
