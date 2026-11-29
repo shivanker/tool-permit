@@ -98,10 +98,44 @@ export type SaveResult =
 
 /**
  * Writes refreshed tokens, but only if the connection still has `generation`
- * and is connected, and the stored tokens are still `revision`. The
- * connection's row is locked (FOR SHARE), so a sign-in or a needs_reauth,
- * which lock it FOR UPDATE, come strictly before or after.
+ * and is connected, and the stored tokens are still `revision`. Runs inside
+ * the caller's transaction (the one that holds the connection's refresh
+ * lock, see lockRefresh). The connection's row is locked (FOR SHARE), so a
+ * sign-in or a needs_reauth, which lock it FOR UPDATE, come strictly before
+ * or after.
  */
+export async function saveRefresh(
+  client: Client,
+  vaultKey: Buffer,
+  profile: string,
+  connectionId: string,
+  generation: number,
+  revision: number,
+  value: StoredTokens,
+): Promise<SaveResult> {
+  const sealed = sealTokens(vaultKey, profile, connectionId, generation, value)
+  const connection = await client.query<{ generation: number; status: string }>(
+    'SELECT generation, status FROM connections WHERE id = $1 AND profile = $2 FOR SHARE',
+    [connectionId, profile],
+  )
+  const row = connection.rows[0]
+  if (row === undefined || row.generation !== generation || row.status !== 'connected') return { kind: 'gone' }
+  const updated = await client.query<{ revision: number }>(
+    `UPDATE secrets SET sealed = $6, revision = revision + 1, updated_at = clock_timestamp()
+      WHERE connection_id = $1 AND profile = $2 AND kind = $3 AND generation = $4 AND revision = $5
+      RETURNING revision`,
+    [connectionId, profile, KIND, generation, revision, sealed],
+  )
+  const saved = updated.rows[0]
+  if (saved !== undefined) return { kind: 'saved', revision: saved.revision }
+  const current = await client.query<{ generation: number }>(
+    'SELECT generation FROM secrets WHERE connection_id = $1 AND profile = $2 AND kind = $3',
+    [connectionId, profile, KIND],
+  )
+  return current.rows[0]?.generation === generation ? { kind: 'stale' } : { kind: 'gone' }
+}
+
+/** saveRefresh in a transaction of its own. */
 export async function updateTokens(
   pool: Pool,
   vaultKey: Buffer,
@@ -111,28 +145,21 @@ export async function updateTokens(
   revision: number,
   value: StoredTokens,
 ): Promise<SaveResult> {
-  const sealed = sealTokens(vaultKey, profile, connectionId, generation, value)
-  return tx(pool, async (client): Promise<SaveResult> => {
-    const connection = await client.query<{ generation: number; status: string }>(
-      'SELECT generation, status FROM connections WHERE id = $1 AND profile = $2 FOR SHARE',
-      [connectionId, profile],
-    )
-    const row = connection.rows[0]
-    if (row === undefined || row.generation !== generation || row.status !== 'connected') return { kind: 'gone' }
-    const updated = await client.query<{ revision: number }>(
-      `UPDATE secrets SET sealed = $6, revision = revision + 1, updated_at = clock_timestamp()
-        WHERE connection_id = $1 AND profile = $2 AND kind = $3 AND generation = $4 AND revision = $5
-        RETURNING revision`,
-      [connectionId, profile, KIND, generation, revision, sealed],
-    )
-    const saved = updated.rows[0]
-    if (saved !== undefined) return { kind: 'saved', revision: saved.revision }
-    const current = await client.query<{ generation: number }>(
-      'SELECT generation FROM secrets WHERE connection_id = $1 AND profile = $2 AND kind = $3',
-      [connectionId, profile, KIND],
-    )
-    return current.rows[0]?.generation === generation ? { kind: 'stale' } : { kind: 'gone' }
-  })
+  return tx(pool, (client) => saveRefresh(client, vaultKey, profile, connectionId, generation, revision, value))
+}
+
+/**
+ * Takes the connection's refresh lock until the end of the caller's
+ * transaction: of the refreshes of one connection, in any process, one runs
+ * at a time. A transaction-scoped advisory lock, so it also works through
+ * PgBouncer in transaction mode, and Postgres frees it when the transaction
+ * ends, however it ends. Waiting for it is bounded by the transaction's
+ * lock_timeout (15 s, see src/db.ts).
+ */
+export async function lockRefresh(client: Client, connectionId: string): Promise<void> {
+  // The key is a 64-bit hash of the connection's id; a collision between two
+  // connections only makes their refreshes wait for each other.
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`tool-permit:refresh:${connectionId}`])
 }
 
 /**

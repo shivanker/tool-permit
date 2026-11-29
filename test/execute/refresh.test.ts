@@ -7,6 +7,7 @@ import { createLogger } from '../../src/core/log.ts'
 import { createExecuteContext } from '../../src/execute/index.ts'
 import { callTool } from '../../src/execute/upstream.ts'
 import { readTokens } from '../../src/execute/vault.ts'
+import { waitForLockWaiters } from '../core/fixtures.ts'
 import { bearerOf, connectionRow, expectCleanLog, type Harness, policyVersion, startHarness } from './harness.ts'
 
 let h: Harness
@@ -39,42 +40,76 @@ const refreshRequests = () =>
   h.fake.requests.filter((request) => (request.body as { grant_type?: string } | null)?.grant_type === 'refresh_token')
 
 /**
- * Two calls whose access token expired, both refreshing with the same
- * refresh token. Google answers the first refresh to arrive first; that
- * call finishes (and saves) before the second refresh is answered.
+ * Two calls whose access token expired. The first sends its refresh, which
+ * Google holds; the second gets its 401 and waits for the connection's
+ * refresh lock, without sending a refresh of its own. Then Google answers.
  */
 async function twoCallsRefreshing(connectionId: string, generation: number) {
   h.fake.expireAccessTokens()
   const release = h.fake.holdRefresh()
   const first = send(connectionId, generation, h.counter().beforeSend)
+  await waitFor(() => refreshRequests().length === 1)
   const second = send(connectionId, generation, h.counter().beforeSend)
-  await waitFor(() => refreshRequests().length === 2)
-  release(1)
-  const settled = await Promise.race([first.then(() => 'first'), second.then(() => 'second')])
+  await waitFor(() => h.fake.toolCalls().length === 2)
+  await waitForLockWaiters(h.db.pool, 1)
+  const refreshesWhileWaiting = refreshRequests().length
   release()
-  return { outcomes: await Promise.all([first, second]), firstDone: settled }
+  return { outcomes: await Promise.all([first, second]), refreshesWhileWaiting }
+}
+
+/**
+ * A pool whose save of a refresh waits for `gate` before its first statement
+ * (the read of the connection's row): Google has answered the refresh, and
+ * the run has not begun to save the new tokens.
+ */
+function poolWithSlowSave(gate: () => Promise<unknown>) {
+  return new Proxy(h.db.pool, {
+    get(target, name) {
+      if (name !== 'connect') return Reflect.get(target, name, target)
+      // pool.query calls connect with a callback; only tx() calls it without.
+      return async (...callback: unknown[]) => {
+        if (callback.length > 0) return (target.connect as (...a: unknown[]) => unknown)(...callback)
+        const client = await target.connect()
+        return new Proxy(client, {
+          get(inner, key, receiver) {
+            if (key !== 'query') return Reflect.get(inner, key, receiver)
+            return async (...args: unknown[]) => {
+              if (typeof args[0] === 'string' && /^SELECT generation, status FROM connections .* FOR SHARE$/.test(args[0])) await gate()
+              return (inner.query as (...a: unknown[]) => Promise<unknown>).apply(inner, args)
+            }
+          },
+        })
+      }
+    },
+  })
 }
 
 describe('two calls that refresh at once', () => {
-  test('Google rotates the refresh token: the refused call reads the newer tokens, both go through, the connection stays connected', async () => {
+  test('one refresh at a time: the second call waits, then uses the tokens the first saved, and sends no refresh', async () => {
     const { connectionId, generation } = await connected()
     const before = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
     h.fake.switches.rotateRefreshTokens = true
-    const { outcomes } = await twoCallsRefreshing(connectionId, generation)
+    const { outcomes, refreshesWhileWaiting } = await twoCallsRefreshing(connectionId, generation)
+    expect(refreshesWhileWaiting).toBe(1)
     expect(outcomes.map((outcome) => outcome.kind)).toEqual(['succeeded', 'succeeded'])
+    expect(refreshRequests()).toHaveLength(1)
     expect(h.fake.sentMail).toHaveLength(2)
     expect((await connectionRow(h, connectionId)).status).toBe('connected')
-    // Each saved refresh is a new revision, and the stored refresh token is the newest.
+    // One saved refresh, and the stored refresh token is the rotated one.
     const after = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
-    expect(after!.revision).toBe(before!.revision + 2)
+    expect(after!.revision).toBe(before!.revision + 1)
     expect(after!.value.tokens.refresh_token).not.toBe(before!.value.tokens.refresh_token)
+    // Both second requests carried the one refreshed access token.
+    const bearers = h.fake.toolCalls().map(bearerOf)
+    expect(bearers[2]).toBe(after!.value.tokens.access_token)
+    expect(bearers[3]).toBe(after!.value.tokens.access_token)
     // And the stored credentials work: the next call refreshes with them.
     h.fake.requests.length = 0
     h.fake.expireAccessTokens()
     expect((await send(connectionId, generation, h.counter().beforeSend)).kind).toBe('succeeded')
   })
 
-  test('without rotation: both go through, and the later refresh is not stored over the earlier one', async () => {
+  test('without rotation: the same, one refresh and one save', async () => {
     const { connectionId, generation } = await connected()
     const before = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
     const { outcomes } = await twoCallsRefreshing(connectionId, generation)
@@ -83,6 +118,49 @@ describe('two calls that refresh at once', () => {
     const after = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
     expect(after!.revision).toBe(before!.revision + 1)
     expect((await connectionRow(h, connectionId)).status).toBe('connected')
+  })
+
+  test('a refused refresh cannot disable a refresh that succeeded and has not saved yet', async () => {
+    // The review's interleaving: Google rotates A's refresh token; before A
+    // saves it, B refreshes with the old one and is refused. B must not mark
+    // the connection needs_reauth, and A's new token must not be lost.
+    const { connectionId, generation } = await connected()
+    h.fake.switches.rotateRefreshTokens = true
+    h.fake.expireAccessTokens()
+    let secondDone = false
+    let markSecondDone = () => {}
+    const second = new Promise<void>((resolve) => {
+      markSecondDone = () => {
+        secondDone = true
+        resolve()
+      }
+    })
+    // A saves only once B has finished, or after 1.5 s if B cannot finish first.
+    const slow = poolWithSlowSave(() => Promise.race([second, new Promise((resolve) => setTimeout(resolve, 1_500))]))
+    const ctxA = { ...createExecuteContext({ config: h.config.shared, pool: h.db.pool, log: createLogger(() => {}) }, h.config.execute), pool: slow }
+    const release = h.fake.holdRefresh()
+    const a = callTool(ctxA, { profile: 'alice', connectionId, generation, tool: 'send_message', arguments: h.mailArgs(), beforeSend: h.counter().beforeSend })
+    await waitFor(() => refreshRequests().length === 1)
+    const b = send(connectionId, generation, h.counter().beforeSend).then((outcome) => {
+      markSecondDone()
+      return outcome
+    })
+    await waitFor(() => h.fake.toolCalls().length === 2)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    // Google answers A's refresh first (it rotates the token), then anything else.
+    release(1)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    release()
+    const outcomes = await Promise.all([a, b])
+
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual(['succeeded', 'succeeded'])
+    expect(secondDone).toBe(true)
+    expect((await connectionRow(h, connectionId)).status).toBe('connected')
+    expect(h.fake.sentMail).toHaveLength(2)
+    // The rotated token was saved, and it works.
+    h.fake.requests.length = 0
+    h.fake.expireAccessTokens()
+    expect((await send(connectionId, generation, h.counter().beforeSend)).kind).toBe('succeeded')
   })
 
   test('a refused refresh with no newer tokens stored still marks the connection needs_reauth', async () => {

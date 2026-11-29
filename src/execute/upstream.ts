@@ -9,17 +9,17 @@
 // The run (claim, refresh the tool list, callTool with beforeSend = the
 // dispatch mark, finish) is put together in index.ts.
 
-import type { Client } from '@modelcontextprotocol/client'
+import { type AuthProvider, auth, type Client, extractWWWAuthenticateParams, UnauthorizedError } from '@modelcontextprotocol/client'
 import { catalogueKind, catalogueTool } from '../core/catalogue.ts'
 import { errorName } from '../core/log.ts'
 import { bumpPolicyVersion } from '../core/policy.ts'
 import type { Outcome } from '../core/types.ts'
-import { tx } from '../db.ts'
+import { type Client as DbClient, tx } from '../db.ts'
 import { type ClientObserver, connectClient, type ExecuteContext, loadConnection } from './context.ts'
 import { type Attempt, createGuardedFetch, NotSentError } from './fetch.ts'
 import { createRunProvider } from './oauth.ts'
 import { ALLOW_ONCE, CONFIRMATION_KEY, classifyError, classifyResult, nextAnswer, type ServerAnswer } from './outcome.ts'
-import { lockTokenRevision, readTokens, tokensCurrent, updateTokens } from './vault.ts'
+import { lockRefresh, lockTokenRevision, readTokens, saveRefresh, tokensCurrent, updateTokens } from './vault.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
@@ -87,6 +87,9 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
 
   // The revision of the stored tokens that this run holds (see vault.ts).
   let revision = stored.revision
+  // While the SDK refreshes: the transaction that holds the connection's
+  // refresh lock. The refresh is saved on it, before the lock is let go.
+  let refreshTx: DbClient | null = null
   const { provider, state } = createRunProvider(
     ctx,
     stored.value,
@@ -96,13 +99,19 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
     // used: this throws inside the SDK's refresh, before the second request,
     // so nothing more is sent.
     async (value) => {
-      const saved = await updateTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId, generation, revision, value)
+      const { vaultKey } = ctx.config
+      const saved =
+        refreshTx === null
+          ? await updateTokens(ctx.pool, vaultKey, profile, connectionId, generation, revision, value)
+          : await saveRefresh(refreshTx, vaultKey, profile, connectionId, generation, revision, value)
       ctx.log.info('execute.token_refreshed', { profile, connection: connectionId, saved: saved.kind })
       if (saved.kind === 'saved') revision = saved.revision
       if (saved.kind === 'gone') throw new NotSentError('token_not_saved')
       // `stale`: another call saved a refresh of the same tokens first, and
       // its tokens stay stored. Ours came from Google just now for the same
-      // connection and generation, so this call uses them; they are not stored.
+      // connection and generation, so this call uses them; they are not
+      // stored. (Under the refresh lock this does not happen; kept for a save
+      // made without it.)
     },
     // Google refused our refresh token: newer tokens of the same generation, if another call saved some.
     async () => {
@@ -113,6 +122,51 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
       return current.value
     },
   )
+
+  // What the transport uses for the access token, and what it does after a
+  // 401. The SDK's default for an OAuth provider (handleOAuthUnauthorized)
+  // calls auth(), which refreshes and saves; this does the same, with the
+  // connection's refresh lock held from before the refresh request until the
+  // save has committed. Without it, two runs could refresh at once: Google
+  // rotates the refresh token for the first, refuses the second, and the
+  // second could mark the connection needs_reauth before the first has
+  // saved the new token, which would then be lost.
+  //
+  // The lock is held in a transaction that is idle while the refresh request
+  // is out. Postgres ends such a transaction after 15 s idle and gives up a
+  // wait for the lock after 15 s (src/db.ts). The requests the SDK may send
+  // here are bounded well below that by the guard's deadlines (fetch.ts: 5 s
+  // for the token endpoint, 3 s per document), so the lock is held for at
+  // most about 11 s and a waiting run gets it before its own 15 s pass. If a
+  // limit is reached anyway, the transaction fails, nothing is saved, and the
+  // call is `failed` (only the refused first request went out).
+  const authProvider: AuthProvider = {
+    token: async () => state.tokens?.access_token,
+    onUnauthorized: async ({ response, serverUrl, fetchFn }) => {
+      await tx(ctx.pool, async (client) => {
+        await lockRefresh(client, connectionId)
+        // Under the lock: if another run refreshed and saved since this run
+        // read the tokens, use its tokens and send no refresh of our own.
+        const current = await readTokens(client, ctx.config.vaultKey, profile, connectionId)
+        if (current === null || current.generation !== generation) throw new NotSentError('generation_changed')
+        if (current.revision !== revision) {
+          revision = current.revision
+          state.tokens = current.value.tokens
+          ctx.log.info('execute.token_reloaded', { profile, connection: connectionId })
+          return
+        }
+        refreshTx = client
+        try {
+          const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response)
+          const result = await auth(provider, { serverUrl, resourceMetadataUrl, scope, fetchFn })
+          if (result !== 'AUTHORIZED') throw new UnauthorizedError()
+        } finally {
+          refreshTx = null
+        }
+      })
+    },
+  }
+
   // What the tool server answered to the request we sent, kept as messages
   // arrive. Only an answer whose id is exactly that of our request counts,
   // not whatever the SDK settled the request with (it matches ids by
@@ -180,7 +234,7 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
   let outcome: Outcome
   let client: Client | null = null
   try {
-    client = await connectClient(connection.url, guard.fetch, provider, observer)
+    client = await connectClient(connection.url, guard.fetch, authProvider, observer)
     const deadline = Date.now() + timeoutMs
     let failure: { error: unknown } | null = null
     try {
