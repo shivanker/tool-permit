@@ -30,6 +30,7 @@ import { ConnectError } from '../core/types.ts'
 import { tx } from '../db.ts'
 import { type ExecuteContext, loadConnection } from './context.ts'
 import { createGuardedFetch } from './fetch.ts'
+import { metadataMatches } from './google.ts'
 import { ReauthRequiredError } from './outcome.ts'
 import { publishTokens, type StoredTokens } from './vault.ts'
 
@@ -95,12 +96,21 @@ function createProvider(ctx: ExecuteContext, state: ProviderState): OAuthClientP
       if (state.verifier === undefined) throw new Error('no code verifier')
       return state.verifier
     },
+    // What discovery returned must name exactly the pinned endpoints (see
+    // google.ts). The SDK saves it before it uses any of them, so a document
+    // that names another token endpoint or key list ends the sign-in here.
+    // The guarded fetch enforces the same pins on every request anyway.
     saveDiscoveryState: (discovery) => {
+      if (!discoveryMatches(ctx, discovery)) throw new Error('the authorization server names other endpoints')
       state.discovery = discovery
     },
     // We name the authorization server ourselves (see google.ts); the SDK
-    // fetches its metadata from there.
-    discoveryState: () => state.discovery ?? { authorizationServerUrl: ctx.endpoints.authorizationServer },
+    // fetches its metadata from there. Stored state is checked again.
+    discoveryState: () => {
+      if (state.discovery === undefined) return { authorizationServerUrl: ctx.endpoints.authorizationServer }
+      if (!discoveryMatches(ctx, state.discovery)) throw new Error('the stored discovery names other endpoints')
+      return state.discovery
+    },
     // Google documents no resource indicators (RFC 8707), so none is sent.
     validateResourceURL: async () => undefined,
     invalidateCredentials: (scope) => {
@@ -115,6 +125,14 @@ function createProvider(ctx: ExecuteContext, state: ProviderState): OAuthClientP
       state.authorizationUrl = url
     },
   }
+}
+
+/** Whether a discovery state is of our authorization server and names exactly the pinned endpoints. */
+function discoveryMatches(ctx: ExecuteContext, discovery: OAuthDiscoveryState): boolean {
+  return (
+    String(discovery.authorizationServerUrl) === ctx.endpoints.authorizationServer &&
+    metadataMatches(ctx.endpoints, discovery.authorizationServerMetadata)
+  )
 }
 
 /** A token store for one call, backed by the vault. */
@@ -172,8 +190,11 @@ export async function startConnect(
   url.searchParams.set('access_type', 'offline')
   url.searchParams.set('prompt', 'consent')
   url.searchParams.delete('resource')
-  const httpsOrTest = url.protocol === 'https:' || url.origin === ctx.endpoints.testOrigin
-  if (!httpsOrTest || !ctx.endpoints.oauthAllowed(url)) throw new ConnectError('failed', 'unexpected authorization endpoint')
+  // The browser goes to the pinned authorization endpoint, and nowhere else.
+  if (`${url.origin}${url.pathname}` !== ctx.endpoints.authorizationEndpoint || url.hash !== '') {
+    throw new ConnectError('failed', 'unexpected authorization endpoint')
+  }
+  if (!discoveryMatches(ctx, state.discovery)) throw new ConnectError('failed', 'unexpected authorization server')
 
   const stateHash = sha256(state.state)
   const sealed = seal(
@@ -315,9 +336,8 @@ async function verifyIdToken(
 ): Promise<{ sub: string; email: string | null }> {
   const idToken = state.tokens?.id_token
   if (idToken === undefined) throw new ConnectError('provider_refused', 'Google sent no id_token')
-  const metadata = state.discovery?.authorizationServerMetadata as { jwks_uri?: unknown } | undefined
-  if (typeof metadata?.jwks_uri !== 'string') throw new Error('no key list')
-  const keys = createRemoteJWKSet(new URL(metadata.jwks_uri), { [customFetch]: fetch })
+  // The pinned key list, not whatever discovery named (they must be equal anyway).
+  const keys = createRemoteJWKSet(new URL(ctx.endpoints.jwksUri), { [customFetch]: fetch })
   const { payload } = await jwtVerify(idToken, keys, {
     issuer: ctx.endpoints.idTokenIssuers,
     audience: clientId,

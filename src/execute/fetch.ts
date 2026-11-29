@@ -3,9 +3,16 @@
 // are enforced here, in one place, whatever the SDK decides to do:
 //
 // - Only https. Plain http only for the fake Google in tests, on localhost.
-// - Only the connection's origin and Google's sign-in hosts.
-// - A request with `Authorization: Bearer` goes to the connection's origin and
-//   nowhere else. Anything else throws before it is sent.
+// - Only the connection's origin and the exact URLs pinned in google.ts. No
+//   query strings.
+// - The access token (`Authorization: Bearer`) goes to the connection's URL
+//   and nowhere else.
+// - Client authentication (any other Authorization header) and form bodies
+//   (a code, a PKCE verifier, a refresh token, the client secret) go to the
+//   pinned token endpoint, by POST, and nowhere else; and that endpoint gets
+//   nothing else.
+// - Discovery and the key list are plain GETs, without credentials.
+// - Anything else throws before it is sent.
 // - No redirect is ever followed. A 3xx answer throws.
 // - Each request is sent once, by http.ts, never by Node's global fetch
 //   (which may send a request again by itself, after HTTP 421 for example).
@@ -119,7 +126,12 @@ function errorCodes(error: unknown): string[] {
  * URLSearchParams to the token endpoint; jose sends none. Anything else (a
  * stream, a Blob, bytes) is refused rather than guessed at.
  */
-function bodyText(body: RequestInit['body']): { type: 'text' | 'form'; text: string } | null {
+interface Body {
+  type: 'text' | 'form'
+  text: string
+}
+
+function bodyText(body: RequestInit['body']): Body | null {
   if (body === undefined || body === null) return null
   if (typeof body === 'string') return { type: 'text', text: body }
   if (body instanceof URLSearchParams) return { type: 'form', text: body.toString() }
@@ -172,7 +184,7 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
   const { endpoints } = options
   let closed = false
 
-  const check = (url: URL, headers: Headers): void => {
+  const check = (url: URL, method: string, headers: Headers, body: Body | null): void => {
     if (url.username !== '' || url.password !== '') throw new NotSentError('policy_credentials_in_url')
     const plainHttpAllowed =
       url.protocol === 'http:' &&
@@ -180,10 +192,29 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
       url.origin === endpoints.testOrigin &&
       (url.hostname === '127.0.0.1' || url.hostname === 'localhost')
     if (url.protocol !== 'https:' && !plainHttpAllowed) throw new NotSentError('policy_not_https')
-    const toConnection = url.origin === connection.origin
-    if (!toConnection && !endpoints.oauthAllowed(url)) throw new NotSentError('policy_origin')
+    // Nothing we send needs a query string, so nothing can hide in one.
+    if (url.search !== '' || url.hash !== '') throw new NotSentError('policy_query')
+
+    const toConnectionOrigin = url.origin === connection.origin
+    const toConnectionUrl = toConnectionOrigin && url.pathname === connection.pathname
+    const toTokenEndpoint = url.href === endpoints.tokenEndpoint
+    const toPublicDocument = endpoints.discoveryUrls.includes(url.href) || url.href === endpoints.jwksUri
+    if (!toConnectionOrigin && !toTokenEndpoint && !toPublicDocument) throw new NotSentError('policy_origin')
+
+    const authorization = headers.get('authorization')
+    const bearer = hasBearer(headers)
     // The access token goes to the tool server and to nobody else.
-    if (hasBearer(headers) && !toConnection) throw new NotSentError('policy_bearer_origin')
+    if (bearer && !toConnectionUrl) throw new NotSentError('policy_bearer_origin')
+    // The client's credentials, a code, a verifier or a refresh token: the
+    // token endpoint, by POST, and nowhere else.
+    const clientCredentials = (authorization !== null && !bearer) || body?.type === 'form'
+    if (clientCredentials && !(toTokenEndpoint && method === 'POST')) throw new NotSentError('policy_credentials_endpoint')
+    // And the token endpoint gets a form by POST, never the access token.
+    if (toTokenEndpoint && (method !== 'POST' || body?.type !== 'form' || bearer)) throw new NotSentError('policy_token_request')
+    // Discovery and the key list: plain GETs, no credentials, no body.
+    if (toPublicDocument && (method !== 'GET' || body !== null || authorization !== null)) {
+      throw new NotSentError('policy_public_request')
+    }
   }
 
   const guarded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -194,8 +225,8 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     const url = new URL(String(input))
     const headers = new Headers(init?.headers)
     const method = (init?.method ?? 'GET').toUpperCase()
-    check(url, headers)
     const body = bodyText(init?.body)
+    check(url, method, headers, body)
     if (body !== null && body.type === 'form' && !headers.has('content-type')) {
       headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
     }

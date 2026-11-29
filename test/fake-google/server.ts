@@ -120,8 +120,10 @@ export interface FakeGoogleSwitches {
   codeExchange: 'normal' | 'no_refresh_token' | 'no_id_token' | 'redirect'
   /** How the id_token is made. */
   idToken: 'normal' | 'expired' | 'wrong_audience' | 'wrong_key'
-  /** Where the `redirect` switches send the client. */
+  /** Where the `redirect` switches send the client, and the base URL of the `discovery` switch's other endpoints. */
   redirectTo: string
+  /** What the discovery document names. Only `normal` is Google's: the others name an endpoint at `redirectTo`. */
+  discovery: 'normal' | 'other_token_endpoint' | 'other_jwks_uri' | 'other_authorization_endpoint'
   /** The address of the account that signs in at the next authorize. */
   signInAs: string
 }
@@ -169,6 +171,7 @@ function defaultSwitches(accounts: FakeAccount[]): FakeGoogleSwitches {
     codeExchange: 'normal',
     idToken: 'normal',
     redirectTo: 'http://127.0.0.1:9',
+    discovery: 'normal',
     signInAs: accounts[0]!.email,
   }
 }
@@ -333,11 +336,12 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
 
   const discovery = () => ({
     issuer: fake.baseUrl,
-    authorization_endpoint: `${fake.baseUrl}/o/oauth2/v2/auth`,
-    token_endpoint: `${fake.baseUrl}/token`,
+    authorization_endpoint:
+      fake.switches.discovery === 'other_authorization_endpoint' ? `${fake.switches.redirectTo}/auth` : `${fake.baseUrl}/o/oauth2/v2/auth`,
+    token_endpoint: fake.switches.discovery === 'other_token_endpoint' ? `${fake.switches.redirectTo}/token` : `${fake.baseUrl}/token`,
     userinfo_endpoint: `${fake.baseUrl}/v1/userinfo`,
     revocation_endpoint: `${fake.baseUrl}/revoke`,
-    jwks_uri: `${fake.baseUrl}/oauth2/v3/certs`,
+    jwks_uri: fake.switches.discovery === 'other_jwks_uri' ? `${fake.switches.redirectTo}/certs` : `${fake.baseUrl}/oauth2/v3/certs`,
     response_types_supported: ['code', 'token', 'id_token', 'code token', 'code id_token', 'token id_token', 'code token id_token', 'none'],
     subject_types_supported: ['public'],
     id_token_signing_alg_values_supported: ['RS256'],
