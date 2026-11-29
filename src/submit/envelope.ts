@@ -33,6 +33,35 @@ const requestId = z.union([z.string().max(256), z.number().refine((value) => Num
 const meta = z.record(z.string(), z.unknown())
 const anyObject = z.record(z.string(), z.unknown())
 
+/** Keys that name an object's prototype machinery in JavaScript. */
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+/**
+ * True if `value` has a key from PROTOTYPE_KEYS at any depth. JSON.parse
+ * makes such a key an ordinary own property, but code that copies objects
+ * may not: the installed Zod's record parser, which the SDK runs on
+ * `arguments`, silently leaves out an own `__proto__`. An agent could then
+ * send a field that one reader sees and another does not. A loop, not
+ * recursion, so a deep value cannot run out of stack.
+ */
+function hasPrototypeKey(value: unknown): boolean {
+  const stack: unknown[] = [value]
+  while (stack.length > 0) {
+    const item = stack.pop()
+    if (typeof item !== 'object' || item === null) continue
+    if (Array.isArray(item)) {
+      stack.push(...item)
+      continue
+    }
+    for (const key of Object.keys(item)) {
+      if (PROTOTYPE_KEYS.has(key)) return true
+      stack.push((item as Record<string, unknown>)[key])
+    }
+  }
+  return false
+}
+
+
 function request(method: AllowedMethod, params: z.ZodType) {
   return z.strictObject({ jsonrpc: z.literal('2.0'), id: requestId, method: z.literal(method), params })
 }
@@ -72,8 +101,19 @@ const SCHEMAS: Record<AllowedMethod, z.ZodType> = {
   ),
 }
 
+/**
+ * A tools/call as our own strict parse read it. The handler uses this, not
+ * the SDK's copy of `params`, so the arguments that are checked and stored are
+ * exactly the ones the envelope checked.
+ */
+export interface ToolCallParams {
+  name: string
+  /** Undefined if the request had none. */
+  arguments: Record<string, unknown> | undefined
+}
+
 export type EnvelopeResult =
-  | { ok: true; method: AllowedMethod; isNotification: boolean }
+  | { ok: true; method: AllowedMethod; isNotification: boolean; toolCall: ToolCallParams | null }
   /**
    * `code` is the JSON-RPC error code; `message` names fields, never values.
    * `id` is the request's id if it was a valid one, else null.
@@ -115,5 +155,17 @@ export function checkEnvelope(body: unknown): EnvelopeResult {
       id,
     }
   }
-  return { ok: true, method: allowed, isNotification: allowed.startsWith('notifications/') }
+  let toolCall: ToolCallParams | null = null
+  if (allowed === 'tools/call') {
+    // The schema above checked these. The values are the ones from body, not
+    // zod's output, which is a copy made by the same record parser; for the
+    // same reason the prototype keys are looked for here, in body, and not in
+    // a zod refinement, which would see the copy.
+    const params = (body as { params: { name: string; arguments?: Record<string, unknown> } }).params
+    if (hasPrototypeKey(params.arguments)) {
+      return { ok: false, code: -32602, message: 'Invalid params: params.arguments: a key named __proto__, constructor or prototype is not accepted', id }
+    }
+    toolCall = { name: params.name, arguments: params.arguments }
+  }
+  return { ok: true, method: allowed, isNotification: allowed.startsWith('notifications/'), toolCall }
 }

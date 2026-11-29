@@ -101,6 +101,7 @@ export function createSubmitRoutes(
     // 6. The SDK. It answers every error itself and does not throw.
     return sdk.serve(raw, body.value, {
       agent,
+      toolCall: envelope.toolCall,
       deadline: receivedAt + deps.config.holdSeconds * 1000,
       signal: raw.signal,
     })

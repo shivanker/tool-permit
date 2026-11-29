@@ -3,8 +3,9 @@
 // is refused, and reply and forward do not exist).
 
 import type { Hono } from 'hono'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import type { Deps } from '../../src/core/types.ts'
+import { createSdkHandler } from '../../src/submit/server.ts'
 import { type TestDatabase, createTestDatabase } from '../helpers/db.ts'
 import { SEND_ARGS, grant, makeConnection, makeProfiles, setRule } from '../core/fixtures.ts'
 import { type KeyedAgent, callRequest, capturedDeps, countCalls, fakeRunner, listRequest, makeKeyedAgent, post, resultText, submitApp } from './helpers.ts'
@@ -24,6 +25,12 @@ beforeAll(async () => {
   // Allow: if anything got through, it would make a call (and run it) at once.
   await setRule(db.pool, 'alice', { connectionId: connection.id, tool: 'send_message', action: 'allow' })
   app = submitApp(deps, fakeRunner(deps))
+})
+
+// One agent makes every request of this file, more than its budget of 60;
+// the budget has its own tests (flows.test.ts).
+beforeEach(async () => {
+  await db.pool.query('UPDATE agents SET tokens = 60, tokens_at = clock_timestamp() WHERE id = $1', [agent.id])
 })
 
 afterAll(async () => {
@@ -103,6 +110,57 @@ describe('guarantee 4: a request that cannot be read never creates a call', () =
       } as RequestInit),
     )
     expect(response.status).toBe(413)
+    expect(await countCalls(db.pool)).toBe(before)
+  })
+
+  // The installed Zod's record parser, which the SDK runs on `arguments`,
+  // leaves out an own "__proto__" key: the catalogue would never see an
+  // unknown field there. So such keys are refused at any depth, on both
+  // protocol generations, for a tool and for check_call.
+  it.each(['2025-era', '2026-07-28'])('arguments with a __proto__, constructor or prototype key are refused (%s)', async (era) => {
+    const modern = era === '2026-07-28'
+    const meta = modern ? `,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}` : ''
+    const argsWith = (extra: string) => `${ARGS_TEXT.slice(0, -1)},${extra}}`
+    const cases: Array<[string, string]> = [
+      ['gmail__send_message', argsWith('"__proto__":{"htmlBody":"<b>x</b>"}')],
+      ['gmail__send_message', argsWith('"constructor":1')],
+      ['gmail__send_message', `{"to":[{"prototype":1}],"subject":"s","body":"b"}`],
+      ['gmail__send_message', argsWith('"x":[[{"__proto__":null}]]')],
+      ['check_call', '{"id":"00000000-0000-4000-8000-000000000000","__proto__":{}}'],
+    ]
+    for (const [name, args] of cases) {
+      const body = `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"${name}","arguments":${args}${meta}}}`
+      const headers: Record<string, string> = modern ? { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': name } : {}
+      const before = await countCalls(db.pool)
+      const answer = await post(app, 'alice', agent.key, body, { headers })
+      expect(answer.status).toBe(400)
+      expect(answer.body?.error?.code).toBe(-32602)
+      expect(answer.body?.error?.message).toContain('__proto__, constructor or prototype')
+      expect(await countCalls(db.pool)).toBe(before)
+    }
+  })
+
+  // Behind the envelope: the handler checks and stores the arguments from our
+  // own parse, so even a key that the SDK's copy leaves out reaches the
+  // catalogue, which refuses it.
+  it('the tools/call handler uses the arguments of our parse, not the SDK\'s copy', async () => {
+    const raw = `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"gmail__send_message","arguments":${ARGS_TEXT.slice(0, -1)},"__proto__":{"htmlBody":"<b>x</b>"}}}}`
+    const body = JSON.parse(raw) as { params: { name: string; arguments: Record<string, unknown> } }
+    const handler = createSdkHandler(deps, fakeRunner(deps), async () => {})
+    const request = new Request('http://localhost/mcp/alice', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    })
+    const before = await countCalls(db.pool)
+    const response = await handler.serve(request, body, {
+      agent: { id: agent.id, name: agent.name, profile: 'alice' },
+      toolCall: { name: body.params.name, arguments: body.params.arguments },
+      deadline: Date.now() + 1_000,
+      signal: new AbortController().signal,
+    })
+    const answer = (await response.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } }
+    expect(answer.result?.isError).toBe(true)
+    expect(answer.result?.content?.[0]?.text).toContain('The arguments were refused')
     expect(await countCalls(db.pool)).toBe(before)
   })
 

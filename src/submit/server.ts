@@ -34,12 +34,15 @@ import { errorName } from '../core/log.ts'
 import type { Deps, Runner } from '../core/types.ts'
 import type { Agent } from './auth.ts'
 import { MAX_BODY_BYTES } from './body.ts'
+import type { ToolCallParams } from './envelope.ts'
 import { type Notify, callTool } from './call.ts'
 import { listTools } from './tools.ts'
 
 /** What the handlers of one request need to know. */
 interface RequestContext {
   agent: Agent
+  /** The tools/call of this request as our strict parse read it, or null for another method. */
+  toolCall: ToolCallParams | null
   /** When the hold ends, in ms since the epoch on this server. */
   deadline: number
   /** Aborts when the client goes away. */
@@ -73,11 +76,16 @@ export function createSdkHandler(deps: Deps, runner: Runner, notify: Notify): Sd
     server.setRequestHandler('tools/call', async (request, ctx) => {
       // The SDK aborts its own signal when the exchange closes; ours follows the HTTP request.
       const signal = AbortSignal.any([ctx.mcpReq.signal, context.signal])
-      const result = await callTool(
-        { deps, runner, notify, agent, deadline: context.deadline, signal },
-        request.params.name,
-        request.params.arguments,
-      )
+      // The name and arguments come from our own parse, not from the SDK's
+      // copy, which may have left out a key. One request is one message, so
+      // the SDK's request is this one; if the names disagree, something is
+      // wrong and nothing is done.
+      const toolCall = context.toolCall
+      if (toolCall === null || toolCall.name !== request.params.name) {
+        deps.log.error('tool_call_mismatch', { agent: agent.name, profile: agent.profile })
+        throw new ProtocolError(ProtocolErrorCode.InternalError, 'The request could not be processed. Nothing was stored and nothing ran.')
+      }
+      const result = await callTool({ deps, runner, notify, agent, deadline: context.deadline, signal }, toolCall.name, toolCall.arguments)
       // A ToolResult is a CallToolResult; its content blocks are the tool server's, passed on as stored.
       return result as CallToolResult
     })
