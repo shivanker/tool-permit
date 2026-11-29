@@ -447,7 +447,8 @@ export async function createCall(deps: Deps, input: NewCall): Promise<CreateCall
 }
 
 // ---------------------------------------------------------------------------
-// Reads. Each runs sweep() first, so a call past its time shows its final state.
+// Reads. Each brings calls past their time to their final state first: the
+// owner's reads with sweep(), the agents' endpoint with settleCall() for its one call.
 
 /** One call of the profile, or null. */
 export async function getCall(deps: Deps, profile: string, id: string): Promise<Call | null> {
@@ -458,51 +459,52 @@ export async function getCall(deps: Deps, profile: string, id: string): Promise<
   return row === undefined ? null : toCall(row)
 }
 
+/** True if the call's time has passed, so that settleCall (or the sweep) would move it to its final state. */
+const DUE_SQL = `(
+  (status IN ('pending', 'approved', 'needs_confirmation') AND expires_at <= clock_timestamp())
+  OR (status = 'running' AND (lease_until IS NULL OR lease_until <= clock_timestamp()))) AS due`
+
 /**
- * One call of the profile that this agent made, or null. For `check_call`:
- * another agent's call, another profile's call and a made-up id all give null.
+ * One call of the profile that this agent made, or null. For the agents'
+ * endpoint (`check_call` and the hold): another agent's call, another
+ * profile's call and a made-up id all give null.
+ *
+ * It never runs the profile-wide sweep: reading one agent's receipt must not
+ * change other agents' calls or wait for their locks. It reads the call
+ * first, by profile, agent and id; only if that call's time has passed does
+ * it lock it and bring it to its final state (settleCall). In the common case
+ * that is one statement, so a hold can poll with it.
+ *
+ * "Not found" must be certain, because it tells the agent that it may send
+ * the call again. A creation of this agent's that is still committing (its
+ * commit's answer may have been lost) holds the agent's row `FOR UPDATE`
+ * until its commit is complete and visible. So before it answers "not found",
+ * it waits for that lock (KEY SHARE does not conflict with the budget's update
+ * of the row) and reads again: the second read sees any call that committed.
  */
 export async function getAgentCall(deps: Deps, profile: string, agentId: string, id: string): Promise<Call | null> {
   if (!isUuid(id) || !isUuid(agentId)) return null
-  await sweep(deps.pool, profile)
-  const select = `SELECT ${CALL_COLUMNS} FROM calls WHERE id = $1 AND profile = $2 AND agent_id = $3`
-  const result = await deps.pool.query<CallRow>(select, [id, profile, agentId])
-  const row = result.rows[0]
-  if (row !== undefined) return toCall(row)
-  // Not found. That must be certain, because "no such call" tells the agent
-  // that it may send the call again. A creation of this agent's that is still
-  // committing (its commit's answer may have been lost) holds the agent's row
-  // `FOR UPDATE` until its commit is complete and visible. So wait for that
-  // lock (KEY SHARE does not conflict with the budget's update of the row),
-  // then read again: the second read sees any call that committed.
+  const select = `SELECT ${CALL_COLUMNS}, ${DUE_SQL} FROM calls WHERE id = $1 AND profile = $2 AND agent_id = $3`
+  const params = [id, profile, agentId]
+  const first = await deps.pool.query<CallRow & { due: boolean }>(select, params)
+  const row = first.rows[0]
+  if (row !== undefined && !row.due) return toCall(row)
+
   return tx(deps.pool, async (client) => {
-    await client.query('SELECT 1 FROM agents WHERE id = $1 AND profile = $2 FOR KEY SHARE', [agentId, profile])
-    const again = await client.query<CallRow>(select, [id, profile, agentId])
-    const found = again.rows[0]
-    return found === undefined ? null : toCall(found)
+    if (row === undefined) {
+      await client.query('SELECT 1 FROM agents WHERE id = $1 AND profile = $2 FOR KEY SHARE', [agentId, profile])
+    }
+    const locked = await client.query('SELECT 1 FROM calls WHERE id = $1 AND profile = $2 AND agent_id = $3 FOR UPDATE', params)
+    if (locked.rowCount !== 1) return null
+    await settleCall(client, profile, id)
+    const settled = await client.query<CallRow>(`SELECT ${CALL_COLUMNS} FROM calls WHERE id = $1 AND profile = $2`, [id, profile])
+    return toCall(settled.rows[0] as CallRow)
   })
 }
 
-/**
- * getAgentCall for a poll: one statement instead of four. It reads the call
- * and whether its time has passed (an open call past `expires_at`, or a
- * `running` call past its lease). Only then does it do the full read with the
- * sweep, which gives the call its final state. A hold reads a call about
- * thirty times, so this is most of what a held request costs the database.
- */
+/** getAgentCall, by the name the hold's loop uses. Each poll is one statement unless the call's time has passed. */
 export async function pollAgentCall(deps: Deps, profile: string, agentId: string, id: string): Promise<Call | null> {
-  if (!isUuid(id) || !isUuid(agentId)) return null
-  const result = await deps.pool.query<CallRow & { due: boolean }>(
-    `SELECT ${CALL_COLUMNS},
-            ((status IN ('pending', 'approved', 'needs_confirmation') AND expires_at <= clock_timestamp())
-              OR (status = 'running' AND (lease_until IS NULL OR lease_until <= clock_timestamp()))) AS due
-       FROM calls WHERE id = $1 AND profile = $2 AND agent_id = $3`,
-    [id, profile, agentId],
-  )
-  const row = result.rows[0]
-  if (row === undefined) return null
-  if (row.due) return getAgentCall(deps, profile, agentId, id)
-  return toCall(row)
+  return getAgentCall(deps, profile, agentId, id)
 }
 
 /** The profile's open calls (`pending`, `approved`, `running`, `needs_confirmation`), oldest first. */
@@ -1057,30 +1059,45 @@ export interface SweepCounts {
   unknown: number
 }
 
+// The sweep's three transitions. A call is in at most one of them. Each is
+// used with a WHERE that names the profile (sweep) or one call (settleCall).
+const EXPIRE = {
+  set: `SET status = 'expired', confirmation_id = NULL, finished_at = clock_timestamp()`,
+  guard: `status IN ('pending', 'approved', 'needs_confirmation') AND expires_at <= clock_timestamp()`,
+}
+// A `running` call without a lease cannot happen; if it did, it is treated
+// as one whose lease passed, so it does not stay `running` for ever.
+const RUNNER_STOPPED = {
+  set: `SET status = 'failed', error = 'runner_stopped', finished_at = clock_timestamp()`,
+  guard: `status = 'running' AND dispatched_at IS NULL AND (lease_until IS NULL OR lease_until <= clock_timestamp())`,
+}
+const STOPPED_AFTER_SEND = {
+  set: `SET status = 'unknown', error = 'runner_stopped_after_send', finished_at = clock_timestamp()`,
+  guard: `status = 'running' AND dispatched_at IS NOT NULL AND (lease_until IS NULL OR lease_until <= clock_timestamp())`,
+}
+
 /**
  * Moves the profile's calls whose time passed to their final state. Runs
- * before every read and in the daily job. Nothing depends on it for safety:
+ * before the owner's reads and in the daily job (the agents' endpoint uses
+ * settleCall for the one call it reads). Nothing depends on it for safety:
  * every guard checks the time itself.
  */
 export async function sweep(db: Queryable, profile: string): Promise<SweepCounts> {
-  const expired = await db.query(
-    `UPDATE calls SET status = 'expired', confirmation_id = NULL, finished_at = clock_timestamp()
-      WHERE profile = $1 AND status IN ('pending', 'approved', 'needs_confirmation') AND expires_at <= clock_timestamp()`,
-    [profile],
-  )
-  // A `running` call without a lease cannot happen; if it did, it is treated
-  // as one whose lease passed, so it does not stay `running` for ever.
-  const stopped = await db.query(
-    `UPDATE calls SET status = 'failed', error = 'runner_stopped', finished_at = clock_timestamp()
-      WHERE profile = $1 AND status = 'running' AND dispatched_at IS NULL
-        AND (lease_until IS NULL OR lease_until <= clock_timestamp())`,
-    [profile],
-  )
-  const unknown = await db.query(
-    `UPDATE calls SET status = 'unknown', error = 'runner_stopped_after_send', finished_at = clock_timestamp()
-      WHERE profile = $1 AND status = 'running' AND dispatched_at IS NOT NULL
-        AND (lease_until IS NULL OR lease_until <= clock_timestamp())`,
-    [profile],
-  )
+  const expired = await db.query(`UPDATE calls ${EXPIRE.set} WHERE profile = $1 AND ${EXPIRE.guard}`, [profile])
+  const stopped = await db.query(`UPDATE calls ${RUNNER_STOPPED.set} WHERE profile = $1 AND ${RUNNER_STOPPED.guard}`, [profile])
+  const unknown = await db.query(`UPDATE calls ${STOPPED_AFTER_SEND.set} WHERE profile = $1 AND ${STOPPED_AFTER_SEND.guard}`, [profile])
   return { expired: expired.rowCount ?? 0, runnerStopped: stopped.rowCount ?? 0, unknown: unknown.rowCount ?? 0 }
+}
+
+/**
+ * The sweep for one call: moves it to its final state if its time has passed,
+ * with the same guards. Inside a transaction that holds the call's lock, so
+ * each guard's clock is read after any wait.
+ */
+async function settleCall(client: Client, profile: string, id: string): Promise<void> {
+  for (const transition of [EXPIRE, RUNNER_STOPPED, STOPPED_AFTER_SEND]) {
+    const result = await client.query(`UPDATE calls ${transition.set} WHERE id = $1 AND profile = $2 AND ${transition.guard}`, [id, profile])
+    // A call is in at most one of them.
+    if (result.rowCount === 1) return
+  }
 }

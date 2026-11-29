@@ -214,6 +214,30 @@ describe('guarantee 10: check_call answers only the agent that made the call', (
     expect((await checkCall(w, id)).body?.result?.content).toEqual([{ type: 'text', text: 'Message sent.' }])
   })
 
+  it('a check_call, found or not, changes no other agent\'s call, even one past its time', async () => {
+    const w = await world({ rule: 'allow' })
+    await send(w)
+    const own = (await callRows(db.pool, w.agent.id))[0]?.id as string
+    const other = await world({ hold: 1 })
+    const late = receiptId(await send(other))
+    const running = receiptId(await send(other))
+    await db.pool.query(`UPDATE calls SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [late])
+    await db.pool.query(
+      `UPDATE calls SET status = 'running', run_token = gen_random_uuid(), lease_until = clock_timestamp() - interval '1 second' WHERE id = $1`,
+      [running],
+    )
+
+    expect((await checkCall(w, own)).body?.result?.content).toEqual([{ type: 'text', text: 'Message sent.' }])
+    expect(resultText(await checkCall(w, '00000000-0000-4000-8000-000000000000'))).toContain('There is no such call')
+    expect(resultText(await checkCall(w, late))).toContain('There is no such call')
+
+    const rows = await callRows(db.pool, other.agent.id)
+    expect(rows.map((row) => [row.id, row.status])).toEqual([
+      [late, 'pending'],
+      [running, 'running'],
+    ])
+  })
+
   it('check_call with anything but { id } is refused', async () => {
     const w = await world()
     for (const args of [{}, { id: 1 }, { id: 'x', more: 1 }, undefined]) {

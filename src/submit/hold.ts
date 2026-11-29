@@ -112,7 +112,7 @@ export async function holdCall(
         end = 'client_gone'
         break
       }
-      // One statement per poll (the first read above did the full sweep).
+      // One statement per poll, unless the call's time has passed (then it settles that call).
       call = await pollAgentCall(deps, agent.profile, agent.id, callId)
       polls += 1
     }

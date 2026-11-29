@@ -1022,6 +1022,36 @@ describe('the poll of a hold', () => {
     expect(await pollAgentCall(world.deps, 'alice', world.agentId, running.id)).toMatchObject({ status: 'failed', error: 'runner_stopped' })
   })
 
+  it('settles a running call past its lease after a dispatch mark as unknown', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    await markDispatched(world.deps, 'alice', call.id, runToken)
+    await db.pool.query(`UPDATE calls SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1`, [call.id])
+    expect(await getAgentCall(world.deps, 'alice', world.agentId, call.id)).toMatchObject({ status: 'unknown', error: 'runner_stopped_after_send' })
+  })
+
+  it('reading one agent\'s call, found or not, changes no other call, even one past its time', async () => {
+    const mine = await makeWorld(db)
+    const theirs = await makeWorld(db)
+    const own = await create(mine)
+    const expiring = await create(theirs)
+    const { call: stopped } = await claimed(theirs)
+    await db.pool.query(`UPDATE calls SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [expiring.id])
+    await db.pool.query(`UPDATE calls SET lease_until = clock_timestamp() - interval '1 second' WHERE id = $1`, [stopped.id])
+    // A call of the same agent past its time: settling it must not reach the others either.
+    const ownExpiring = await create(mine)
+    await db.pool.query(`UPDATE calls SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [ownExpiring.id])
+
+    expect((await getAgentCall(mine.deps, 'alice', mine.agentId, own.id))?.status).toBe('pending')
+    expect((await getAgentCall(mine.deps, 'alice', mine.agentId, ownExpiring.id))?.status).toBe('expired')
+    expect(await getAgentCall(mine.deps, 'alice', mine.agentId, randomUUID())).toBeNull()
+    expect(await getAgentCall(mine.deps, 'alice', mine.agentId, expiring.id)).toBeNull()
+    expect(await pollAgentCall(mine.deps, 'alice', mine.agentId, own.id)).toMatchObject({ status: 'pending' })
+
+    expect(await status(expiring.id)).toBe('pending')
+    expect(await status(stopped.id)).toBe('running')
+  })
+
   it('does not hand out a result that is past its time', async () => {
     const world = await makeWorld(db)
     const { call, runToken } = await claimed(world)
