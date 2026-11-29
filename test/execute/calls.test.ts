@@ -241,6 +241,22 @@ describe('unknown: it may have run', () => {
     expect(calls()).toBe(1)
   })
 
+  test('an answer longer than 1 MiB is unknown: reading stops at the limit', async () => {
+    h.fake.switches.toolCall = 'oversized'
+    expect((await call()).outcome).toEqual({ kind: 'unknown', error: 'response_too_large' })
+    expect(h.fake.sentMail).toHaveLength(1)
+    expect(calls()).toBe(1)
+  })
+
+  test('an event stream longer than 1 MiB is unknown, before its answer is read', async () => {
+    h.fake.switches.toolCall = 'oversized_stream'
+    const started = Date.now()
+    expect((await call({ timeoutMs: 5_000 })).outcome.kind).toBe('unknown')
+    expect(Date.now() - started).toBeLessThan(6_000)
+    expect(h.fake.sentMail).toHaveLength(1)
+    expect(calls()).toBe(1)
+  })
+
   test('a redirect is not followed and is unknown', async () => {
     h.fake.switches.toolCall = 'redirect'
     expect((await call()).outcome).toEqual({ kind: 'unknown', error: 'redirect' })

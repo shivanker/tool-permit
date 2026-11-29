@@ -185,6 +185,32 @@ describe('refresh', () => {
     },
   )
 
+  test('a token answer longer than 64 KiB is refused: the call fails after one tools/call', async () => {
+    const { connectionId, generation } = await connected()
+    h.fake.expireAccessTokens()
+    h.fake.switches.refresh = 'oversized'
+    const outcome = await send(connectionId, generation, h.counter().beforeSend)
+    expect(outcome.kind).toBe('failed')
+    expect(h.fake.toolCalls()).toHaveLength(1)
+    expect(h.fake.sentMail).toHaveLength(0)
+    expect((await connectionRow(h, connectionId)).status).toBe('connected')
+  })
+
+  test('a token endpoint that trickles is given up at the deadline, which covers the body', async () => {
+    const { connectionId, generation } = await connected()
+    h.fake.expireAccessTokens()
+    h.fake.switches.refresh = 'trickle'
+    const started = Date.now()
+    const outcome = await send(connectionId, generation, h.counter().beforeSend)
+    const took = Date.now() - started
+    expect(outcome.kind).toBe('failed')
+    // A byte every 100 ms keeps the idle timer quiet; only the 5 s deadline ends it.
+    expect(took).toBeGreaterThanOrEqual(4_500)
+    expect(took).toBeLessThan(10_000)
+    expect(h.fake.toolCalls()).toHaveLength(1)
+    expect(h.fake.sentMail).toHaveLength(0)
+  })
+
   test('a refused refresh does not mark a newer sign-in needs_reauth', async () => {
     const { connectionId, generation } = await connected()
     h.fake.expireAccessTokens()

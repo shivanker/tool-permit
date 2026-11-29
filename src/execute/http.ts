@@ -26,6 +26,45 @@ export interface OnceRequest {
   /** Text, or null for no body. The guard turns the SDK's URLSearchParams into text. */
   body: string | null
   signal?: AbortSignal | null
+  /**
+   * The answer's body may have at most this many bytes, however it is sent
+   * (with a length, chunked, or as an event stream). One byte more and the
+   * body fails with ResponseTooLargeError, and the connection is closed.
+   */
+  maxBytes: number
+  /**
+   * The whole request, from now until the last byte of the body, must take
+   * at most this long, however steadily the server trickles. After it the
+   * request, or the body still being read, fails with DeadlineError.
+   */
+  deadlineMs: number
+}
+
+/** An answer's body was longer than the request allowed. */
+export class ResponseTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`the answer is longer than ${maxBytes} bytes`)
+  }
+}
+
+/** A request, with the reading of its body, took longer than its deadline. */
+export class DeadlineError extends Error {
+  constructor(deadlineMs: number) {
+    super(`the request took longer than ${deadlineMs} ms`)
+  }
+}
+
+/** Passes the body on, and fails it once more than `maxBytes` have gone through. */
+function byteLimit(maxBytes: number): TransformStream<Uint8Array, Uint8Array> {
+  let received = 0
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      received += chunk.byteLength
+      // Failing the stream also cancels its source, which closes the connection.
+      if (received > maxBytes) controller.error(new ResponseTooLargeError(maxBytes))
+      else controller.enqueue(chunk)
+    },
+  })
 }
 
 /** Filled in while the request runs, so a caller can tell an error before the connection from one after. */
@@ -62,10 +101,22 @@ export function sendOnce(url: URL, request: OnceRequest, progress: OnceProgress)
     const secure = url.protocol === 'https:'
     // agent: false is a new connection for this request alone, closed after it.
     const outgoing = (secure ? httpsRequest : httpRequest)(url, { method: request.method, headers, agent: false })
+    // The answer, once it began; until then, only the request can be ended.
+    let incomingMessage: IncomingMessage | null = null
 
-    const onAbort = () => outgoing.destroy(signal?.reason instanceof Error ? signal.reason : new Error('aborted'))
+    // Ends the request, or the body still being read: an abort by the
+    // caller (the SDK's timeout, or the guard being closed) or the deadline.
+    const end = (error: Error) => {
+      outgoing.destroy(error)
+      incomingMessage?.destroy(error)
+    }
+    const onAbort = () => end(signal?.reason instanceof Error ? signal.reason : new Error('aborted'))
     signal?.addEventListener('abort', onAbort, { once: true })
-    const done = () => signal?.removeEventListener('abort', onAbort)
+    const deadline = setTimeout(() => end(new DeadlineError(request.deadlineMs)), request.deadlineMs)
+    const done = () => {
+      clearTimeout(deadline)
+      signal?.removeEventListener('abort', onAbort)
+    }
 
     outgoing.on('socket', (socket) => {
       socket.once(secure ? 'secureConnect' : 'connect', () => {
@@ -80,6 +131,8 @@ export function sendOnce(url: URL, request: OnceRequest, progress: OnceProgress)
       reject(error)
     })
     outgoing.on('response', (incoming: IncomingMessage) => {
+      incomingMessage = incoming
+      // The deadline and the abort stay armed until the body is read or broken.
       incoming.on('close', done)
       const status = incoming.statusCode ?? 0
       const responseHeaders = new Headers()
@@ -89,7 +142,7 @@ export function sendOnce(url: URL, request: OnceRequest, progress: OnceProgress)
         }
         let body: ReadableStream<Uint8Array> | null = null
         if (NULL_BODY_STATUSES.has(status) || request.method === 'HEAD') incoming.resume()
-        else body = Readable.toWeb(incoming) as ReadableStream<Uint8Array>
+        else body = (Readable.toWeb(incoming) as ReadableStream<Uint8Array>).pipeThrough(byteLimit(request.maxBytes))
         // Throws for a status outside 200-599: that answer is not something we read.
         resolve(new Response(body, { status, statusText: incoming.statusMessage ?? '', headers: responseHeaders }))
       } catch (error) {

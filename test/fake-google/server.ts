@@ -97,6 +97,8 @@ export interface FakeGoogleSwitches {
   requestState: 'normal' | 'number' | 'none'
   /** Changes send_message's description, as if Google had changed the tool. */
   toolRevision: number
+  /** `oversized`: tools/list answers more than 1 MiB, chunked. */
+  toolsList: 'normal' | 'oversized'
   /** What the MCP endpoint does with a tools/call that carries a good token. */
   toolCall:
     | 'normal'
@@ -126,6 +128,10 @@ export interface FakeGoogleSwitches {
      * whose result the SDK cannot read.
      */
     | 'stray_error_line'
+    /** The mail goes out; the answer is a JSON body of more than 1 MiB, sent chunked (no length). */
+    | 'oversized'
+    /** The mail goes out; the answer is an event stream whose notifications pass 1 MiB before the answer. */
+    | 'oversized_stream'
   /** Answer 401 to every tools/call, whatever the token. */
   rejectAllTokens: boolean
   /** Answer the MCP endpoint as Server-Sent Events instead of JSON. Google does both. */
@@ -133,9 +139,11 @@ export interface FakeGoogleSwitches {
   /**
    * What the token endpoint does with a refresh. `status_421`: HTTP 421 to the
    * first refresh, then normal. `malformed_error`: an error page that is not
-   * an OAuth error. `not_json`: a 200 that is not JSON.
+   * an OAuth error. `not_json`: a 200 that is not JSON. `oversized`: a
+   * token answer of more than 64 KiB. `trickle`: the headers, then a byte
+   * every 100 ms, never ending.
    */
-  refresh: 'normal' | 'invalid_grant' | 'status_421' | 'malformed_error' | 'not_json'
+  refresh: 'normal' | 'invalid_grant' | 'status_421' | 'malformed_error' | 'not_json' | 'oversized' | 'trickle'
   /**
    * Each refresh answers a new refresh token and revokes the one it used, as
    * Google may do. A second refresh with the old token gets invalid_grant.
@@ -202,6 +210,7 @@ function defaultSwitches(accounts: FakeAccount[]): FakeGoogleSwitches {
     form: 'google',
     requestState: 'normal',
     toolRevision: 0,
+    toolsList: 'normal',
     toolCall: 'normal',
     rejectAllTokens: false,
     sse: false,
@@ -354,6 +363,14 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       return
     }
     send(res, status, message)
+  }
+
+  // An answer that never ends: the headers, then a byte every 100 ms until the client goes away.
+  const trickle = (res: ServerResponse) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{')
+    const timer = setInterval(() => res.write(' '), 100)
+    res.on('close', () => clearInterval(timer))
   }
 
   const rpcError = (id: unknown, code: number, message: string, data?: unknown) => ({
@@ -542,6 +559,10 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       }
       if (fake.switches.refresh === 'malformed_error') return send(res, 400, `<html><body>Error ${issue('page-')}</body></html>`)
       if (fake.switches.refresh === 'not_json') return send(res, 200, `access_token=${issue('ya29.a0')}&oops`)
+      if (fake.switches.refresh === 'oversized') {
+        return send(res, 200, { access_token: issue('ya29.a0'), expires_in: 3599, token_type: 'Bearer', padding: 'x'.repeat(70 * 1024) })
+      }
+      if (fake.switches.refresh === 'trickle') return trickle(res)
       const refresh = refreshTokens.get(form.refresh_token ?? '')
       if (fake.switches.refresh === 'invalid_grant' || !refresh) {
         return grant('invalid_grant', 'Token has been expired or revoked.')
@@ -634,6 +655,20 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         return sendRpc(res, 200, rpcResult(otherId, result))
       case 'string_id':
         return sendRpc(res, 200, rpcError(String(id), -32602, 'Invalid params'))
+      case 'oversized':
+        // Chunked: no content-length, so only counting the bytes can stop it.
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":{"resultType":"complete","content":[{"type":"text","text":"`)
+        for (let index = 0; index < 18; index++) res.write('x'.repeat(64 * 1024))
+        res.end('"}]}}')
+        return
+      case 'oversized_stream': {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+        const progress = { jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: 'x'.repeat(64 * 1024) } }
+        for (let index = 0; index < 18; index++) res.write(`event: message\ndata: ${JSON.stringify(progress)}\n\n`)
+        res.end(`event: message\ndata: ${JSON.stringify(rpcResult(id, result))}\n\n`)
+        return
+      }
       case 'stray_error_line': {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
         res.write(`event: message\ndata: ${JSON.stringify(rpcError(otherId, -32602, 'Invalid params'))}\n\n`)
@@ -800,6 +835,14 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
           }),
         )
       case 'tools/list': {
+        if (fake.switches.toolsList === 'oversized') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          // A well-formed list, only too long.
+          res.write(`{"jsonrpc":"2.0","id":${JSON.stringify(message.id)},"result":{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":[`)
+          for (let index = 0; index < 18; index++) res.write(`${index === 0 ? '' : ','}{"name":"tool_${index}","description":"${'x'.repeat(64 * 1024)}","inputSchema":{"type":"object"}}`)
+          res.end(']}}')
+          return
+        }
         // Google answers tools/list without a token.
         const answer = rpcResult(message.id, { resultType: 'complete', ttlMs: 0, cacheScope: 'private', tools: toolList(fake.switches.toolRevision) })
         const hold = toolsListHold

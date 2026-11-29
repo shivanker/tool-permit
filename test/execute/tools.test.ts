@@ -33,6 +33,15 @@ const changes = async (connectionId: string) =>
   ).rows
 
 describe('the tool list', () => {
+  test('a list longer than 1 MiB is refused and nothing is stored', async () => {
+    const connectionId = await h.createConnection()
+    await h.executor.refreshTools('alice', connectionId)
+    const before = await connectionRow(h, connectionId)
+    h.fake.switches.toolsList = 'oversized'
+    await expect(h.executor.refreshTools('alice', connectionId)).rejects.toThrow()
+    expect(await connectionRow(h, connectionId)).toEqual(before)
+  })
+
   test('is fetched without a token, and each definition is stored with its hash', async () => {
     const connectionId = await h.createConnection()
     await h.executor.refreshTools('alice', connectionId)

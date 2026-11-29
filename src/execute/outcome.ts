@@ -9,6 +9,7 @@
 import { ProtocolError, SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client'
 import type { Confirmation, Outcome, ToolResult } from '../core/types.ts'
 import { type Attempt, NotSentError, RedirectRefusedError } from './fetch.ts'
+import { DeadlineError, ResponseTooLargeError } from './http.ts'
 
 /** The key of Google's form, and of the answer. */
 export const CONFIRMATION_KEY = 'approval_choice'
@@ -224,6 +225,10 @@ export function classifyError(error: unknown, attempts: Attempt[], needsReauth: 
 
   // It may have run.
   if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout) return { kind: 'unknown', error: 'timeout' }
+  if (findInChain(error, (item): item is DeadlineError => item instanceof DeadlineError)) return { kind: 'unknown', error: 'timeout' }
+  if (findInChain(error, (item): item is ResponseTooLargeError => item instanceof ResponseTooLargeError)) {
+    return { kind: 'unknown', error: 'response_too_large' }
+  }
   if (findInChain(error, (item): item is RedirectRefusedError => item instanceof RedirectRefusedError)) {
     return { kind: 'unknown', error: 'redirect' }
   }

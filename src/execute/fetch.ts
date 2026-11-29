@@ -82,7 +82,10 @@ export interface GuardOptions {
 
 export interface GuardedFetch {
   fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
-  /** After this, every request throws. Called when a run has its outcome, so nothing late goes out. */
+  /**
+   * After this, every request throws, and requests still being sent or read
+   * are ended. Called when a run has its outcome, so nothing late goes out.
+   */
   close(): void
 }
 
@@ -219,14 +222,30 @@ interface EndpointRule {
   contentType: string | null
   /** Which Authorization header it may get: the access token, the client's credentials, or none. */
   authorization: 'bearer' | 'client' | 'none'
+  /** The longest answer that is read. A longer one is treated like a broken one. */
+  maxBytes: number
+  /** The whole request, the reading of the answer included, must end within this time. */
+  deadlineMs: number
 }
 
 const FORM_TYPE = 'application/x-www-form-urlencoded'
+const KIB = 1024
 
+/**
+ * The limits. A tool's answer and the tool list get 1 MiB; OAuth answers,
+ * discovery and the key list are a few KiB, so 64 KiB.
+ *
+ * The deadlines: the SDK's own timeout for an MCP request is 30 s, and fires
+ * first; 35 s is the backstop that also covers the body. OAuth requests get
+ * a few seconds, because a refresh is sent while the connection's refresh
+ * lock is held, inside a transaction that Postgres ends after 15 s idle (see
+ * upstream.ts): the token request (5 s) plus the protected-resource metadata
+ * the SDK may fetch first (two URLs, 3 s each) stay below that.
+ */
 const ENDPOINT_RULES: Record<Endpoint, EndpointRule> = {
-  mcp: { method: 'POST', contentType: 'application/json', authorization: 'bearer' },
-  token: { method: 'POST', contentType: FORM_TYPE, authorization: 'client' },
-  document: { method: 'GET', contentType: null, authorization: 'none' },
+  mcp: { method: 'POST', contentType: 'application/json', authorization: 'bearer', maxBytes: 1024 * KIB, deadlineMs: 35_000 },
+  token: { method: 'POST', contentType: FORM_TYPE, authorization: 'client', maxBytes: 64 * KIB, deadlineMs: 5_000 },
+  document: { method: 'GET', contentType: null, authorization: 'none', maxBytes: 64 * KIB, deadlineMs: 3_000 },
 }
 
 /**
@@ -279,6 +298,8 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
   const connection = new URL(options.connectionUrl)
   const { endpoints } = options
   let closed = false
+  // One per request sent, so that close() can end those still being read.
+  const inflight = new Set<AbortController>()
 
   // The exact URLs this guard sends to, each with its rule.
   const metadataUrls = resourceMetadataUrls(connection)
@@ -362,8 +383,16 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
 
     let response: Response
     const progress: OnceProgress = { connected: false }
+    const rule = ENDPOINT_RULES[endpoint]
+    const ours = new AbortController()
+    inflight.add(ours)
+    const signal = init?.signal ? AbortSignal.any([init.signal, ours.signal]) : ours.signal
     try {
-      response = await sendOnce(url, { method, headers, body: body?.text ?? null, signal: init?.signal ?? null }, progress)
+      response = await sendOnce(
+        url,
+        { method, headers, body: body?.text ?? null, signal, maxBytes: rule.maxBytes, deadlineMs: rule.deadlineMs },
+        progress,
+      )
     } catch (error) {
       if (!progress.connected && isNotConnectedError(error)) {
         if (attempt) attempt.state = 'not_sent'
@@ -390,6 +419,10 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     fetch: guarded,
     close: () => {
       closed = true
+      // Requests that are still being sent or read end now. (Aborting one
+      // that already finished does nothing.)
+      for (const controller of inflight) controller.abort(new Error('the guard was closed'))
+      inflight.clear()
     },
   }
 }
