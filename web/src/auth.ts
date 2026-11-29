@@ -2,8 +2,10 @@
 // mounts Better Auth at /api/auth and lets through only the passkey routes,
 // get-session and sign-out (see "Owner login" in docs/design.md).
 //
-// This file is the only one that talks to Better Auth, so the pages (and the
-// tests, which replace this module) see four small functions.
+// This file is the only one that talks to Better Auth, so the pages see four
+// small functions. The page tests replace this module; test/auth.test.tsx
+// tests it on its own, with a fake of the client library, to check what it
+// sends to the library and how it reads the answers.
 
 import { passkeyClient } from '@better-auth/passkey/client'
 import { createAuthClient } from 'better-auth/client'
@@ -63,10 +65,15 @@ export async function registerWithTicket(ticket: string): Promise<AuthResult> {
   }
 }
 
-/** Adds another passkey while signed in. The server wants a fresh session for this. */
+/**
+ * Adds another passkey while signed in. The server wants a fresh session for
+ * this, and `createSession: true`: it runs its checks in the transaction
+ * that Better Auth opens only then, and refuses a registration without it.
+ * The new session replaces the one this browser had.
+ */
 export async function addPasskey(): Promise<AuthResult> {
   try {
-    return outcome(await client.passkey.addPasskey({}))
+    return outcome(await client.passkey.addPasskey({ createSession: true }))
   } catch (e) {
     return failed(e)
   }
