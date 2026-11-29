@@ -1,5 +1,6 @@
 // The transaction helper's signals and limits, against a real Postgres.
 
+import { type AddressInfo, type Server, type Socket, createServer, connect as tcpConnect } from 'node:net'
 import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { commitWasAttempted, createPool, queryWithin, tx } from '../../src/db.ts'
@@ -152,6 +153,93 @@ describe('tx: the connection is lost while the transaction holds it', () => {
       expect(uncaught).toEqual([])
       expect((await pool.query<{ n: number }>('SELECT 1 AS n')).rows[0]?.n).toBe(1)
     } finally {
+      await pool.end()
+    }
+  })
+})
+
+/**
+ * A TCP proxy to Postgres on 127.0.0.1 that can be frozen: it then keeps the
+ * connections open but passes nothing on, like a network path that stopped.
+ */
+async function freezableProxy(target: URL): Promise<{ url: string; freeze: () => void; close: () => Promise<void> }> {
+  const sockets: Socket[] = []
+  let frozen = false
+  const server: Server = createServer((inbound) => {
+    const outbound = tcpConnect(Number(target.port), target.hostname)
+    sockets.push(inbound, outbound)
+    for (const [from, to] of [
+      [inbound, outbound],
+      [outbound, inbound],
+    ] as const) {
+      from.on('data', (chunk) => {
+        if (!frozen) to.write(chunk)
+      })
+      from.on('error', () => to.destroy())
+      from.on('close', () => to.destroy())
+    }
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const url = new URL(target)
+  url.hostname = '127.0.0.1'
+  url.port = String((server.address() as AddressInfo).port)
+  return {
+    url: url.toString(),
+    freeze: () => {
+      frozen = true
+    },
+    close: async () => {
+      for (const socket of sockets) socket.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    },
+  }
+}
+
+describe('tx: the connection stays open and stops answering', () => {
+  it('a statement: tx gives up soon after the statement timeout, the error is not marked, and the client is dropped', async () => {
+    const proxy = await freezableProxy(new URL(db.url))
+    const pool = createPool(proxy.url)
+    try {
+      const started = Date.now()
+      const error = await tx(
+        pool,
+        async (client) => {
+          proxy.freeze()
+          await client.query('SELECT 1')
+        },
+        { statementTimeoutMs: 300 },
+      ).catch((caught: unknown) => caught)
+      // 300 ms + the 1 s margin, and no ROLLBACK that waits as long again.
+      expect(Date.now() - started).toBeLessThan(2_500)
+      expect(error).toBeInstanceOf(Error)
+      expect(commitWasAttempted(error)).toBe(false)
+      expect(pool.totalCount).toBe(0)
+    } finally {
+      await proxy.close()
+      await pool.end()
+    }
+  })
+
+  it('COMMIT: tx gives up soon after the statement timeout, and the error is marked', async () => {
+    const proxy = await freezableProxy(new URL(db.url))
+    const pool = createPool(proxy.url)
+    try {
+      const started = Date.now()
+      const error = await tx(
+        pool,
+        async (client) => {
+          await client.query('SELECT 1')
+          // The next round trip is the COMMIT.
+          proxy.freeze()
+        },
+        { statementTimeoutMs: 300 },
+      ).catch((caught: unknown) => caught)
+      expect(Date.now() - started).toBeLessThan(2_500)
+      expect(error).toBeInstanceOf(Error)
+      expect(commitWasAttempted(error)).toBe(true)
+      expect(pool.totalCount).toBe(0)
+    } finally {
+      await proxy.close()
       await pool.end()
     }
   })

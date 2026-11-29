@@ -65,20 +65,36 @@ export interface TxOptions {
 }
 
 /**
+ * How much longer than its statement timeout tx() waits for the answer to
+ * one of its round trips before it gives up on the connection. Postgres's
+ * own timeout normally fires first and leaves the connection usable; this
+ * one is for a connection that stays open and stops answering.
+ */
+const CLIENT_DEADLINE_MARGIN_MS = 1_000
+
+/**
  * Runs `work` in one transaction on one connection. Commits if it returns,
  * rolls back if it throws. If the COMMIT itself fails, the error is marked
  * (see commitWasAttempted), because the transaction may have committed.
+ *
+ * With `statementTimeoutMs`, every round trip on the connection (BEGIN, each
+ * statement of `work`, COMMIT, ROLLBACK) also has a limit kept by this
+ * process: statementTimeoutMs + CLIENT_DEADLINE_MARGIN_MS. A round trip that
+ * runs out of it fails, and the connection is dropped, not reused.
  */
 export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>, options: TxOptions = {}): Promise<T> {
   let start = TRANSACTION_START
+  let deadlineMs: number | undefined
   if (options.statementTimeoutMs !== undefined) {
     // SET takes no parameters, so the number is checked and written in.
     const ms = options.statementTimeoutMs
     if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error('statementTimeoutMs must be a positive integer')
     start += `; SET LOCAL statement_timeout = ${ms}`
+    deadlineMs = ms + CLIENT_DEADLINE_MARGIN_MS
   }
   const client = await pool.connect()
-  // True once the connection can no longer be trusted: it was lost. Such a client
+  // True once the connection can no longer be trusted: it was lost, or a
+  // round trip ran out of time and its answer may still come. Such a client
   // is released with release(true), which closes it.
   let broken = false
   // pg-pool takes its own `error` listener off a client while it is checked
@@ -91,6 +107,7 @@ export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>, op
     broken = true
   }
   client.on('error', onError)
+  const restoreQuery = deadlineMs === undefined ? null : limitRoundTrips(client, deadlineMs, onError)
   let committing = false
   try {
     // One round trip. The two limits are the database's own: if this process
@@ -122,9 +139,46 @@ export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>, op
     }
     throw error
   } finally {
+    restoreQuery?.()
     // Taken off just before the release, which puts pg-pool's own listener back.
     client.removeListener('error', onError)
     client.release(broken)
+  }
+}
+
+/**
+ * Gives every query on `client` pg's `query_timeout` of `ms` (unless the
+ * query sets its own), until the returned function is called. pg then fails
+ * the query after `ms`, but the answer may still come later and the
+ * connection is out of step, so `onTimeout` is called and the caller must
+ * drop the connection. A query that fails only after about `ms` is taken for
+ * a timeout, whatever the error says: that is the safe side.
+ */
+function limitRoundTrips(client: Client, ms: number, onTimeout: () => void): () => void {
+  const ownQuery = Object.hasOwn(client, 'query')
+  const previous = client.query
+  const limited = (config: unknown, ...rest: unknown[]): unknown => {
+    let limitedConfig = config
+    if (typeof config === 'string') {
+      limitedConfig = { text: config, query_timeout: ms }
+    } else if (typeof config === 'object' && config !== null && typeof (config as { submit?: unknown }).submit !== 'function') {
+      // A query config object. (An object with `submit` is a custom query, such as a cursor; it is passed on as it is.)
+      if ((config as { query_timeout?: unknown }).query_timeout === undefined) limitedConfig = { ...config, query_timeout: ms }
+    }
+    const started = Date.now()
+    const result = (previous as (...args: unknown[]) => unknown).call(client, limitedConfig, ...rest)
+    if (result instanceof Promise) {
+      // A second handler on the same promise: it rejects for the caller as before.
+      result.then(undefined, () => {
+        if (Date.now() - started >= ms - 50) onTimeout()
+      })
+    }
+    return result
+  }
+  client.query = limited as typeof client.query
+  return () => {
+    if (ownQuery) client.query = previous
+    else delete (client as { query?: unknown }).query
   }
 }
 
