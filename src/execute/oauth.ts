@@ -313,6 +313,10 @@ export async function finishConnect(
 
   // Publish: one transaction, with the connection's row locked.
   const generation = await tx(ctx.pool, async (client) => {
+    // The profile's row first, as every policy change does (src/core/policy.ts):
+    // one lock order, so this cannot deadlock with a claim or with a change
+    // made through the owner's API. A refusal below rolls the bump back.
+    await bumpPolicyVersion(client, profile)
     const locked = await client.query<{ account_sub: string | null }>(
       'SELECT account_sub FROM connections WHERE id = $1 AND profile = $2 FOR UPDATE',
       [connectionId, profile],
@@ -333,7 +337,6 @@ export async function finishConnect(
     )
     const next = updated.rows[0]?.generation
     if (next === undefined) throw new ConnectError('no_such_connection', 'no such connection')
-    await bumpPolicyVersion(client, profile)
     await publishTokens(client, ctx.config.vaultKey, profile, connectionId, next, {
       tokens: keptTokens(tokens),
       discovery: state.discovery ?? null,
