@@ -10,7 +10,15 @@ export const MAX_BODY_BYTES = 256 * 1024
 
 export type BodyResult =
   | { ok: true; value: unknown; bytes: number }
-  | { ok: false; error: 'not_json_content_type' | 'too_large' | 'invalid_utf8' | 'invalid_json' | 'repeated_key' }
+  | { ok: false; error: 'not_json_content_type' | 'too_large' | 'invalid_utf8' | 'invalid_json' | 'repeated_key' | 'inexact_integer' }
+
+/**
+ * Where a JSON-RPC message carries a request id: its own `id`, and the
+ * request that `notifications/cancelled` names. A number there must be an
+ * exact integer by its text (see strictParse); numbers elsewhere, as in
+ * `_meta`, are not checked.
+ */
+const REQUEST_ID_PATHS = [['id'], ['params', 'requestId']] as const
 
 /** True for `application/json`, with or without parameters such as `; charset=utf-8`. */
 function isJsonContentType(header: string | null): boolean {
@@ -21,7 +29,8 @@ function isJsonContentType(header: string | null): boolean {
 /**
  * Reads the body of `request`: at most MAX_BODY_BYTES, counted while reading
  * (a Content-Length can lie), valid UTF-8 (a byte order mark is kept and so
- * refused by the parser), then strictParse (one value, no repeated keys).
+ * refused by the parser), then strictParse (one value, no repeated keys, a
+ * numeric request id that is an integer by its text).
  */
 export async function readBody(request: Request): Promise<BodyResult> {
   if (!isJsonContentType(request.headers.get('content-type'))) return { ok: false, error: 'not_json_content_type' }
@@ -54,7 +63,7 @@ export async function readBody(request: Request): Promise<BodyResult> {
     return { ok: false, error: 'invalid_utf8' }
   }
 
-  const parsed = strictParse(text)
+  const parsed = strictParse(text, { exactIntegerAt: REQUEST_ID_PATHS })
   if (!parsed.ok) return { ok: false, error: parsed.error }
   return { ok: true, value: parsed.value, bytes }
 }

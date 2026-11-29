@@ -164,11 +164,22 @@ describe('guarantee 4: a request that cannot be read never creates a call', () =
     expect(await countCalls(db.pool)).toBe(before)
   })
 
-  it('an id that is a float or over 2^53 is refused', async () => {
-    for (const id of ['1.5', '9007199254740993', '1e300', 'true', 'null', '{}']) {
+  it('an id that is a float or over 2^53 is refused, also when the double it becomes is a safe integer', async () => {
+    for (const id of ['1.5', '9007199254740993', '1e300', 'true', 'null', '{}', '1.0000000000000001', '1e-400', '1.0', '1e0', '-0', '9007199254740992']) {
       const body = `{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":{"name":"gmail__send_message","arguments":${ARGS_TEXT}}}`
       await expectRefusedWithoutCall(body)
     }
+  })
+
+  it('the request id in notifications/cancelled is checked on its text too; a fraction inside _meta is not', async () => {
+    const headers = { 'mcp-protocol-version': '2025-06-18' }
+    for (const requestId of ['1.0000000000000001', '1e-400', '2.5']) {
+      const answer = await post(app, 'alice', agent.key, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":${requestId}}}`, { headers })
+      expect(answer.status).toBe(400)
+      expect(answer.body?.error?.code).toBe(-32600)
+    }
+    const fine = await post(app, 'alice', agent.key, '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"_meta":{"x":1.5}}}', { headers })
+    expect(fine.status).toBe(202)
   })
 
   it('invalid UTF-8 is refused, and so is a byte order mark', async () => {

@@ -74,4 +74,35 @@ describe('strictParse', () => {
     const text = '['.repeat(200_000) + ']'.repeat(200_000)
     expect(() => strictParse(text)).not.toThrow()
   })
+
+  describe('exactIntegerAt: a number decided on its text', () => {
+    const at = { exactIntegerAt: [['id'], ['params', 'requestId']] }
+
+    it.each(['0', '7', '-5', '9007199254740991', '-9007199254740991'])('accepts the integer %s', (id) => {
+      expect(strictParse(`{"id":${id}}`, at)).toEqual({ ok: true, value: { id: Number(id) } })
+    })
+
+    // Each of these becomes a safe integer as a double, or is one written another way.
+    it.each(['1.0000000000000001', '1e-400', '1.0', '1e0', '10E-1', '-0', '9007199254740992', '9007199254740993', '1e300', '1.5'])(
+      'refuses %s',
+      (id) => {
+        expect(strictParse(`{"id":${id}}`, at)).toEqual({ ok: false, error: 'inexact_integer' })
+        expect(strictParse(`{"params":{"requestId":${id}}}`, at)).toEqual({ ok: false, error: 'inexact_integer' })
+      },
+    )
+
+    it('checks only the paths it was given', () => {
+      expect(strictParse('{"id":1,"params":{"_meta":{"x":1.5},"id":1.5},"other":[1e-400]}', at).ok).toBe(true)
+      expect(strictParse('{"id":[1.5],"params":{"requestId":{"id":1.5}}}', at).ok).toBe(true)
+      expect(strictParse('{"x":{"id":1.5}}', at).ok).toBe(true)
+      // Without the option nothing is checked.
+      expect(strictParse('{"id":1.0000000000000001}')).toEqual({ ok: true, value: { id: 1 } })
+    })
+
+    it('finds the path again after an earlier value nested deeply', () => {
+      const deep = `${'['.repeat(500)}${']'.repeat(500)}`
+      expect(strictParse(`{"a":${deep},"params":{"b":{"c":1},"requestId":1.5},"id":2}`, at)).toEqual({ ok: false, error: 'inexact_integer' })
+      expect(strictParse(`{"a":${deep},"id":2.5}`, at)).toEqual({ ok: false, error: 'inexact_integer' })
+    })
+  })
 })

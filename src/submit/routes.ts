@@ -87,6 +87,7 @@ export function createSubmitRoutes(
       log.info('mcp_refused', { ...fields, reason: body.error, status })
       if (body.error === 'too_large') return rpcError(413, -32600, 'Request too large: at most 256 KiB')
       if (body.error === 'not_json_content_type') return rpcError(415, -32600, 'Content-Type must be application/json')
+      if (body.error === 'inexact_integer') return rpcError(400, -32600, 'Invalid Request: a numeric id must be an integer of at most 2^53 - 1, written without a fraction or an exponent')
       return rpcError(400, -32700, `Parse error: ${body.error.replace('_', ' ')}`)
     }
 
