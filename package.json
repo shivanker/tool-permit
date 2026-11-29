@@ -1,0 +1,49 @@
+{
+  "name": "tool-permit",
+  "private": true,
+  "version": "2.0.0-dev",
+  "description": "Approve your AI agents' tool calls from your phone.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "node --watch src/node.ts",
+    "start": "node src/node.ts",
+    "migrate": "node src/cli.ts migrate",
+    "lint": "oxlint src test",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build:web": "npm --prefix web ci --ignore-scripts && npm --prefix web run build -- --outDir ../public --emptyOutDir",
+    "build:vercel": "npm run build:web && npm run migrate"
+  },
+  "dependencies": {
+    "@better-auth/passkey": "1.7.27",
+    "@hono/node-server": "2.1.11",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/hono": "2.0.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@vercel/functions": "3.11.3",
+    "better-auth": "1.7.27",
+    "canonicalize": "5.1.0",
+    "hono": "4.13.20",
+    "jose": "6.2.18",
+    "jsonc-parser": "3.3.1",
+    "pg": "8.23.1",
+    "web-push": "4.0.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/pg": "8.23.1",
+    "@types/web-push": "3.6.4",
+    "nid-webauthn-emulator": "0.2.18",
+    "oxlint": "1.88.0",
+    "typescript": "6.0.3",
+    "vitest": "5.0.5"
+  },
+  "overrides": {
+    "@better-auth/core": "1.7.27"
+  }
+}

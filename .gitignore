@@ -1,15 +1,14 @@
-# Rust
-/target/
-
-# Web
 node_modules/
-/web/dist/
 
-# Downloaded tools (for example the pinned agentgateway binary)
-/.tools/
+# The web app, built
+/web/dist/
+/public/
 
 # Local data and secrets
-*.db
-*.db-shm
-*.db-wal
 .env
+.env.*
+!.env.example
+.vercel/
+
+# Test and tool output
+/coverage/
