@@ -1,32 +1,42 @@
-// Agent keys. An agent sends its key as `Authorization: Bearer <key>`.
+// Agent keys: the bearer secret an agent sends to /mcp/<profile>.
 //
-// A key is `tpk_` and 32 random bytes in base64url (43 characters). Only its
-// SHA-256 is stored (agents.key_hash): the key has 256 random bits, so a plain
-// hash is enough, and the stored hash cannot be turned back into the key.
-// The owner sees the key once, when the agent is created.
+// A key is `tpk_` and 32 random bytes in base64url (43 characters, no
+// padding). The server stores only its SHA-256 (`agents.key_hash`), so a copy
+// of the database does not hold usable keys. A key is shown once, when the
+// owner creates the agent, and never logged.
+//
+// Both modules that meet keys use this file: the owner's API creates them
+// (newAgentKey), the MCP endpoint checks them (agentKeyHash).
 
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
+import { sha256 } from './hash.ts'
 
-const PREFIX = 'tpk_'
-const FORM = /^tpk_[A-Za-z0-9_-]{43}$/
+export const AGENT_KEY_PREFIX = 'tpk_'
 
-/** Makes a new key. `key` goes to the owner once; `hash` goes into agents.key_hash. */
+/** The whole key: the prefix and exactly 43 base64url characters. */
+const KEY_FORMAT = /^tpk_[A-Za-z0-9_-]{43}$/
+
+/** Makes a new key. Give `key` to the owner once; store only `hash`. */
 export function newAgentKey(): { key: string; hash: Buffer } {
-  const key = PREFIX + randomBytes(32).toString('base64url')
-  return { key, hash: hashAgentKey(key) }
-}
-
-function hashAgentKey(key: string): Buffer {
-  return createHash('sha256').update(key, 'utf8').digest()
+  const key = AGENT_KEY_PREFIX + randomBytes(32).toString('base64url')
+  return { key, hash: sha256(key) }
 }
 
 /**
- * The hash to look up for the value of an Authorization header, or null if
- * the header is missing or not of the form `Bearer tpk_<43 characters>`.
+ * The hash to look a key up by, or null if the text is not of the key's form.
+ * The hash covers the whole key, prefix included.
  */
-export function parseAgentKey(authorization: string | null | undefined): Buffer | null {
-  if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) return null
-  const key = authorization.slice('Bearer '.length)
-  if (!FORM.test(key)) return null
-  return hashAgentKey(key)
+export function agentKeyHash(key: string): Buffer | null {
+  if (!KEY_FORMAT.test(key)) return null
+  return sha256(key)
+}
+
+/**
+ * Reads an `Authorization` header of the form `Bearer tpk_...` and returns the
+ * key's hash, or null for anything else (no header, another scheme, extra
+ * spaces, a key of the wrong form).
+ */
+export function bearerKeyHash(header: string | undefined | null): Buffer | null {
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null
+  return agentKeyHash(header.slice('Bearer '.length))
 }
