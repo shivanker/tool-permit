@@ -60,15 +60,20 @@ async function openCalls(browser: Browser): Promise<CallList['calls']> {
 }
 const card = async (browser: Browser, id: string) => browser.request('GET', `/api/calls/${id}`)
 
-/** Waits until the profile has exactly one open call, and returns its card. */
-async function theOpenCall(browser: Browser): Promise<CallDetail> {
-  let id = ''
+/**
+ * Waits until the profile has exactly one open call whose agent is being
+ * held, and returns its card. (The call exists a moment before the hold marks
+ * it as waited for.)
+ */
+async function theHeldCall(browser: Browser): Promise<CallDetail> {
+  let found: CallDetail | null = null
   await waitFor(async () => {
     const calls = await openCalls(browser)
-    id = calls[0]?.id ?? ''
-    return calls.length === 1
+    if (calls.length !== 1 || !calls[0]!.agentWaiting) return false
+    found = await json<CallDetail>(await card(browser, calls[0]!.id))
+    return found.agentWaiting
   })
-  return json<CallDetail>(await card(browser, id))
+  return found as unknown as CallDetail
 }
 
 async function createAgent(browser: Browser, name: string, connections: string[]): Promise<CreatedAgent> {
@@ -175,7 +180,7 @@ describe('a send', () => {
     const asked = asAgent('alice', agent.key, callRequest('gmail__send_message', args))
 
     // The owner's phone: one push, to Alice's device only, without the mail.
-    const pending = await theOpenCall(alice)
+    const pending = await theHeldCall(alice)
     await waitFor(async () => pushes.length === 1)
     expect(pushes[0]!.endpoint).toBe(aliceDevice)
     const payload = pushes[0]!.payload
@@ -229,7 +234,7 @@ describe('a send', () => {
   it('that the owner denies never reaches Google, and the agent gets the reason', async () => {
     fake.reset()
     const asked = asAgent('alice', agent.key, callRequest('gmail__send_message', mail('two')))
-    const pending = await theOpenCall(alice)
+    const pending = await theHeldCall(alice)
     const denied = await json<CallDetail>(await alice.request('POST', `/api/calls/${pending.id}/deny`, { body: { reason: 'not to this address' } }))
     expect(denied.status).toBe('denied')
 
