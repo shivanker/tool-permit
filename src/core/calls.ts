@@ -23,7 +23,7 @@
 //   key, under associated data that names the call and the column.
 
 import { randomUUID } from 'node:crypto'
-import { type Client, type Queryable, tx } from '../db.ts'
+import { type Client, type Queryable, REQUEST_STATEMENT_TIMEOUT_MS, queryWithin, tx } from '../db.ts'
 import { type CatalogueTool, type ConnectionKind, catalogueKind, catalogueTool } from './catalogue.ts'
 import { bindingHash, cachedToolHash, canonicalJson, parseHexHash, sha256 } from './hash.ts'
 import { loadRuleAction } from './rules.ts'
@@ -306,7 +306,7 @@ export async function createCall(deps: Deps, input: NewCall): Promise<CreateCall
   // only the connection's kind, read here without a lock; the transaction
   // reads the connection again and checks that the kind is the same. (If the
   // connection is not found here, the transaction finds out why.)
-  const kindRow = await deps.pool.query<{ kind: string }>('SELECT kind FROM connections WHERE id = $1 AND profile = $2', [
+  const kindRow = await queryWithin<{ kind: string }>(deps.pool, REQUEST_STATEMENT_TIMEOUT_MS, 'SELECT kind FROM connections WHERE id = $1 AND profile = $2', [
     input.connectionId,
     input.profile,
   ])
@@ -443,7 +443,9 @@ export async function createCall(deps: Deps, input: NewCall): Promise<CreateCall
       ],
     )
     return { ok: true, call: toCall(inserted.rows[0] as CallRow) }
-  })
+    // Only the agents' endpoint creates calls: each statement is limited, so
+    // a blocked one cannot keep the request open long after its hold.
+  }, { statementTimeoutMs: REQUEST_STATEMENT_TIMEOUT_MS })
 }
 
 // ---------------------------------------------------------------------------
@@ -486,7 +488,9 @@ export async function getAgentCall(deps: Deps, profile: string, agentId: string,
   if (!isUuid(id) || !isUuid(agentId)) return null
   const select = `SELECT ${CALL_COLUMNS}, ${DUE_SQL} FROM calls WHERE id = $1 AND profile = $2 AND agent_id = $3`
   const params = [id, profile, agentId]
-  const first = await deps.pool.query<CallRow & { due: boolean }>(select, params)
+  // A plain SELECT never waits for a row lock, so a limit kept by this
+  // process is enough; the statements below can wait, so Postgres keeps theirs.
+  const first = await queryWithin<CallRow & { due: boolean }>(deps.pool, REQUEST_STATEMENT_TIMEOUT_MS, select, params)
   const row = first.rows[0]
   if (row !== undefined && !row.due) return toCall(row)
 
@@ -499,7 +503,7 @@ export async function getAgentCall(deps: Deps, profile: string, agentId: string,
     await settleCall(client, profile, id)
     const settled = await client.query<CallRow>(`SELECT ${CALL_COLUMNS} FROM calls WHERE id = $1 AND profile = $2`, [id, profile])
     return toCall(settled.rows[0] as CallRow)
-  })
+  }, { statementTimeoutMs: REQUEST_STATEMENT_TIMEOUT_MS })
 }
 
 /** getAgentCall, by the name the hold's loop uses. Each poll is one statement unless the call's time has passed. */
@@ -576,9 +580,18 @@ export function openCallConfirmation(historyKey: Buffer, call: Call): Confirmati
  */
 export async function setWaitingUntil(deps: Deps, profile: string, id: string, seconds: number): Promise<void> {
   if (!isUuid(id)) return
-  await deps.pool.query(
-    'UPDATE calls SET waiting_until = clock_timestamp() + make_interval(secs => $3) WHERE id = $1 AND profile = $2',
-    [id, profile, Math.max(0, seconds)],
+  // In a transaction only for its limits: the UPDATE can wait for the row's
+  // lock, and a hold must not stay open for that long after its deadline.
+  await tx(
+    deps.pool,
+    async (client) => {
+      await client.query('UPDATE calls SET waiting_until = clock_timestamp() + make_interval(secs => $3) WHERE id = $1 AND profile = $2', [
+        id,
+        profile,
+        Math.max(0, seconds),
+      ])
+    },
+    { statementTimeoutMs: REQUEST_STATEMENT_TIMEOUT_MS },
   )
 }
 

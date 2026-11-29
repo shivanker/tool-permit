@@ -11,7 +11,7 @@ import { type Call, createCall, getAgentCall } from '../core/calls.ts'
 import { exposedToolName, splitToolName } from '../core/catalogue.ts'
 import { errorName } from '../core/log.ts'
 import type { Deps, Runner, ToolResult } from '../core/types.ts'
-import { commitWasAttempted } from '../db.ts'
+import { REQUEST_STATEMENT_TIMEOUT_MS, commitWasAttempted, queryWithin } from '../db.ts'
 import {
   CHECK_CALL,
   CHECK_CALL_BAD_ARGUMENTS,
@@ -97,7 +97,7 @@ export async function callTool(context: CallContext, name: string, args: unknown
   try {
     const split = splitToolName(name)
     if (split === null) return NO_SUCH_TOOL
-    const connection = await deps.pool.query<{ id: string }>('SELECT id FROM connections WHERE profile = $1 AND name = $2', [
+    const connection = await queryWithin<{ id: string }>(deps.pool, REQUEST_STATEMENT_TIMEOUT_MS, 'SELECT id FROM connections WHERE profile = $1 AND name = $2', [
       agent.profile,
       split.connectionName,
     ])

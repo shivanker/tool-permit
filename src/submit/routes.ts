@@ -5,7 +5,7 @@
 //   1. Method and headers: only POST; no Cookie and no Origin header.
 //   2. Key: the agent, from the key alone, before the body is read.
 //   3. Budget: one request from the agent's budget.
-//   4. Body: at most 256 KiB, UTF-8, strict JSON, one object.
+//   4. Body: at most 256 KiB within 5 s, UTF-8, strict JSON, one object.
 //   5. Method list and strict envelope.
 //   6. The SDK, with the parsed body (server.ts).
 // Anything that throws before the SDK is a refusal (503), never a pass.
@@ -16,7 +16,7 @@ import { takeRequest } from '../core/limits.ts'
 import { errorName } from '../core/log.ts'
 import type { Deps, Runner } from '../core/types.ts'
 import { findAgent } from './auth.ts'
-import { readBody } from './body.ts'
+import { BODY_READ_MS, readBody } from './body.ts'
 import { checkEnvelope } from './envelope.ts'
 import { createSdkHandler } from './server.ts'
 
@@ -83,9 +83,10 @@ export function createSubmitRoutes(
       return rpcError(400, -32700, 'Parse error: the body could not be read')
     }
     if (!body.ok) {
-      const status = body.error === 'too_large' ? 413 : body.error === 'not_json_content_type' ? 415 : 400
+      const status = body.error === 'too_large' ? 413 : body.error === 'not_json_content_type' ? 415 : body.error === 'too_slow' ? 408 : 400
       log.info('mcp_refused', { ...fields, reason: body.error, status })
       if (body.error === 'too_large') return rpcError(413, -32600, 'Request too large: at most 256 KiB')
+      if (body.error === 'too_slow') return rpcError(408, -32600, `Request timeout: the body did not arrive within ${BODY_READ_MS / 1000} seconds`)
       if (body.error === 'not_json_content_type') return rpcError(415, -32600, 'Content-Type must be application/json')
       if (body.error === 'inexact_integer') return rpcError(400, -32600, 'Invalid Request: a numeric id must be an integer of at most 2^53 - 1, written without a fraction or an exponent')
       return rpcError(400, -32700, `Parse error: ${body.error.replace('_', ' ')}`)

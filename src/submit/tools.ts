@@ -11,6 +11,7 @@ import { catalogueKind, exposedToolName } from '../core/catalogue.ts'
 import { cachedToolHash } from '../core/hash.ts'
 import { type Rule, resolveRule } from '../core/rules.ts'
 import type { Deps, RuleAction } from '../core/types.ts'
+import { REQUEST_STATEMENT_TIMEOUT_MS, queryWithin } from '../db.ts'
 import { CHECK_CALL, CHECK_CALL_ID_DESCRIPTION, checkCallDescription, holdSentence } from './answers.ts'
 import type { Agent } from './auth.ts'
 
@@ -29,7 +30,9 @@ export const CHECK_CALL_INPUT_SCHEMA: Record<string, unknown> = {
 }
 
 export async function listTools(deps: Deps, agent: Agent): Promise<ListedTool[]> {
-  const connections = await deps.pool.query<{ id: string; name: string; kind: string; tools: unknown }>(
+  const connections = await queryWithin<{ id: string; name: string; kind: string; tools: unknown }>(
+    deps.pool,
+    REQUEST_STATEMENT_TIMEOUT_MS,
     `SELECT c.id, c.name, c.kind, c.tools
        FROM connections c
        JOIN grants g ON g.connection_id = c.id AND g.profile = c.profile
@@ -39,7 +42,9 @@ export async function listTools(deps: Deps, agent: Agent): Promise<ListedTool[]>
   )
   // All the rules that can match this agent, read once and resolved here
   // with the same function the call store uses.
-  const ruleRows = await deps.pool.query<{ agent_id: string | null; connection_id: string | null; tool: string | null; action: RuleAction }>(
+  const ruleRows = await queryWithin<{ agent_id: string | null; connection_id: string | null; tool: string | null; action: RuleAction }>(
+    deps.pool,
+    REQUEST_STATEMENT_TIMEOUT_MS,
     'SELECT agent_id, connection_id, tool, action FROM rules WHERE profile = $1 AND (agent_id IS NULL OR agent_id = $2)',
     [agent.profile, agent.id],
   )

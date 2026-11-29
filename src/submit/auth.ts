@@ -3,6 +3,7 @@
 
 import { bearerKeyHash } from '../core/agent-key.ts'
 import type { Deps } from '../core/types.ts'
+import { REQUEST_STATEMENT_TIMEOUT_MS, queryWithin } from '../db.ts'
 
 /** The agent a request belongs to, from its key. */
 export interface Agent {
@@ -27,7 +28,9 @@ export async function findAgent(deps: Pick<Deps, 'pool' | 'config'>, profile: st
   if (!deps.config.profiles.some((item) => item.name === profile)) return null
   // One statement: the key, the profile and the enabled flag are checked
   // together, so the answer cannot tell which of them was wrong.
-  const result = await deps.pool.query<{ id: string; name: string; profile: string }>(
+  const result = await queryWithin<{ id: string; name: string; profile: string }>(
+    deps.pool,
+    REQUEST_STATEMENT_TIMEOUT_MS,
     'SELECT id, name, profile FROM agents WHERE key_hash = $1 AND profile = $2 AND NOT disabled',
     [hash, profile],
   )
