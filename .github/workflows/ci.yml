@@ -17,6 +17,35 @@ concurrency:
 # ghcr.io/shivanker/tool-permit:main and :latest, so nothing here may push
 # to those tags.
 jobs:
+  server:
+    runs-on: ubuntu-latest
+    # A test that hangs fails the job instead of holding it for hours.
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+
   web:
     runs-on: ubuntu-latest
     timeout-minutes: 15

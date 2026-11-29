@@ -2,72 +2,71 @@
 
 Instructions for coding agents (Claude Code, Codex) that work in this repo.
 
+tool-permit v2 is a TypeScript server that holds the owner's credentials, shows tools to agents over MCP, and holds chosen calls until the owner approves them on a phone. The plan is in `docs/plan-v2.md` and the design in `docs/design.md`. Read the design before you change the server. The previous version, a Rust service behind agentgateway, is at the tag `rust-v1`.
+
 ## Repo layout
 
-- `crates/tool-permit/`: the Rust core (one binary).
-  - `src/queue.rs`: the approval queue (pending requests, decisions, results).
-  - `src/refused.rs`: what the history keeps of a message that a rule refused (a short record).
-  - `src/hook.rs`: the agentgateway ExtMcp hook (gRPC).
-  - `src/gate.rs`: the gate, an ext_authz service (gRPC, same port as the hook) that reads every message and applies the policy.
-  - `src/api.rs`, `src/auth.rs`: the HTTP API of the approval app, and the owner token.
-  - `src/web.rs`: serves the web app from `web/dist` (embedded in release builds).
-  - `proto/agentgateway/`: unchanged copies of the agentgateway hook protocol (`ext_mcp.proto`) and Envoy's external authorization protocol (`ext_authz.proto`, `shared_envoy.proto`).
-  - `src/gateway_config.rs`: the check of a deployment's agentgateway config against the shipped one. The gate and the hook refuse everything while it fails; `tool-permit check-config` runs it by hand.
-  - `src/policy.rs`: the method policy (which MCP messages are allowed, held or denied) and its TOML file.
-  - `src/questions.rs`: a bounded memory of the tool server's questions (`inputRequests`), to show next to the agent's answer.
-  - `tests/api.rs`: integration tests of the HTTP API.
-  - `tests/policy_file.rs`: tests that a bad or missing policy file stops the binary at startup.
-  - `tests/deploy_script.rs`: tests of `scripts/new-deployment.sh` (file modes, key hashes, agent names).
-  - `tests/agentgateway.rs`: end-to-end tests against the pinned agentgateway.
-  - `tests/gateway_config.rs`: tests that the shipped gateway config sends every request to the gate and the hook, and that the test config (`tests/fixtures/agentgateway.yaml`) passes the same check as a deployment.
-- `crates/demo-mail/`: an MCP server with a fake mailbox, for demos and tests.
-- `crates/e2e/`: end-to-end tests of the docker compose stack (run with `scripts/e2e.sh`).
-- `web/`: the approval app (React, TypeScript, Vite).
-- `deploy/`: the docker compose stack, its agentgateway config, and `policy.toml`, the method policy that a new deployment starts with (no rules, so the built-in rules apply).
-- `Dockerfile`: one image with `tool-permit` and `demo-mail`.
-- `docs/architecture.md`: the design.
-- `docs/deploy.md`: how to deploy on a new machine. Keep it current when a change affects setup.
-- `docs/trust.md`: what tool-permit guarantees, the test behind each guarantee, and the limits left as they are. Keep it current when a guarantee, a known list or a limit changes.
-- `scripts/`: development and deployment scripts (`new-deployment.sh` creates a deployment on the gateway host; `connect-agent.sh` connects an agent on the agent machine; `stdio-bridge.py` connects an agent whose HTTP client stops waiting before the owner decides, and `tests/agentgateway.rs` tests it).
+- `src/`: the server (TypeScript on Node 24, Hono).
+  - `index.ts`: the entry for Vercel. `node.ts`: the entry for Docker. `cli.ts`: `migrate`, `setup-link`, `prune`.
+  - `app.ts`: builds the app. The only file that wires the three modules together.
+  - `config.ts`: the configuration. The only file that reads `process.env`.
+  - `db.ts`, `migrate.ts`: the Postgres pool, a transaction helper, and the migration runner.
+  - `core/`: code that the three modules share. It holds no vault key.
+  - `submit/`: the agents' MCP endpoint, `/mcp/<profile>`.
+  - `decide/`: the owner's API (`/api/*`), login and setup links.
+  - `execute/`: the vault, the sign-in at Google, and the calls to tool servers. The only module that reads the vault key.
+- `migrations/`: plain SQL, numbered. `0001_init.sql` has the tables.
+- `test/`: tests that need Postgres, HTTP or the fake Google; `test/helpers/`; `test/fake-google/`, a fake of Google's OAuth and Gmail MCP servers.
+- `web/`: the approval app (React, TypeScript, Vite). It has its own `package.json`. It is built into `public/`.
+- `deploy/`: the Dockerfile and the Compose file.
+- `scripts/`: `test-db.sh` starts the Postgres that the tests use.
+- `docs/plan-v2.md`: the agreed plan. `docs/design.md`: the design. Keep the design current when a change affects a table, a state, a route, a guarantee or the configuration.
 
 ## Setup
 
-To build and test, you need:
+You need:
 
-- Rust, the stable toolchain with clippy and rustfmt (`rustup component add clippy rustfmt`). CI uses the latest stable; the Dockerfile uses 1.98. No system protoc is needed.
 - Node.js 24, with npm.
-- Docker, with Docker Compose 2.17 or later, for `scripts/e2e.sh`.
-- curl (for `scripts/fetch-agentgateway.sh`) and python3 (for `scripts/e2e.sh` and for the tests of `scripts/stdio-bridge.py`).
+- Docker, for the tests' Postgres (`scripts/test-db.sh`) and for the Compose stack.
 
-To deploy, follow `docs/deploy.md`.
+```sh
+npm ci --ignore-scripts
+(cd web && npm ci --ignore-scripts)
+scripts/test-db.sh            # starts Postgres for the tests on 127.0.0.1:54329
+```
+
+The server has no build step. Node 24 runs TypeScript files directly by removing the type annotations, so an import names the real file, with `.ts`. Only syntax that can be removed this way is allowed: no `enum`, no parameter properties, no namespaces. `tsc` only checks types.
 
 ## Commands
 
-Run these commands before each commit. CI runs the same commands.
+Run these before each commit. CI runs the same commands.
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-scripts/fetch-agentgateway.sh               # one time: download the pinned agentgateway
-cargo test --locked -- --include-ignored    # unit, integration and agentgateway tests
-(cd web && npm ci && npm run lint && npm test && npm run build)
-scripts/e2e.sh                              # needs Docker: builds the image, tests the compose stack
+npm run lint
+npm run typecheck
+npm test                      # needs the tests' Postgres
+(cd web && npm run lint && npm test && npm run build)
 ```
-
-`cargo test` without `--include-ignored` skips the agentgateway tests, because they need the agentgateway binary. Plain `cargo test` never runs `crates/e2e`; `scripts/e2e.sh` runs it.
 
 ## Security scope
 
 tool-permit defends against these:
 
-- An agent, even a prompt-injected one with a valid key, getting a tool server to do anything the owner did not approve.
-- Credentials (the owner token, the session cookie, tool credentials) leaking to agents or to third parties.
+- An agent, even a prompt-injected one with a valid key, getting a tool server to do anything the rules and the owner did not allow.
+- Credentials (tokens of the owner's accounts, the vault key, session cookies, agent keys of other agents) reaching an agent or a third party.
+- An approval being used for something other than what the owner saw, or twice.
 
-A compromised or malicious tool server is out of scope. It holds its own credentials and can use them directly, so no gate helps. Do not add isolation between tool servers as a security fix. Still treat it as a bug if tool-permit or the gateway hands a tool server a secret that is not its own.
+It trusts the host (Vercel and Neon, or the Docker machine), Google's servers with the Google token only, the owner's phone and passkey, the pinned npm packages, and the other people in the same deployment. Profiles are kept apart, but that is separation, not a guarantee: people who do not trust each other use separate deployments.
 
 ## Rules
 
-- Write tests with each component. Put unit tests next to the code. Put tests that need agentgateway in `crates/tool-permit/tests/`.
-- Fail closed. If tool-permit cannot read a call or cannot decide, it must deny the call.
-- Keep the agentgateway version pinned, in `scripts/fetch-agentgateway.sh` and in `deploy/compose.yaml`. To upgrade it, follow the steps at the top of `scripts/fetch-agentgateway.sh`, then run the end-to-end tests.
+- **Fail closed.** If the server cannot read a request or cannot decide, it refuses. An error never becomes permission. When it is not certain that a call did not run, the call is `unknown`, not `failed`.
+- **Keep the module boundary.** `submit` and `decide` never import from `execute` or from each other. Only `src/execute/vault.ts` touches the `secrets` table. Only `src/config.ts` reads `process.env`. Every change of a call's status is in `src/core/calls.ts`. `test/boundaries.test.ts` checks this.
+- **Every query filters by profile.** A row of another profile answers like a row that does not exist.
+- **Use the database clock.** Compare times with `clock_timestamp()` in SQL, never with the server's clock and never with `now()`.
+- **Write no protocol, OAuth, session or cryptographic-primitive code.** Use the libraries that `docs/design.md` lists. Our code is glue.
+- **Never log or print a secret,** and never log arguments or results. A log line has an event name and short fields such as ids, names and sizes.
+- **Pin dependencies.** Exact versions in `package.json`, `npm ci --ignore-scripts`, no package with an install script. Take a new release after it has been out for a week, unless it fixes a security problem. `better-auth` and `@better-auth/passkey` move together. Tell the owner about any new dependency.
+- **Write tests with each component,** and a test for each guarantee in `docs/design.md`. Unit tests go next to the code (`src/**/*.test.ts`); tests that need Postgres or HTTP go in `test/`. Tests use a real Postgres, never a mock of it.
+- **CI publishes no image.** The `rust-v1` deployment pulls `ghcr.io/shivanker/tool-permit:main` and `:latest`; nothing may push to those tags.
 - Make small commits, each with one change.
