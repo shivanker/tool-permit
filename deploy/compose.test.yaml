@@ -1,0 +1,58 @@
+# The test stack: deploy/compose.yaml plus the fake of Google's servers. Used
+# by scripts/e2e.sh; never for a real deployment.
+#
+#   docker compose -f deploy/compose.yaml -f deploy/compose.test.yaml up -d --build
+#
+# The server accepts TEST_GOOGLE_BASE_URL only when APP_ORIGIN is
+# http://localhost or http://127.0.0.1, which no real deployment can use, so
+# the app host name is localhost and the agents' host name 127.0.0.1.
+#
+# The server also talks plain http only to a fake Google on its own machine
+# (127.0.0.1). So the fake Google shares the app container's network
+# (network_mode: service:app) and listens on 127.0.0.1:${FAKE_GOOGLE_PORT}
+# there; the same port is published on this machine's 127.0.0.1, so a browser
+# here reaches the fake sign-in page at the same address as the server does.
+
+name: tool-permit-test
+
+services:
+  app:
+    env_file: !reset []
+    environment:
+      APP_ORIGIN: http://localhost:${APP_PORT:-18480}
+      MCP_ORIGIN: http://127.0.0.1:${APP_PORT:-18480}
+      PROFILES: alice:Alice
+      BETTER_AUTH_SECRET: test-only-auth-secret-0123456789abcdef
+      CRON_SECRET: test-only-cron-secret
+      GOOGLE_CLIENT_ID: fake-client-id.apps.googleusercontent.com
+      GOOGLE_CLIENT_SECRET: fake-client-secret
+      TEST_GOOGLE_BASE_URL: http://127.0.0.1:${FAKE_GOOGLE_PORT:-18490}
+    ports:
+      - "127.0.0.1:${FAKE_GOOGLE_PORT:-18490}:${FAKE_GOOGLE_PORT:-18490}"
+
+  db:
+    # Test data lives in memory.
+    volumes: !reset []
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  fake-google:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: fake-google
+    image: tool-permit-fake-google:local
+    network_mode: service:app
+    depends_on:
+      app:
+        condition: service_started
+    environment:
+      PORT: ${FAKE_GOOGLE_PORT:-18490}
+      HOST: 127.0.0.1
+      PUBLIC_URL: http://127.0.0.1:${FAKE_GOOGLE_PORT:-18490}
+      FAKE_GOOGLE_CLIENT_ID: fake-client-id.apps.googleusercontent.com
+      FAKE_GOOGLE_CLIENT_SECRET: fake-client-secret
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

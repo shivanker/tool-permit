@@ -1,0 +1,76 @@
+# tool-permit with Postgres, for one machine. See docs/deploy.md, "Docker".
+#
+#   cd deploy
+#   cp .env.example .env        # then fill it in; .env is never committed
+#   mkdir -p secrets && openssl rand -base64 32 > secrets/vault_key && openssl rand -base64 32 > secrets/history_key
+#   docker compose up -d --build
+#
+# Two host names. The server answers by the Host of each request:
+#   APP_ORIGIN  the owner's phone app and its API (/, /api/*)
+#   MCP_ORIGIN  the agents' endpoint (/mcp/<profile>) and nothing else
+# Both point at this machine; a reverse proxy with TLS (Caddy, nginx...) takes
+# them on 443 and forwards to 127.0.0.1:${APP_PORT}. Set TRUST_PROXY=1 when it
+# sets X-Forwarded-For. The port is published on 127.0.0.1 only: nothing
+# reaches the server except through the proxy.
+
+name: tool-permit
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: tool-permit:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://tool_permit:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/tool_permit
+      VAULT_KEY_FILE: /run/secrets/vault_key
+      HISTORY_KEY_FILE: /run/secrets/history_key
+      PORT: "8080"
+    secrets:
+      - vault_key
+      - history_key
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    # Nothing in the container may change: no writable file system except a
+    # small /tmp, no capabilities, no privilege gain.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # An agent's request can be held for up to 50 s; let it finish on a stop.
+    stop_grace_period: 60s
+
+  db:
+    # postgres:17, pinned by digest (the multi-platform index).
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tool_permit
+      POSTGRES_DB: tool_permit
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tool_permit -d tool_permit"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    # No published port: only the app reaches the database.
+
+volumes:
+  pgdata:
+
+# Files on this machine, readable by the container's user (uid 1000):
+#   sudo chown 1000:1000 secrets/* && chmod 400 secrets/*
+secrets:
+  vault_key:
+    file: ${SECRETS_DIR:-./secrets}/vault_key
+  history_key:
+    file: ${SECRETS_DIR:-./secrets}/history_key

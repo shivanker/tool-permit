@@ -1,0 +1,21 @@
+# What the Docker build may see. Secrets, local state and build output stay
+# out, so that nothing of them can end up in an image.
+**/node_modules
+/public
+/web/dist
+/coverage
+.git
+.github
+.vercel
+**/.env
+**/.env.*
+/deploy/secrets
+/deploy/.env*
+/docs
+*.md
+# test/ only for the fake Google (a stage of its own, not in the image that runs).
+/test
+!/test/fake-google
+/test/fake-google/*.test.ts
+# Unit tests sit next to the code; the image needs none.
+**/*.test.ts
