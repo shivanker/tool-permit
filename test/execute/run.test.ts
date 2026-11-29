@@ -170,6 +170,50 @@ describe('a run', () => {
     })
   })
 
+  test('the deadline counts from before the claim: a process frozen as the claim commits sends nothing', async () => {
+    const { call } = await approved()
+    // A pool whose first COMMIT (the claim's: the run's first transaction)
+    // returns only after 400 ms, as if the process froze right after the
+    // claim committed.
+    let frozen = false
+    const pool = new Proxy(h.db.pool, {
+      get(target, name) {
+        if (name !== 'connect') return Reflect.get(target, name, target)
+        // pool.query calls connect with a callback; only tx() calls it without.
+        return async (...callback: unknown[]) => {
+          if (callback.length > 0) return (target.connect as (...a: unknown[]) => unknown)(...callback)
+          const client = await target.connect()
+          return new Proxy(client, {
+            get(inner, key, innerReceiver) {
+              if (key !== 'query') return Reflect.get(inner, key, innerReceiver)
+              return async (...args: unknown[]) => {
+                const result = await (inner.query as (...a: unknown[]) => Promise<unknown>).apply(inner, args)
+                if (args[0] === 'COMMIT' && !frozen) {
+                  frozen = true
+                  await new Promise((resolve) => setTimeout(resolve, 400))
+                }
+                return result
+              }
+            },
+          })
+        }
+      },
+    })
+    const frozenDeps: Deps = { ...deps, pool }
+    const ctx = {
+      pool,
+      log: deps.log,
+      shared: h.config.shared,
+      config: h.config.execute,
+      endpoints: googleEndpoints(h.config.shared.testGoogleBaseUrl),
+    }
+    await runCall(ctx, frozenDeps, 'alice', call.id, 300)
+    expect(frozen).toBe(true)
+    expect(toolCalls()).toBe(0)
+    expect(h.fake.sentMail).toHaveLength(0)
+    expect((await read(call.id)).error).toBe('not_dispatched')
+  })
+
   test('an unclear answer of the tool server leaves the call unknown, and no run sends it again', async () => {
     h.fake.switches.toolCall = 'status_500'
     const { call } = await approved()

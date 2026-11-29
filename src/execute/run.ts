@@ -37,12 +37,15 @@ export async function runCall(
   const before = await getCall(deps, profile, callId)
   if (before === null || before.status !== 'approved') return
 
+  // This process's clock, to notice that the process was frozen. Times that
+  // decide anything are the database's; this one only makes a late run stop.
+  // Taken before the claim: the lease starts when the claim commits, and a
+  // process frozen between that commit and the next line must not get a
+  // fresh deadline.
+  const startedAt = Date.now()
   const claim = await claimCall(deps, profile, callId)
   if (claim.kind !== 'claimed') return
   const run = claim.run
-  // This process's clock, to notice that the process was frozen. Times that
-  // decide anything are the database's; this one only makes a late run stop.
-  const startedAt = Date.now()
   let dispatched = false
 
   const finish = async (outcome: Outcome): Promise<void> => {
