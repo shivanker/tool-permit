@@ -20,24 +20,32 @@ import { googleEndpoints } from './google.ts'
 import { finishConnect, startConnect } from './oauth.ts'
 import { runCall } from './run.ts'
 import { refreshTools } from './tools.ts'
-import { type CallToolRequest, callTool } from './upstream.ts'
 import { deleteTokens } from './vault.ts'
 
 export type { CallToolRequest } from './upstream.ts'
 
-/** The executor, plus callTool for the run and for tests. Other modules see only Executor. */
-export interface ExecutorWithCalls extends Executor {
-  callTool(request: CallToolRequest): ReturnType<typeof callTool>
-}
-
-export function createExecutor(deps: Deps, config: ExecuteConfig): ExecutorWithCalls {
-  const ctx: ExecuteContext = {
+/**
+ * The context the execute module runs in. Exported for the tests, which call
+ * callTool (src/execute/upstream.ts) with it directly; the server only uses
+ * createExecutor.
+ */
+export function createExecuteContext(deps: Deps, config: ExecuteConfig): ExecuteContext {
+  return {
     pool: deps.pool,
     log: deps.log,
     shared: deps.config,
     config,
     endpoints: googleEndpoints(deps.config.testGoogleBaseUrl),
   }
+}
+
+/**
+ * The executor that the other modules get: exactly the methods of Executor.
+ * callTool, which sends caller-supplied arguments behind a caller-supplied
+ * dispatch fence, is not on it; only the run reaches it, after the claim.
+ */
+export function createExecutor(deps: Deps, config: ExecuteConfig): Executor {
+  const ctx = createExecuteContext(deps, config)
   return {
     // Never throws for a failure of the tool server: the outcome is stored on the call.
     run: (profile, callId) => runCall(ctx, deps, profile, callId),
@@ -58,6 +66,5 @@ export function createExecutor(deps: Deps, config: ExecuteConfig): ExecutorWithC
       await deleteTokens(deps.pool, profile, connectionId)
       deps.log.info('execute.tokens_deleted', { profile, connection: connectionId })
     },
-    callTool: (request) => callTool(ctx, request),
   }
 }

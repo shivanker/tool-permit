@@ -5,7 +5,9 @@ import { randomBytes } from 'node:crypto'
 import { expect } from 'vitest'
 import type { Config } from '../../src/config.ts'
 import { createLogger } from '../../src/core/log.ts'
-import { createExecutor, type ExecutorWithCalls } from '../../src/execute/index.ts'
+import type { Executor, Outcome } from '../../src/core/types.ts'
+import { type CallToolRequest, createExecuteContext, createExecutor } from '../../src/execute/index.ts'
+import { callTool } from '../../src/execute/upstream.ts'
 import { syncProfiles } from '../../src/migrate.ts'
 import { type FakeGoogle, signIn, startFakeGoogle } from '../fake-google/server.ts'
 import { testConfig } from '../helpers/config.ts'
@@ -15,7 +17,9 @@ export interface Harness {
   db: TestDatabase
   fake: FakeGoogle
   config: Config
-  executor: ExecutorWithCalls
+  executor: Executor
+  /** callTool with the executor's context: the send itself, without a call row. Only tests reach it. */
+  callTool(request: CallToolRequest): Promise<Outcome>
   /** Every log line, as written. */
   log: string[]
   /** Values a test sent as arguments, which must never show up in the log. */
@@ -41,7 +45,9 @@ export async function startHarness(overrides: Record<string, string> = {}): Prom
   })
   await syncProfiles(db.pool, config.shared.profiles)
   const log: string[] = []
-  const executor = createExecutor({ config: config.shared, pool: db.pool, log: createLogger((line) => log.push(line)) }, config.execute)
+  const deps = { config: config.shared, pool: db.pool, log: createLogger((line) => log.push(line)) }
+  const executor = createExecutor(deps, config.execute)
+  const ctx = createExecuteContext(deps, config.execute)
   const sensitive: string[] = []
   let connections = 0
 
@@ -50,6 +56,7 @@ export async function startHarness(overrides: Record<string, string> = {}): Prom
     fake,
     config,
     executor,
+    callTool: (request) => callTool(ctx, request),
     log,
     sensitive,
     createConnection: async (profile = 'alice') => {

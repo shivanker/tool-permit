@@ -36,7 +36,7 @@ describe('redirects', () => {
     await h.connect(connectionId)
     h.fake.switches.toolCall = 'redirect'
     h.fake.switches.confirmationRounds = 0
-    const outcome = await h.executor.callTool({
+    const outcome = await h.callTool({
       profile: 'alice',
       connectionId,
       generation: 1,
@@ -155,7 +155,7 @@ describe('sealed secrets', () => {
     expect(await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', second)).toBeNull()
     h.fake.reset()
     const counter = h.counter()
-    const outcome = await h.executor.callTool({
+    const outcome = await h.callTool({
       profile: 'alice',
       connectionId: second,
       generation: row.generation,
@@ -174,7 +174,7 @@ describe('sealed secrets', () => {
     await h.executor.forget('alice', connectionId)
     expect(await secretRow(h, connectionId)).toBeNull()
     h.fake.reset()
-    const outcome = await h.executor.callTool({
+    const outcome = await h.callTool({
       profile: 'alice',
       connectionId,
       generation: 1,

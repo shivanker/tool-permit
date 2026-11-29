@@ -40,7 +40,7 @@ afterEach(() => {
 /** Calls send_message with fresh arguments; returns the outcome and how often beforeSend was asked. */
 async function call(overrides: Partial<CallToolRequest> = {}, answers?: boolean[]) {
   const counter = h.counter(answers)
-  const outcome = await h.executor.callTool({
+  const outcome = await h.callTool({
     profile: 'alice',
     connectionId,
     generation,
@@ -345,7 +345,7 @@ describe('a tool server that cannot be reached', () => {
         client.release()
       }
       const counter = down.counter()
-      const outcome = await down.executor.callTool({
+      const outcome = await down.callTool({
         profile: 'alice',
         connectionId: id,
         generation: 1,

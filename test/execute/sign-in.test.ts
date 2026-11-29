@@ -192,7 +192,7 @@ describe('a sign-in', () => {
 
     h.fake.switches.confirmationRounds = 0
     const { beforeSend } = h.counter()
-    const outcome = await h.executor.callTool({
+    const outcome = await h.callTool({
       profile: 'alice',
       connectionId,
       generation: rowBefore.generation,

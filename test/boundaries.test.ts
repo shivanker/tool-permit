@@ -8,6 +8,9 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import type { Deps } from '../src/core/types.ts'
+import { createExecutor } from '../src/execute/index.ts'
+import { testConfig } from './helpers/config.ts'
 
 const root = resolve(import.meta.dirname, '..')
 const src = join(root, 'src')
@@ -117,6 +120,14 @@ describe('the module boundary', () => {
     // The daily job clears sealed columns of finished calls and sweeps through
     // calls.ts; it sets no status itself.
     expect(text(join(src, 'core/prune.ts'))).not.toMatch(/\bstatus\s*=\s*'/)
+  })
+
+  it('the executor that the other modules get has exactly the five Executor methods, and no way to send a call directly', () => {
+    const config = testConfig('postgres://unused@127.0.0.1:1/unused')
+    const deps = { config: config.shared, pool: {} as Deps['pool'], log: {} as Deps['log'] }
+    const executor = createExecutor(deps, config.execute)
+    expect(Object.keys(executor).sort()).toEqual(['finishConnect', 'forget', 'refreshTools', 'run', 'startConnect'])
+    expect(Object.getPrototypeOf(executor)).toBe(Object.prototype)
   })
 
   it('submit gets only the run method of the executor', () => {

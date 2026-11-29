@@ -30,7 +30,7 @@ async function connected() {
 }
 
 const send = (connectionId: string, generation: number, beforeSend: () => Promise<boolean>) =>
-  h.executor.callTool({ profile: 'alice', connectionId, generation, tool: 'send_message', arguments: h.mailArgs(), beforeSend })
+  h.callTool({ profile: 'alice', connectionId, generation, tool: 'send_message', arguments: h.mailArgs(), beforeSend })
 
 describe('refresh', () => {
   test('an expired access token is refreshed and the call goes through once', async () => {
