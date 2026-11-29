@@ -35,6 +35,79 @@ async function connected() {
 const send = (connectionId: string, generation: number, beforeSend: () => Promise<boolean>) =>
   h.callTool({ profile: 'alice', connectionId, generation, tool: 'send_message', arguments: h.mailArgs(), beforeSend })
 
+const refreshRequests = () =>
+  h.fake.requests.filter((request) => (request.body as { grant_type?: string } | null)?.grant_type === 'refresh_token')
+
+/**
+ * Two calls whose access token expired, both refreshing with the same
+ * refresh token. Google answers the first refresh to arrive first; that
+ * call finishes (and saves) before the second refresh is answered.
+ */
+async function twoCallsRefreshing(connectionId: string, generation: number) {
+  h.fake.expireAccessTokens()
+  const release = h.fake.holdRefresh()
+  const first = send(connectionId, generation, h.counter().beforeSend)
+  const second = send(connectionId, generation, h.counter().beforeSend)
+  await waitFor(() => refreshRequests().length === 2)
+  release(1)
+  const settled = await Promise.race([first.then(() => 'first'), second.then(() => 'second')])
+  release()
+  return { outcomes: await Promise.all([first, second]), firstDone: settled }
+}
+
+describe('two calls that refresh at once', () => {
+  test('Google rotates the refresh token: the refused call reads the newer tokens, both go through, the connection stays connected', async () => {
+    const { connectionId, generation } = await connected()
+    const before = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
+    h.fake.switches.rotateRefreshTokens = true
+    const { outcomes } = await twoCallsRefreshing(connectionId, generation)
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual(['succeeded', 'succeeded'])
+    expect(h.fake.sentMail).toHaveLength(2)
+    expect((await connectionRow(h, connectionId)).status).toBe('connected')
+    // Each saved refresh is a new revision, and the stored refresh token is the newest.
+    const after = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
+    expect(after!.revision).toBe(before!.revision + 2)
+    expect(after!.value.tokens.refresh_token).not.toBe(before!.value.tokens.refresh_token)
+    // And the stored credentials work: the next call refreshes with them.
+    h.fake.requests.length = 0
+    h.fake.expireAccessTokens()
+    expect((await send(connectionId, generation, h.counter().beforeSend)).kind).toBe('succeeded')
+  })
+
+  test('without rotation: both go through, and the later refresh is not stored over the earlier one', async () => {
+    const { connectionId, generation } = await connected()
+    const before = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
+    const { outcomes } = await twoCallsRefreshing(connectionId, generation)
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual(['succeeded', 'succeeded'])
+    expect(h.fake.sentMail).toHaveLength(2)
+    const after = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
+    expect(after!.revision).toBe(before!.revision + 1)
+    expect((await connectionRow(h, connectionId)).status).toBe('connected')
+  })
+
+  test('a refused refresh with no newer tokens stored still marks the connection needs_reauth', async () => {
+    const { connectionId, generation } = await connected()
+    h.fake.switches.rotateRefreshTokens = true
+    h.fake.expireAccessTokens()
+    // The stored refresh token is used once outside tool-permit, so Google revokes it.
+    const stored = await readTokens(h.db.pool, h.config.execute.vaultKey, 'alice', connectionId)
+    const outside = await fetch(`${h.fake.baseUrl}/token`, {
+      method: 'POST',
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: stored!.value.tokens.refresh_token!,
+        client_id: h.fake.clientId,
+        client_secret: h.fake.clientSecret,
+      }),
+    })
+    expect(outside.status).toBe(200)
+    await outside.text()
+    const outcome = await send(connectionId, generation, h.counter().beforeSend)
+    expect(outcome).toEqual({ kind: 'failed', error: 'needs_reauth', needsReauth: true })
+    expect((await connectionRow(h, connectionId)).status).toBe('needs_reauth')
+  })
+})
+
 describe('refresh', () => {
   test('an expired access token is refreshed and the call goes through once', async () => {
     const { connectionId, generation, tokens } = await connected()

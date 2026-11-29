@@ -130,6 +130,11 @@ export interface FakeGoogleSwitches {
    * an OAuth error. `not_json`: a 200 that is not JSON.
    */
   refresh: 'normal' | 'invalid_grant' | 'status_421' | 'malformed_error' | 'not_json'
+  /**
+   * Each refresh answers a new refresh token and revokes the one it used, as
+   * Google may do. A second refresh with the old token gets invalid_grant.
+   */
+  rotateRefreshTokens: boolean
   /** What the token endpoint does with an authorization code. */
   codeExchange: 'normal' | 'no_refresh_token' | 'no_id_token' | 'redirect'
   /** How the id_token is made. */
@@ -165,8 +170,13 @@ export interface FakeGoogle {
   accountOfToken(accessToken: string): FakeAccount | null
   /** Treats every access token issued so far as expired: the next call with one gets 401. */
   expireAccessTokens(): void
-  /** Holds refresh answers until the returned function is called. */
-  holdRefresh(): () => void
+  /**
+   * Holds refresh answers until the returned function is called. With a
+   * count, it lets that many of the held answers go, in the order their
+   * requests arrived, and keeps holding the rest; without, it lets all go and
+   * stops holding.
+   */
+  holdRefresh(): (count?: number) => void
   /** Puts the switches back and forgets the records. Tokens stay valid. */
   reset(): void
   stop(): Promise<void>
@@ -182,6 +192,7 @@ function defaultSwitches(accounts: FakeAccount[]): FakeGoogleSwitches {
     rejectAllTokens: false,
     sse: false,
     refresh: 'normal',
+    rotateRefreshTokens: false,
     codeExchange: 'normal',
     idToken: 'normal',
     redirectTo: 'http://127.0.0.1:9',
@@ -245,7 +256,9 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
   const refreshTokens = new Map<string, { account: FakeAccount; clientId: string; scope: string }>()
   const challenges = new Map<string, Challenge>()
   const issued: string[] = []
-  let releaseRefresh: Promise<void> | null = null
+  // While refreshes are held: the waiting answers, in arrival order.
+  let refreshHeld = false
+  const heldRefreshes: (() => void)[] = []
 
   const fake: FakeGoogle = {
     baseUrl: '',
@@ -268,13 +281,10 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       for (const token of accessTokens.values()) token.expired = true
     },
     holdRefresh: () => {
-      let release!: () => void
-      releaseRefresh = new Promise((resolve) => {
-        release = resolve
-      })
-      return () => {
-        releaseRefresh = null
-        release()
+      refreshHeld = true
+      return (count?: number) => {
+        if (count === undefined) refreshHeld = false
+        for (const release of heldRefreshes.splice(0, count ?? heldRefreshes.length)) release()
       }
     },
     reset: () => {
@@ -489,7 +499,7 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     }
 
     if (form.grant_type === 'refresh_token') {
-      if (releaseRefresh) await releaseRefresh
+      if (refreshHeld) await new Promise<void>((resolve) => heldRefreshes.push(resolve))
       if (fake.switches.refresh === 'status_421') {
         fake.switches.refresh = 'normal'
         return send(res, 421, { error: 'misdirected_request' })
@@ -502,6 +512,12 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       }
       const access = issue('ya29.a0')
       accessTokens.set(access, { account: refresh.account, clientId, expired: false })
+      if (fake.switches.rotateRefreshTokens) {
+        const next = issue('1//0g')
+        refreshTokens.delete(form.refresh_token ?? '')
+        refreshTokens.set(next, refresh)
+        return send(res, 200, { access_token: access, refresh_token: next, expires_in: 3599, scope: refresh.scope, token_type: 'Bearer' })
+      }
       // Google answers a refresh without a new refresh token.
       return send(res, 200, { access_token: access, expires_in: 3599, scope: refresh.scope, token_type: 'Bearer' })
     }

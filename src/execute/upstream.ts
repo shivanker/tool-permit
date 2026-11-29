@@ -18,7 +18,7 @@ import { connectClient, type ExecuteContext, loadConnection } from './context.ts
 import { type Attempt, createGuardedFetch, NotSentError } from './fetch.ts'
 import { createRunProvider } from './oauth.ts'
 import { ALLOW_ONCE, answerTo, CONFIRMATION_KEY, classifyError, classifyResult } from './outcome.ts'
-import { readTokens, tokensCurrent, updateTokens } from './vault.ts'
+import { lockTokenRevision, readTokens, tokensCurrent, updateTokens } from './vault.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
@@ -84,15 +84,34 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
   if (stored === null) return failed('no_token')
   if (stored.generation !== generation) return failed('generation_changed')
 
-  // A refresh is saved under the same generation only (see vault.ts). If the
-  // vault refuses it (the owner forgot the connection or signed in again
-  // meanwhile), the refreshed token is not used: this throws inside the SDK's
-  // refresh, before the second request, so nothing more is sent.
-  const { provider, state } = createRunProvider(ctx, stored.value, async (value) => {
-    const saved = await updateTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId, generation, value)
-    ctx.log.info('execute.token_refreshed', { profile, connection: connectionId, saved })
-    if (!saved) throw new NotSentError('token_not_saved')
-  })
+  // The revision of the stored tokens that this run holds (see vault.ts).
+  let revision = stored.revision
+  const { provider, state } = createRunProvider(
+    ctx,
+    stored.value,
+    // A refresh is saved under the same generation and over the revision we
+    // hold only. If the vault refuses it because the owner forgot the
+    // connection or signed in again meanwhile, the refreshed token is not
+    // used: this throws inside the SDK's refresh, before the second request,
+    // so nothing more is sent.
+    async (value) => {
+      const saved = await updateTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId, generation, revision, value)
+      ctx.log.info('execute.token_refreshed', { profile, connection: connectionId, saved: saved.kind })
+      if (saved.kind === 'saved') revision = saved.revision
+      if (saved.kind === 'gone') throw new NotSentError('token_not_saved')
+      // `stale`: another call saved a refresh of the same tokens first, and
+      // its tokens stay stored. Ours came from Google just now for the same
+      // connection and generation, so this call uses them; they are not stored.
+    },
+    // Google refused our refresh token: newer tokens of the same generation, if another call saved some.
+    async () => {
+      const current = await readTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId)
+      if (current === null || current.generation !== generation || current.revision <= revision) return null
+      revision = current.revision
+      ctx.log.info('execute.token_reloaded', { profile, connection: connectionId })
+      return current.value
+    },
+  )
   const attempts: Attempt[] = []
   const guard = createGuardedFetch({
     connectionUrl: connection.url,
@@ -159,23 +178,40 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
 
   if (state.refreshRefused && !state.clientRefused) {
     // The outcome stands even if this fails; the next call finds no usable token again.
-    await markNeedsReauth(ctx, profile, connectionId, generation).catch((error: unknown) => {
+    await markNeedsReauth(ctx, profile, connectionId, generation, revision).catch((error: unknown) => {
       ctx.log.error('execute.needs_reauth_not_saved', { profile, connection: connectionId, error: errorName(error) })
     })
   }
   return outcome
 }
 
-/** Google refused the refresh token: the connection needs a new sign-in. Only for the same generation. */
-async function markNeedsReauth(ctx: ExecuteContext, profile: string, connectionId: string, generation: number): Promise<void> {
+/**
+ * Google refused the refresh token: the connection needs a new sign-in. Only
+ * if the connection still has the generation and the stored tokens are still
+ * the revision this run held: tokens that another call saved meanwhile may
+ * well work.
+ */
+async function markNeedsReauth(
+  ctx: ExecuteContext,
+  profile: string,
+  connectionId: string,
+  generation: number,
+  revision: number,
+): Promise<void> {
   const changed = await tx(ctx.pool, async (client) => {
-    const result = await client.query(
-      `UPDATE connections SET status = 'needs_reauth'
-        WHERE id = $1 AND profile = $2 AND generation = $3 AND status = 'connected'`,
+    // The profile's lock first, as src/core/policy.ts asks. A bump without a
+    // change below is harmless: only the lock matters to the claim.
+    await bumpPolicyVersion(client, profile)
+    // The connection locked like a sign-in and a saved refresh lock it, so none of them overlap.
+    const locked = await client.query(
+      `SELECT 1 FROM connections WHERE id = $1 AND profile = $2 AND generation = $3 AND status = 'connected' FOR UPDATE`,
       [connectionId, profile, generation],
     )
-    if (result.rowCount === 1) await bumpPolicyVersion(client, profile)
-    return result.rowCount === 1
+    if (locked.rowCount !== 1) return false
+    const stored = await lockTokenRevision(client, profile, connectionId)
+    if (stored === null || stored.generation !== generation || stored.revision !== revision) return false
+    await client.query(`UPDATE connections SET status = 'needs_reauth' WHERE id = $1 AND profile = $2`, [connectionId, profile])
+    return true
   })
   if (changed) ctx.log.warn('execute.needs_reauth', { profile, connection: connectionId, generation })
 }

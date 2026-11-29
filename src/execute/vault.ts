@@ -10,10 +10,14 @@
 // the tokens under the new number. A refresh writes only under the generation
 // its tokens were read with, so a refresh that finishes after a new sign-in
 // cannot overwrite the new tokens. See docs/design.md, "Connecting Google".
+//
+// Revisions: every write of the tokens adds one to `secrets.revision`. A
+// refresh is saved only over the revision its run read, so of two calls that
+// refresh at once, the first save stands.
 
 import type { OAuthDiscoveryState, OAuthTokens } from '@modelcontextprotocol/client'
 import { associatedData, open, seal } from '../core/seal.ts'
-import type { Client, Queryable } from '../db.ts'
+import { type Client, type Pool, type Queryable, tx } from '../db.ts'
 
 const KIND = 'oauth_tokens'
 
@@ -38,9 +42,9 @@ export async function readTokens(
   vaultKey: Buffer,
   profile: string,
   connectionId: string,
-): Promise<{ generation: number; value: StoredTokens } | null> {
-  const result = await db.query<{ generation: number; sealed: Buffer }>(
-    'SELECT generation, sealed FROM secrets WHERE connection_id = $1 AND profile = $2 AND kind = $3',
+): Promise<{ generation: number; revision: number; value: StoredTokens } | null> {
+  const result = await db.query<{ generation: number; revision: number; sealed: Buffer }>(
+    'SELECT generation, revision, sealed FROM secrets WHERE connection_id = $1 AND profile = $2 AND kind = $3',
     [connectionId, profile, KIND],
   )
   const row = result.rows[0]
@@ -54,7 +58,7 @@ export async function readTokens(
     return null
   }
   if (typeof value?.tokens?.access_token !== 'string') return null
-  return { generation: row.generation, value }
+  return { generation: row.generation, revision: row.revision, value }
 }
 
 /**
@@ -74,33 +78,77 @@ export async function publishTokens(
     `INSERT INTO secrets (connection_id, profile, kind, generation, sealed)
      VALUES ($1, $2, $3, $4, $5)
      ON CONFLICT (connection_id, kind) DO UPDATE
-       SET generation = EXCLUDED.generation, sealed = EXCLUDED.sealed, updated_at = clock_timestamp()
+       SET generation = EXCLUDED.generation, sealed = EXCLUDED.sealed, revision = secrets.revision + 1,
+           updated_at = clock_timestamp()
        WHERE secrets.profile = EXCLUDED.profile AND secrets.generation < EXCLUDED.generation`,
     [connectionId, profile, KIND, generation, sealTokens(vaultKey, profile, connectionId, generation, value)],
   )
   if (result.rowCount !== 1) throw new Error('the tokens of a newer sign-in are already stored')
 }
 
+/** What became of a refresh that was to be saved. */
+export type SaveResult =
+  /** Saved; the stored tokens are now this revision. */
+  | { kind: 'saved'; revision: number }
+  /** Not saved: another run saved a refresh of the same generation first. Its tokens stay. */
+  | { kind: 'stale' }
+  /** Not saved: the connection was forgotten, signed in again or is no longer connected. */
+  | { kind: 'gone' }
+
 /**
- * Writes refreshed tokens, but only if both the stored tokens and the
- * connection still have `generation`. Returns false if a new sign-in came in
- * between: then nothing is written.
+ * Writes refreshed tokens, but only if the connection still has `generation`
+ * and is connected, and the stored tokens are still `revision`. The
+ * connection's row is locked (FOR SHARE), so a sign-in or a needs_reauth,
+ * which lock it FOR UPDATE, come strictly before or after.
  */
 export async function updateTokens(
-  db: Queryable,
+  pool: Pool,
   vaultKey: Buffer,
   profile: string,
   connectionId: string,
   generation: number,
+  revision: number,
   value: StoredTokens,
-): Promise<boolean> {
-  const result = await db.query(
-    `UPDATE secrets SET sealed = $5, updated_at = clock_timestamp()
-     WHERE connection_id = $1 AND profile = $2 AND kind = $3 AND generation = $4
-       AND EXISTS (SELECT 1 FROM connections c WHERE c.id = $1 AND c.profile = $2 AND c.generation = $4)`,
-    [connectionId, profile, KIND, generation, sealTokens(vaultKey, profile, connectionId, generation, value)],
+): Promise<SaveResult> {
+  const sealed = sealTokens(vaultKey, profile, connectionId, generation, value)
+  return tx(pool, async (client): Promise<SaveResult> => {
+    const connection = await client.query<{ generation: number; status: string }>(
+      'SELECT generation, status FROM connections WHERE id = $1 AND profile = $2 FOR SHARE',
+      [connectionId, profile],
+    )
+    const row = connection.rows[0]
+    if (row === undefined || row.generation !== generation || row.status !== 'connected') return { kind: 'gone' }
+    const updated = await client.query<{ revision: number }>(
+      `UPDATE secrets SET sealed = $6, revision = revision + 1, updated_at = clock_timestamp()
+        WHERE connection_id = $1 AND profile = $2 AND kind = $3 AND generation = $4 AND revision = $5
+        RETURNING revision`,
+      [connectionId, profile, KIND, generation, revision, sealed],
+    )
+    const saved = updated.rows[0]
+    if (saved !== undefined) return { kind: 'saved', revision: saved.revision }
+    const current = await client.query<{ generation: number }>(
+      'SELECT generation FROM secrets WHERE connection_id = $1 AND profile = $2 AND kind = $3',
+      [connectionId, profile, KIND],
+    )
+    return current.rows[0]?.generation === generation ? { kind: 'stale' } : { kind: 'gone' }
+  })
+}
+
+/**
+ * The generation and revision of the stored tokens, with their row locked
+ * until the transaction ends. For a decision that must hold only while the
+ * tokens are unchanged (marking the connection needs_reauth).
+ */
+export async function lockTokenRevision(
+  client: Client,
+  profile: string,
+  connectionId: string,
+): Promise<{ generation: number; revision: number } | null> {
+  const result = await client.query<{ generation: number; revision: number }>(
+    'SELECT generation, revision FROM secrets WHERE connection_id = $1 AND profile = $2 AND kind = $3 FOR UPDATE',
+    [connectionId, profile, KIND],
   )
-  return result.rowCount === 1
+  return result.rows[0] ?? null
 }
 
 /**

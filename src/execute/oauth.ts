@@ -58,6 +58,13 @@ interface ProviderState {
   clientRefused: boolean
   /** In `run` mode: saves refreshed tokens. */
   persist?: (value: StoredTokens) => Promise<void>
+  /**
+   * In `run` mode: the stored tokens, if another run has saved newer ones of
+   * the same generation since this run read them; else null.
+   */
+  reload?: () => Promise<StoredTokens | null>
+  /** reload is tried once per run. */
+  reloaded?: boolean
 }
 
 function createProvider(ctx: ExecuteContext, state: ProviderState): OAuthClientProvider {
@@ -113,12 +120,25 @@ function createProvider(ctx: ExecuteContext, state: ProviderState): OAuthClientP
     },
     // Google documents no resource indicators (RFC 8707), so none is sent.
     validateResourceURL: async () => undefined,
-    invalidateCredentials: (scope) => {
-      if (scope === 'tokens' || scope === 'all') {
-        state.refreshRefused = true
-        state.tokens = undefined
-      }
+    // The SDK calls this when the token endpoint refused (invalid_grant for
+    // the tokens; invalid_client for the client, then the tokens), and then
+    // tries once more with what tokens() gives.
+    invalidateCredentials: async (scope) => {
       if (scope === 'client' || scope === 'all') state.clientRefused = true
+      if (scope !== 'tokens' && scope !== 'all') return
+      // Google refused our refresh token. If another run refreshed at the same
+      // time and saved newer tokens (Google may rotate the refresh token, and
+      // then refuses the old one), use those instead of giving up.
+      if (state.mode === 'run' && !state.clientRefused && !state.reloaded && state.reload !== undefined) {
+        state.reloaded = true
+        const newer = await state.reload()
+        if (newer !== null) {
+          state.tokens = newer.tokens
+          return
+        }
+      }
+      state.refreshRefused = true
+      state.tokens = undefined
     },
     redirectToAuthorization: (url) => {
       if (state.mode !== 'start') throw new ReauthRequiredError()
@@ -140,6 +160,7 @@ export function createRunProvider(
   ctx: ExecuteContext,
   stored: StoredTokens,
   persist: (value: StoredTokens) => Promise<void>,
+  reload: () => Promise<StoredTokens | null>,
 ): { provider: OAuthClientProvider; state: ProviderState } {
   const state: ProviderState = {
     mode: 'run',
@@ -147,6 +168,7 @@ export function createRunProvider(
     refreshRefused: false,
     clientRefused: false,
     persist,
+    reload,
   }
   if (stored.discovery !== null) state.discovery = stored.discovery
   return { provider: createProvider(ctx, state), state }
