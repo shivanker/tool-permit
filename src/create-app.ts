@@ -16,6 +16,8 @@ export interface AppOptions {
   config: Config
   pool: Pool
   log: Logger
+  /** See Deps.background. The Vercel entry passes `waitUntil`. */
+  background?: (work: Promise<unknown>) => void
   /** Tests may pass their own executor or login, to test one module alone. */
   executor?: Executor
   auth?: Auth
@@ -23,7 +25,7 @@ export interface AppOptions {
 
 export function createApp(options: AppOptions): Hono {
   const { config, pool, log } = options
-  const deps: Deps = { config: config.shared, pool, log }
+  const deps: Deps = { config: config.shared, pool, log, background: options.background }
   // The vault key and the Google client secret go to the executor and nowhere else.
   const executor = options.executor ?? createExecutor(deps, config.execute)
   const auth = options.auth ?? createAuth(deps)

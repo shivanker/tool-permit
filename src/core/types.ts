@@ -33,6 +33,13 @@ export interface Deps {
   config: SharedConfig
   pool: Pool
   log: Logger
+  /**
+   * Tells the host that `work` must be allowed to finish although the answer
+   * to the request has gone out. On Vercel this is `waitUntil`: without it an
+   * instance can be frozen as soon as it has answered. On a plain Node server
+   * nothing needs doing, so it is optional.
+   */
+  background?: (work: Promise<unknown>) => void
 }
 
 /**

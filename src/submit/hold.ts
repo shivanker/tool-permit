@@ -11,7 +11,7 @@
 // this one request open). It is never compared with a time in the database;
 // `waiting_until` is set from the database's own clock.
 
-import { type Call, getAgentCall, setWaitingUntil } from '../core/calls.ts'
+import { type Call, getAgentCall, pollAgentCall, setWaitingUntil } from '../core/calls.ts'
 import { errorName } from '../core/log.ts'
 import { type Deps, type Runner, isFinal } from '../core/types.ts'
 import type { Agent } from './auth.ts'
@@ -53,6 +53,8 @@ export async function runWithinHold(
     // run() stores tool-server failures on the call itself; this is a bug or a database error.
     deps.log.error('run_failed', { agent: agent.name, profile: agent.profile, call: callId, error: errorName(error) })
   })
+  // The run may outlive this request; the host must let it finish.
+  deps.background?.(run)
   await Promise.race([run, sleep(deadline - Date.now(), signal)])
 }
 
@@ -110,7 +112,8 @@ export async function holdCall(
         end = 'client_gone'
         break
       }
-      call = await getAgentCall(deps, agent.profile, agent.id, callId)
+      // One statement per poll (the first read above did the full sweep).
+      call = await pollAgentCall(deps, agent.profile, agent.id, callId)
       polls += 1
     }
   } finally {
