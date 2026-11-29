@@ -9,6 +9,7 @@
 //   oauth.ts     the sign-in (startConnect, finishConnect) and the token store for the SDK
 //   tools.ts     refreshTools: the tool list and its hashes
 //   upstream.ts  callTool: one call to the tool server
+//   run.ts       a call's run: claim, check the tool, callTool, finish
 //   outcome.ts   failed, unknown, succeeded or needs_confirmation
 
 import type { ExecuteConfig } from '../config.ts'
@@ -17,6 +18,7 @@ import type { Deps, Executor } from '../core/types.ts'
 import type { ExecuteContext } from './context.ts'
 import { googleEndpoints } from './google.ts'
 import { finishConnect, startConnect } from './oauth.ts'
+import { runCall } from './run.ts'
 import { refreshTools } from './tools.ts'
 import { type CallToolRequest, callTool } from './upstream.ts'
 import { deleteTokens } from './vault.ts'
@@ -37,23 +39,8 @@ export function createExecutor(deps: Deps, config: ExecuteConfig): ExecutorWithC
     endpoints: googleEndpoints(deps.config.testGoogleBaseUrl),
   }
   return {
-    // STUB, to be joined with src/core/calls.ts (written in another piece of work):
-    //
-    //   const claim = await claimCall(pool, profile, callId)     // approved -> running; returns the
-    //   if (!claim) return                                      //   call, its arguments, the
-    //   await refreshTools(ctx, profile, claim.connectionId)    //   generation and the run token
-    //   ... the rechecks of the claim, against the fresh hashes ...
-    //   const outcome = await callTool(ctx, {
-    //     profile, connectionId: claim.connectionId, generation: claim.generation,
-    //     tool: claim.tool, arguments: claim.arguments, confirmation: claim.confirmation,
-    //     beforeSend: () => markDispatched(pool, profile, callId, claim.runToken),
-    //   })
-    //   await finishCall(pool, profile, callId, claim.runToken, outcome)
-    //
-    // Until then it runs nothing, so an approved call stays `approved`.
-    run: async (profile, callId) => {
-      deps.log.warn('execute.run_not_joined', { profile, call: callId })
-    },
+    // Never throws for a failure of the tool server: the outcome is stored on the call.
+    run: (profile, callId) => runCall(ctx, deps, profile, callId),
     startConnect: (profile, connectionId, sessionId) => startConnect(ctx, profile, connectionId, sessionId),
     finishConnect: async (profile, sessionId, query) => {
       const result = await finishConnect(ctx, profile, sessionId, query)

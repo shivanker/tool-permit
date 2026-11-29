@@ -1,0 +1,107 @@
+// Running a call: the join of the call store (src/core/calls.ts) and callTool.
+//
+//   claim -> fetch the tool list -> check the tool's definition again
+//         -> callTool, with the dispatch mark before each request -> finish
+//
+// The order matters. The claim moves the call to `running` once, with a
+// lease, so two runs of one call cannot both go on. Everything between the
+// claim and the first request can still end the call as `failed`, because
+// nothing was sent. After a dispatch mark, an outcome we cannot explain is
+// `unknown`. See docs/design.md, "The call state machine".
+
+import { claimCall, finishCall, getCall, markDispatched } from '../core/calls.ts'
+import { cachedToolHash } from '../core/hash.ts'
+import { errorName } from '../core/log.ts'
+import type { Deps, Outcome } from '../core/types.ts'
+import { type ExecuteContext, loadConnection } from './context.ts'
+import { refreshTools } from './tools.ts'
+import { callTool } from './upstream.ts'
+
+/**
+ * How long a run may take from the claim to its last request. It is inside
+ * the lease of the claim (120 s), so a run that is still going has not lost
+ * its call.
+ */
+export const RUN_DEADLINE_MS = 90_000
+
+export async function runCall(
+  ctx: ExecuteContext,
+  deps: Deps,
+  profile: string,
+  callId: string,
+  /** Tests pass a short deadline to stand for a process that was frozen. */
+  deadlineMs: number = RUN_DEADLINE_MS,
+): Promise<void> {
+  // The call as it is, for its tool hash. The claim below is what decides
+  // whether this run may go on; this read decides nothing.
+  const before = await getCall(deps, profile, callId)
+  if (before === null || before.status !== 'approved') return
+
+  const claim = await claimCall(deps, profile, callId)
+  if (claim.kind !== 'claimed') return
+  const run = claim.run
+  // This process's clock, to notice that the process was frozen. Times that
+  // decide anything are the database's; this one only makes a late run stop.
+  const startedAt = Date.now()
+  let dispatched = false
+
+  const finish = async (outcome: Outcome): Promise<void> => {
+    const finished = await finishCall(deps, profile, callId, run.runToken, outcome)
+    if (finished.ok) {
+      deps.log.info('call_finished', { profile, call: callId, status: finished.status })
+    } else {
+      // The lease passed, or the call is no longer ours. The sweep gives it
+      // its final state: `failed` if nothing was dispatched, else `unknown`.
+      deps.log.warn('call_finish_refused', { profile, call: callId, outcome: outcome.kind })
+    }
+  }
+
+  try {
+    // What does the tool server say the tool is, now? A definition that
+    // changed since the owner saw the card ends the call before anything is sent.
+    try {
+      await refreshTools(ctx, profile, run.connectionId)
+    } catch (error) {
+      deps.log.warn('tool_list_unavailable', { profile, call: callId, error: errorName(error) })
+      await finish({ kind: 'failed', error: 'tool_list_unavailable' })
+      return
+    }
+    const connection = await loadConnection(ctx.pool, profile, run.connectionId)
+    const current = connection === null ? null : cachedToolHash(connection.tools, run.tool)
+    if (current === null || !current.equals(before.toolHash)) {
+      await finish({ kind: 'failed', error: 'recheck:tool_hash' })
+      return
+    }
+
+    const outcome = await callTool(ctx, {
+      profile,
+      connectionId: run.connectionId,
+      generation: run.generation,
+      tool: run.tool,
+      arguments: run.arguments,
+      ...(run.confirmation === null
+        ? {}
+        : { confirmation: { key: run.confirmation.form.key, requestState: run.confirmation.form.requestState } }),
+      beforeSend: async () => {
+        // The dispatch mark: the database says whether this run still holds the call.
+        if (!(await markDispatched(deps, profile, callId, run.runToken))) return false
+        dispatched = true
+        // The mark is committed. If this process was frozen until now, the
+        // lease may have passed and the owner may already see `unknown`:
+        // send nothing. A freeze in the instant between this check and the
+        // request cannot be ruled out here; `unknown` therefore means "it
+        // may have been sent, or may still be".
+        return Date.now() - startedAt < deadlineMs
+      },
+    })
+    await finish(outcome)
+  } catch (error) {
+    // Something of ours broke. If no dispatch mark was set, nothing was sent.
+    deps.log.error('run_crashed', { profile, call: callId, error: errorName(error), dispatched })
+    await finish(dispatched ? { kind: 'unknown', error: 'unexpected' } : { kind: 'failed', error: 'runner_error' }).catch(
+      (finishError: unknown) => {
+        deps.log.error('call_finish_failed', { profile, call: callId, error: errorName(finishError) })
+      },
+    )
+  }
+}
