@@ -1,143 +1,175 @@
-import { useCallback, useEffect, useState } from 'react'
-import { api, ApiError, followChanges, type ToolRequest } from './api'
-import { GatewayConfigBanner } from './GatewayConfig'
-import { useGatewayConfigProblems } from './gatewayConfig'
-import { History } from './History'
-import { Login } from './Login'
-import { NotificationsBanner, NotificationsSettings } from './Notifications'
-import { SignInAnotherDevice } from './SignInAnotherDevice'
-import { usePush } from './push'
-import { RequestCard } from './RequestCard'
-import { RequestPage } from './RequestPage'
-import { linkTo, navigate, parseRoute, usePath } from './router'
+// The shell: decides between the setup page, the sign-in page and the
+// signed-in app, and draws the navigation.
 
-type Session = 'checking' | 'signed-out' | 'signed-in'
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
+import { Agents } from './Agents'
+import { ApiError, api, type CallSummary, type Me } from './api'
+import { History, Queue } from './CallList'
+import { CallView } from './CallView'
+import { Connections } from './Connections'
+import { Login } from './Login'
+import { NotificationsBanner } from './Notifications'
+import { OAuthCallback } from './OAuthCallback'
+import { usePush } from './push'
+import { linkTo, navigate, parseRoute, type Route, usePath } from './router'
+import { type Session, SessionContext, useFailure, useNow, usePolling, useSession } from './session'
+import { Settings } from './Settings'
+import { Setup } from './Setup'
+
+type State = { kind: 'checking' } | { kind: 'signed-out' } | { kind: 'signed-in'; me: Me } | { kind: 'offline' }
 
 export default function App() {
-  const [session, setSession] = useState<Session>('checking')
-  useEffect(() => {
-    api
-      .session()
-      .then(() => setSession('signed-in'))
-      .catch(() => setSession('signed-out'))
-  }, [])
-  const signedOut = useCallback(() => setSession('signed-out'), [])
+  const route = parseRoute(usePath())
+  const [state, setState] = useState<State>({ kind: 'checking' })
 
-  if (session === 'checking') {
+  const loadMe = useCallback(() => {
+    api
+      .me()
+      .then((me) => setState({ kind: 'signed-in', me }))
+      .catch((e: unknown) =>
+        // Only a 401 means signed out. Anything else (the server is down) must
+        // not look like a sign-out, or the owner would try to sign in again.
+        setState(e instanceof ApiError && e.status === 401 ? { kind: 'signed-out' } : { kind: 'offline' }),
+      )
+  }, [])
+
+  // The setup page works without a session, so it does not wait for /api/me.
+  const onSetup = route.page === 'setup'
+  useEffect(() => {
+    if (!onSetup) loadMe()
+  }, [loadMe, onSetup])
+
+  const signedOut = useCallback(() => setState({ kind: 'signed-out' }), [])
+
+  if (onSetup) {
     return (
-      <main>
-        <p className="note">Loading…</p>
-      </main>
+      // Leaving /setup runs the effect above, which loads /api/me.
+      <Setup onSignedIn={() => navigate('/', { replace: true })} />
     )
   }
-  if (session === 'signed-out') {
-    return <Login onSignedIn={() => setSession('signed-in')} />
+  switch (state.kind) {
+    case 'checking':
+      return (
+        <main>
+          <p className="note">Loading…</p>
+        </main>
+      )
+    case 'offline':
+      return (
+        <main>
+          <p className="offline">Cannot reach tool-permit.</p>
+          <button className="btn" type="button" onClick={loadMe}>
+            Try again
+          </button>
+        </main>
+      )
+    case 'signed-out':
+      return (
+        <Login
+          onSignedIn={() => {
+            if (route.page === 'login') navigate('/', { replace: true })
+            loadMe()
+          }}
+        />
+      )
+    case 'signed-in':
+      return <SignedIn me={state.me} route={route} reloadMe={loadMe} signedOut={signedOut} />
   }
-  return <SignedIn onSignedOut={signedOut} />
 }
 
-/** The current time, updated often enough for "3 min ago" labels. */
-function useNow(): number {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 15_000)
-    return () => window.clearInterval(timer)
-  }, [])
-  return now
+const OPEN_REFRESH_MS = 5_000
+
+function SignedIn({
+  me,
+  route,
+  reloadMe,
+  signedOut,
+}: {
+  me: Me
+  route: Route
+  reloadMe: () => void
+  signedOut: () => void
+}) {
+  const session = useMemo<Session>(() => ({ me, reloadMe, signedOut }), [me, reloadMe, signedOut])
+  return (
+    <SessionContext.Provider value={session}>
+      <Shell route={route} />
+    </SessionContext.Provider>
+  )
 }
 
-function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
-  const route = parseRoute(usePath())
+function Shell({ route }: { route: Route }) {
+  const { me } = useSession()
+  const failure = useFailure()
   const now = useNow()
-  const push = usePush()
-  const gatewayConfigProblems = useGatewayConfigProblems()
-  const [pending, setPending] = useState<ToolRequest[]>([])
-  const [recent, setRecent] = useState<ToolRequest[]>([])
+  const push = usePush(me.vapidPublicKey)
+  const [open, setOpen] = useState<CallSummary[]>([])
   const [loaded, setLoaded] = useState(false)
   const [offline, setOffline] = useState(false)
-  // Changes on each reload, so the request page loads again too.
-  const [version, setVersion] = useState(0)
 
-  const load = useCallback(() => {
-    setVersion((v) => v + 1)
-    Promise.all([api.pending(), api.recent()])
-      .then(([pending, recent]) => {
-        setPending(pending)
-        setRecent(recent)
+  // The open calls feed the queue and the count in the tab, on every page.
+  const loadOpen = useCallback(() => {
+    api
+      .openCalls()
+      .then((page) => {
+        setOpen(page.calls)
         setLoaded(true)
         setOffline(false)
       })
       .catch((e: unknown) => {
-        if (e instanceof ApiError && e.status === 401) onSignedOut()
-        else setOffline(true)
+        failure(e)
+        if (!(e instanceof ApiError)) setOffline(true)
       })
-  }, [onSignedOut])
+  }, [failure])
 
-  // The stream calls `load` when it opens, so this also does the first load.
-  useEffect(() => followChanges(load, () => setOffline(true)), [load])
+  useEffect(loadOpen, [loadOpen])
+  usePolling(loadOpen, OPEN_REFRESH_MS)
 
   useEffect(() => {
-    document.title = pending.length > 0 ? `(${pending.length}) tool-permit` : 'tool-permit'
-  }, [pending.length])
-
-  async function signOut() {
-    await api.logout().catch(() => undefined)
-    navigate('/')
-    onSignedOut()
-  }
+    document.title = open.length > 0 ? `(${open.length}) tool-permit` : 'tool-permit'
+  }, [open.length])
 
   let page
   switch (route.page) {
-    case 'pending':
+    case 'queue':
+    case 'login':
       page = (
         <>
           <NotificationsBanner push={push} />
-          <h2 className="sec">
-            <span>Waiting for you</span>
-            <span>oldest first</span>
-          </h2>
-          {!loaded ? (
-            <p className="note">Loading…</p>
-          ) : pending.length === 0 ? (
-            <p className="empty">Nothing is waiting. New requests appear here.</p>
-          ) : (
-            pending.map((request) => (
-              <RequestCard key={request.id} request={request} now={now} onChange={load} />
-            ))
-          )}
-          <p className="note">
-            Agents write the arguments. Check what each call does before you approve it.
-          </p>
-          <h2 className="sec">
-            <span>Recent</span>
-            <a {...linkTo('/history')}>History →</a>
-          </h2>
-          <History
-            requests={recent.filter((request) => request.status !== 'pending').slice(0, 5)}
-            now={now}
-            empty="No decisions yet."
-          />
+          <Queue calls={open} loaded={loaded} now={now} />
         </>
       )
+      break
+    case 'call':
+      page = <CallView key={route.id} id={route.id} now={now} onChange={loadOpen} />
       break
     case 'history':
-      page = (
-        <>
-          <h2 className="sec">
-            <span>History</span>
-            <span>newest first</span>
-          </h2>
-          <History requests={recent} now={now} />
-        </>
-      )
+      page = <History now={now} />
       break
-    case 'request':
-      page = <RequestPage id={route.id} now={now} version={version} onChange={load} />
+    case 'agents':
+      page = <Agents />
       break
+    case 'connections':
+      page = <Connections />
+      break
+    case 'settings':
+      page = <Settings push={push} />
+      break
+    case 'oauth-callback':
+      page = <OAuthCallback />
+      break
+    case 'setup':
     case 'not-found':
       page = <p className="empty">No such page.</p>
       break
   }
+
+  const tab = (path: string, label: string, on: boolean, extra?: ReactNode) => (
+    <a className={`tab ${on ? 'on' : ''}`} {...linkTo(path)}>
+      {label}
+      {extra}
+    </a>
+  )
 
   return (
     <main>
@@ -147,25 +179,20 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
           tool-permit
         </a>
         <div className="tabs">
-          <a className={`tab ${route.page === 'pending' ? 'on' : ''}`} {...linkTo('/')}>
-            Pending
-            {pending.length > 0 ? <span className="count">{pending.length}</span> : null}
-          </a>
-          <a className={`tab ${route.page === 'history' ? 'on' : ''}`} {...linkTo('/history')}>
-            History
-          </a>
+          {tab(
+            '/',
+            'Queue',
+            route.page === 'queue' || route.page === 'call',
+            open.length > 0 ? <span className="count">{open.length}</span> : null,
+          )}
+          {tab('/history', 'History', route.page === 'history')}
+          {tab('/agents', 'Agents', route.page === 'agents')}
+          {tab('/connections', 'Connections', route.page === 'connections' || route.page === 'oauth-callback')}
+          {tab('/settings', 'Settings', route.page === 'settings')}
         </div>
       </nav>
       {offline ? <p className="offline">Cannot reach tool-permit. Retrying…</p> : null}
-      <GatewayConfigBanner problems={gatewayConfigProblems} />
       {page}
-      <footer className="foot">
-        <NotificationsSettings push={push} />
-        <SignInAnotherDevice />
-        <button className="btn quiet" onClick={() => void signOut()}>
-          Sign out
-        </button>
-      </footer>
     </main>
   )
 }

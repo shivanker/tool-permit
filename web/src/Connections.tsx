@@ -1,0 +1,245 @@
+// Connections: a Gmail account that tool-permit holds the tokens of, its
+// tools and the rule for each tool, and the sign-in at Google.
+
+import { useCallback, useEffect, useState } from 'react'
+import { api, type Connection, type RuleAction } from './api'
+import { dateTime, reveal } from './format'
+import { useFailure } from './session'
+
+const STATUS: Record<Connection['status'], [string, string]> = {
+  new: ['not connected', 'b-grey'],
+  connected: ['connected', 'b-green'],
+  needs_reauth: ['needs sign-in', 'b-red'],
+}
+
+const ACTIONS: { value: RuleAction; label: string }[] = [
+  { value: 'ask', label: 'Ask me' },
+  { value: 'allow', label: 'Allow' },
+  { value: 'deny', label: 'Deny' },
+]
+
+/** Starts the sign-in at Google: the server gives the address, the browser goes there. */
+function startConnect(id: string): Promise<void> {
+  return api.connect(id).then(({ authorizationUrl }) => {
+    window.location.assign(authorizationUrl)
+  })
+}
+
+function ConnectionCard({ connection, onChange }: { connection: Connection; onChange: () => void }) {
+  const failure = useFailure()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState(false)
+
+  function run(request: () => Promise<unknown>, reload = true) {
+    setBusy(true)
+    setError(null)
+    request()
+      .then(() => {
+        if (reload) onChange()
+      })
+      .catch((e: unknown) => {
+        setError(failure(e))
+        onChange()
+      })
+      .finally(() => setBusy(false))
+  }
+
+  const [statusLabel, statusColor] = STATUS[connection.status] ?? [connection.status, 'b-grey']
+  return (
+    <article className="card">
+      <header className="head">
+        <b>{reveal(connection.name)}</b>
+        <span className="badge b-grey">{connection.kind}</span>
+        <span className={`badge ${statusColor}`}>{statusLabel}</span>
+      </header>
+      <dl className="details">
+        <dt>Account</dt>
+        <dd>{connection.account === null ? <span className="none">none yet</span> : reveal(connection.account)}</dd>
+        <dt>Address</dt>
+        <dd>
+          <code>{connection.url}</code>
+        </dd>
+      </dl>
+
+      {connection.status === 'needs_reauth' ? (
+        <p className="notice">
+          Google no longer accepts this connection's sign-in. Nothing can be sent until you connect
+          again, with the same account.
+        </p>
+      ) : null}
+      {connection.status !== 'connected' ? (
+        <div className="actions">
+          <button className="btn approve" type="button" disabled={busy} onClick={() => run(() => startConnect(connection.id), false)}>
+            {connection.status === 'new' ? 'Connect' : 'Connect again'}
+          </button>
+        </div>
+      ) : null}
+
+      {connection.toolChanges.length > 0 ? (
+        <section className="notice">
+          <p>
+            <b>The tool server changed its tools.</b> A call that was waiting when its tool changed
+            does not run.
+          </p>
+          <ul>
+            {connection.toolChanges.map((change) => (
+              <li key={change.id}>
+                {reveal(change.tool)}: {change.kind}, seen {dateTime(change.seenAt)}
+              </li>
+            ))}
+          </ul>
+          <button className="btn" type="button" disabled={busy} onClick={() => run(() => api.acknowledgeToolChanges(connection.id))}>
+            I have seen this
+          </button>
+        </section>
+      ) : null}
+
+      {connection.tools.length > 0 ? (
+        <table className="tools">
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>For all agents</th>
+            </tr>
+          </thead>
+          <tbody>
+            {connection.tools.map((tool) => (
+              <tr key={tool.name}>
+                <td>
+                  <code>{reveal(tool.name)}</code>
+                  <small className="hint">agents see {reveal(tool.exposedAs)}</small>
+                </td>
+                <td>
+                  <select
+                    aria-label={`Rule for ${tool.name}`}
+                    value={tool.action}
+                    disabled={busy}
+                    onChange={(event) =>
+                      run(() =>
+                        api.setRule({
+                          agentId: null,
+                          connectionId: connection.id,
+                          tool: tool.name,
+                          action: event.target.value as RuleAction,
+                        }),
+                      )
+                    }
+                  >
+                    {ACTIONS.map((action) => (
+                      <option key={action.value} value={action.value}>
+                        {action.label}
+                      </option>
+                    ))}
+                  </select>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="note">No tools yet. They appear after the sign-in.</p>
+      )}
+
+      <div className="actions">
+        {connection.status !== 'new' ? (
+          <button className="btn quiet" type="button" disabled={busy} onClick={() => run(() => api.refreshTools(connection.id))}>
+            Check tools now
+          </button>
+        ) : null}
+        {deleting ? (
+          <>
+            <span className="note">Delete {reveal(connection.name)} and its stored sign-in?</span>
+            <button className="btn deny" type="button" disabled={busy} onClick={() => run(() => api.deleteConnection(connection.id))}>
+              Delete
+            </button>
+            <button className="btn quiet" type="button" disabled={busy} onClick={() => setDeleting(false)}>
+              Cancel
+            </button>
+          </>
+        ) : (
+          <button className="btn quiet" type="button" disabled={busy} onClick={() => setDeleting(true)}>
+            Delete…
+          </button>
+        )}
+      </div>
+      {error ? <p className="error">{error}</p> : null}
+    </article>
+  )
+}
+
+function CreateConnection({ onCreated }: { onCreated: () => void }) {
+  const failure = useFailure()
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  return (
+    <form
+      className="inline-form"
+      onSubmit={(event) => {
+        event.preventDefault()
+        setBusy(true)
+        setError(null)
+        api
+          .createConnection(name.trim())
+          .then(() => {
+            setName('')
+            onCreated()
+          })
+          .catch((e: unknown) => setError(failure(e)))
+          .finally(() => setBusy(false))
+      }}
+    >
+      <label htmlFor="connection-name">New Gmail connection</label>
+      <div className="row">
+        <input
+          id="connection-name"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          placeholder="for example gmail"
+          autoComplete="off"
+          required
+        />
+        <button className="btn approve" type="submit" disabled={busy || name.trim() === ''}>
+          Create
+        </button>
+      </div>
+      {error ? <p className="error">{error}</p> : null}
+    </form>
+  )
+}
+
+export function Connections() {
+  const failure = useFailure()
+  const [connections, setConnections] = useState<Connection[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  const load = useCallback(() => {
+    api
+      .connections()
+      .then(({ connections }) => {
+        setConnections(connections)
+        setError(null)
+      })
+      .catch((e: unknown) => setError(failure(e)))
+  }, [failure])
+
+  useEffect(load, [load])
+
+  return (
+    <>
+      <h2 className="sec">
+        <span>Connections</span>
+      </h2>
+      <CreateConnection onCreated={load} />
+      {error ? <p className="error">{error}</p> : null}
+      {connections === null ? (
+        <p className="note">Loading…</p>
+      ) : connections.length === 0 ? (
+        <p className="empty">No connections yet.</p>
+      ) : (
+        connections.map((connection) => <ConnectionCard key={connection.id} connection={connection} onChange={load} />)
+      )}
+    </>
+  )
+}

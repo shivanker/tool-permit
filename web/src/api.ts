@@ -1,202 +1,240 @@
-// The client for the tool-permit HTTP API (crates/tool-permit/src/api.rs).
-// The browser sends the session cookie with each request.
+// The client for the owner's API (/api/*). The types are a copy of
+// src/decide/api-types.ts and src/core/types.ts: the web app is its own
+// package and does not import from the server. Keep the two in step.
+//
+// The session is an HttpOnly cookie that the browser sends by itself; this
+// code never sees it. Conventions of the API: 401 means signed out, 404 means
+// no such thing in this profile, 409 means "it changed, load it again".
 
-export type Status = 'pending' | 'approved' | 'denied' | 'expired' | 'abandoned'
+// ---- Copied from src/core/types.ts -----------------------------------------
 
-/** Something in a message that tool-permit does not know. */
-export interface Extra {
-  place: 'meta' | 'header'
-  /** The `_meta` key, or the header name. */
+export type RuleAction = 'allow' | 'ask' | 'deny'
+
+export type CallStatus =
+  | 'pending'
+  | 'approved'
+  | 'running'
+  | 'needs_confirmation'
+  | 'succeeded'
+  | 'failed'
+  | 'denied'
+  | 'expired'
+  | 'unknown'
+
+export const FINAL_STATUSES: readonly CallStatus[] = ['succeeded', 'failed', 'denied', 'expired', 'unknown']
+
+export function isFinal(status: CallStatus): boolean {
+  return FINAL_STATUSES.includes(status)
+}
+
+// ---- Copied from src/decide/api-types.ts -----------------------------------
+
+export interface ApiErrorBody {
+  error: string
+  code?: string
+}
+
+export interface Me {
+  profile: string
+  displayName: string
+  passkeys: number
+  vapidPublicKey: string | null
+  mcpOrigin: string
+}
+
+export interface CallSummary {
+  id: string
+  agent: string
+  connection: string
+  account: string | null
+  tool: string
+  card: 'mail'
+  status: CallStatus
+  decidedBy: 'owner' | 'rule' | null
+  decidedAt: string | null
+  denyReason: string | null
+  error: string | null
+  createdAt: string
+  expiresAt: string
+  finishedAt: string | null
+  agentWaiting: boolean
+}
+
+export interface ConfirmationView {
+  id: string
+  /** Plain text: never render it as Markdown or HTML. */
+  message: string
+  question: string
+  allowLabel: string
+  round: number
+}
+
+export interface CallDetail extends CallSummary {
+  bindingHash: string
+  arguments: Record<string, unknown> | null
+  confirmation: ConfirmationView | null
+  result: { content: unknown[]; structuredContent?: unknown; isError?: boolean } | null
+  resultExpired: boolean
+}
+
+export interface Agent {
+  id: string
   name: string
-  /** The header value, or the `_meta` value as JSON text. */
-  value: string
-  /**
-   * The size in bytes of the whole name and value, if a rule refused the
-   * message and `name` and `value` have only the start of them.
-   */
-  full_size: number | null
+  disabled: boolean
+  createdAt: string
+  grants: string[]
 }
 
-/** The JSON type of an argument value. */
-export type ArgumentKind = 'string' | 'number' | 'boolean' | 'null' | 'array' | 'object'
-
-/**
- * One top-level argument of a call. The browser never parses an argument
- * value: `text` is the string itself for a string, and the exact JSON text for
- * any other value. `key` is empty for arguments that are not an object, which
- * only an old request has.
- */
-export interface Argument {
-  /** The name of the argument. Null if the arguments are not an object. */
-  key: string | null
-  kind: ArgumentKind
-  text: string
+export interface CreatedAgent {
+  agent: Agent
+  key: string
+  mcpUrl: string
 }
 
-/**
- * What a call does. `input_responses` and `request_state` are for a call that
- * retries after the tool server asked for more input: `input_responses` is
- * the JSON text that the agent sent as its answers, and `request_state` is the
- * opaque text that the tool server gave. Both are plain text.
- */
-export type Action =
-  | {
-      kind: 'call_tool'
-      tool: string
-      arguments: Argument[]
-      input_responses: string | null
-      request_state: string | null
-    }
-  | {
-      kind: 'read_resource'
-      uri: string
-      input_responses: string | null
-      request_state: string | null
-    }
-  | {
-      kind: 'get_prompt'
-      name: string
-      arguments: Argument[]
-      input_responses: string | null
-      request_state: string | null
-    }
-  | {
-      kind: 'message'
-      method: string
-      params: string | null
-      extras: Extra[]
-      /** The JSON-RPC id, as JSON text. */
-      id: string | null
-      /** For a reply: result or error. */
-      part: string | null
-      /**
-       * The size in bytes of the whole `params`, if a rule refused the message
-       * and `params` has only the start of it.
-       */
-      params_size: number | null
-      /** The same for `id`. */
-      id_size: number | null
-      /** How many unknown entries a refused message had besides `extras`. */
-      extras_omitted: number
-    }
-  | {
-      /** A call that a rule refused, with params too big to keep. */
-      kind: 'shortened_call'
-      method: string
-      /** The tool or prompt name, if it was short enough to keep whole. */
-      name: string | null
-      /** The start of the params as JSON text. */
-      params: string
-      /** The size in bytes of the whole of that JSON text. */
-      params_size: number
-    }
-
-/** A tool call that an agent made, as the API shows it. */
-export interface ToolRequest {
-  id: number
-  agent: string | null
-  server: string | null
-  action: Action
-  /** The MCP session ID, if the client has a session. */
-  session: string | null
-  status: Status
-  /** The owner's reason for a denial. */
-  reason: string | null
-  /** The rule of the policy that decided the request, if no owner did. */
-  rule: string | null
-  /**
-   * What the tool server asked before the agent sent this call: the JSON text
-   * of its `inputRequests`, if tool-permit saw it. Plain text.
-   */
-  question: string | null
-  created: string
-  finished: string | null
-  /** The tool result, after the tool ran. */
-  result: unknown
+export interface ConnectionTool {
+  name: string
+  exposedAs: string
+  action: RuleAction
 }
+
+export interface ToolChange {
+  id: string
+  tool: string
+  kind: 'changed' | 'added' | 'removed'
+  seenAt: string
+}
+
+export interface Connection {
+  id: string
+  name: string
+  kind: 'gmail'
+  url: string
+  status: 'new' | 'connected' | 'needs_reauth'
+  account: string | null
+  tools: ConnectionTool[]
+  toolChanges: ToolChange[]
+  createdAt: string
+}
+
+export interface Rule {
+  id: string
+  agentId: string | null
+  connectionId: string | null
+  tool: string | null
+  action: RuleAction
+}
+export type RuleBody = Omit<Rule, 'id'>
+
+export interface PushSubscriptionBody {
+  endpoint: string
+  keys: { p256dh: string; auth: string }
+}
+
+// ---- The client ------------------------------------------------------------
 
 export class ApiError extends Error {
   readonly status: number
+  readonly code: string | undefined
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message)
     this.status = status
+    this.code = code
   }
 }
 
-async function call<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+type Method = 'GET' | 'POST' | 'PUT' | 'DELETE'
+
+async function call<T>(method: Method, path: string, body?: unknown): Promise<T> {
+  // Every request that changes something carries a JSON body, even an empty
+  // one: the server refuses a change that is not JSON, which is part of its
+  // defence against cross-site requests. The browser adds the Origin header.
+  const changes = method !== 'GET'
   const response = await fetch(path, {
     method,
-    // The API accepts decisions only as JSON, which blocks cross-site forms.
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: changes ? { 'Content-Type': 'application/json' } : { Accept: 'application/json' },
+    body: changes ? JSON.stringify(body ?? {}) : undefined,
+    credentials: 'same-origin',
   })
   if (!response.ok) {
-    const error = await response
+    const parsed = await response
       .json()
-      .then((json: { error?: string }) => json.error)
-      .catch(() => undefined)
-    throw new ApiError(response.status, error ?? `${response.status} ${response.statusText}`)
+      .then((json: Partial<ApiErrorBody>) => json)
+      .catch(() => ({}) as Partial<ApiErrorBody>)
+    throw new ApiError(
+      response.status,
+      typeof parsed.error === 'string' ? parsed.error : `${response.status} ${response.statusText}`,
+      typeof parsed.code === 'string' ? parsed.code : undefined,
+    )
   }
-  if (response.status === 204) {
-    return undefined as T
-  }
+  if (response.status === 204) return undefined as T
   return (await response.json()) as T
 }
 
-export const api = {
-  session: () => call<void>('GET', '/api/session'),
-  login: (token: string) => call<void>('POST', '/api/login', { token }),
-  logout: () => call<void>('POST', '/api/logout', {}),
-  pending: () => call<ToolRequest[]>('GET', '/api/requests?status=pending'),
-  recent: (limit = 100) => call<ToolRequest[]>('GET', `/api/requests?limit=${limit}`),
-  request: (id: number) => call<ToolRequest>('GET', `/api/requests/${id}`),
-  approve: (id: number) => call<ToolRequest>('POST', `/api/requests/${id}/approve`, {}),
-  deny: (id: number, reason: string) =>
-    call<ToolRequest>('POST', `/api/requests/${id}/deny`, { reason }),
-  pushStatus: () => call<{ key: string; devices: number }>('GET', '/api/push'),
-  subscribe: (subscription: PushSubscriptionJSON) =>
-    call<void>('POST', '/api/push/subscriptions', subscription),
-  unsubscribe: (endpoint: string) => call<void>('DELETE', '/api/push/subscriptions', { endpoint }),
-  pushTest: () => call<{ sent: number }>('POST', '/api/push/test', {}),
-  signInCode: () =>
-    call<{ code: string; expires_in_seconds: number }>('POST', '/api/sign-in-codes', {}),
-  gatewayConfig: () =>
-    call<{ checked: boolean; problems: string[] }>('GET', '/api/gateway-config'),
+/** An id goes into a path, so it must not be able to change the path. */
+function seg(id: string): string {
+  return encodeURIComponent(id)
 }
 
-const RECONNECT_MS = 5_000
+export interface CallPage {
+  calls: CallSummary[]
+  nextBefore: string | null
+}
 
-/**
- * Calls `onChange` when a request changes, and each time the stream opens
- * (events can be lost while the stream is down). Returns a function that
- * closes the stream.
- */
-export function followChanges(onChange: () => void, onError: () => void): () => void {
-  let source: EventSource | undefined
-  let retry: number | undefined
-  let stopped = false
+export const api = {
+  me: () => call<Me>('GET', '/api/me'),
 
-  function connect() {
-    const current = new EventSource('/api/events')
-    source = current
-    for (const name of ['open', 'created', 'finished', 'result', 'resync']) {
-      current.addEventListener(name, onChange)
-    }
-    current.addEventListener('error', () => {
-      onError()
-      // The browser reconnects by itself after a network error, but not
-      // after an HTTP error such as a restart behind a proxy.
-      if (current.readyState === EventSource.CLOSED && !stopped) {
-        retry = window.setTimeout(connect, RECONNECT_MS)
-      }
-    })
-  }
+  openCalls: () => call<CallPage>('GET', '/api/calls?view=open'),
+  history: (before: string | null) =>
+    call<CallPage>(
+      'GET',
+      before === null ? '/api/calls?view=history' : `/api/calls?view=history&before=${encodeURIComponent(before)}`,
+    ),
+  call: (id: string) => call<CallDetail>('GET', `/api/calls/${seg(id)}`),
+  approve: (id: string, bindingHash: string) =>
+    call<CallDetail>('POST', `/api/calls/${seg(id)}/approve`, { bindingHash }),
+  /** An empty reason is left out, so the agent is not told "" as a reason. */
+  deny: (id: string, reason: string) =>
+    call<CallDetail>('POST', `/api/calls/${seg(id)}/deny`, reason.trim() === '' ? {} : { reason }),
+  /** "Don't allow" on Google's form: a denial that names the form. */
+  denyConfirmation: (id: string, confirmationId: string) =>
+    call<CallDetail>('POST', `/api/calls/${seg(id)}/deny`, { confirmationId }),
+  /** The only answer to Google's form that this app can send. */
+  allowOnce: (id: string, confirmationId: string) =>
+    call<CallDetail>('POST', `/api/calls/${seg(id)}/confirm`, {
+      confirmationId,
+      choice: 'ALLOW_ONCE',
+    }),
 
-  connect()
-  return () => {
-    stopped = true
-    window.clearTimeout(retry)
-    source?.close()
-  }
+  agents: () => call<{ agents: Agent[] }>('GET', '/api/agents'),
+  createAgent: (name: string) => call<CreatedAgent>('POST', '/api/agents', { name }),
+  disableAgent: (id: string) => call<unknown>('POST', `/api/agents/${seg(id)}/disable`),
+  enableAgent: (id: string) => call<unknown>('POST', `/api/agents/${seg(id)}/enable`),
+  setGrants: (id: string, connectionIds: string[]) =>
+    call<unknown>('PUT', `/api/agents/${seg(id)}/grants`, { connectionIds }),
+
+  connections: () => call<{ connections: Connection[] }>('GET', '/api/connections'),
+  createConnection: (name: string) =>
+    call<unknown>('POST', '/api/connections', { kind: 'gmail', name }),
+  connect: (id: string) =>
+    call<{ authorizationUrl: string }>('POST', `/api/connections/${seg(id)}/connect`),
+  acknowledgeToolChanges: (id: string) =>
+    call<unknown>('POST', `/api/connections/${seg(id)}/tool-changes/acknowledge`),
+  refreshTools: (id: string) => call<unknown>('POST', `/api/connections/${seg(id)}/refresh-tools`),
+  deleteConnection: (id: string) => call<unknown>('DELETE', `/api/connections/${seg(id)}`),
+  finishOAuth: (query: string) => call<unknown>('POST', '/api/oauth/finish', { query }),
+
+  setRule: (rule: RuleBody) => call<unknown>('PUT', '/api/rules', rule),
+
+  subscribe: (subscription: PushSubscriptionBody) =>
+    call<unknown>('POST', '/api/push/subscriptions', subscription),
+  unsubscribe: (endpoint: string) => call<unknown>('DELETE', '/api/push/subscriptions', { endpoint }),
+  pushTest: () => call<unknown>('POST', '/api/push/test'),
+}
+
+/** A message for an error, for the owner to read. */
+export function errorText(error: unknown): string {
+  if (error instanceof ApiError) return error.message
+  if (error instanceof Error) return error.message
+  return String(error)
 }

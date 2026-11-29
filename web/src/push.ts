@@ -1,8 +1,10 @@
 // Push notifications on this device: the browser subscribes with the server's
-// VAPID key, and the server sends a notification for each new request.
+// VAPID key (from /api/me), and the server sends a notification for each call
+// that waits for the owner. The text names the agent, the connection and the
+// tool, never the arguments.
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { api } from './api'
+import { useCallback, useEffect, useState } from 'react'
+import { api, type PushSubscriptionBody } from './api'
 
 export type PushState =
   | { kind: 'checking' }
@@ -25,6 +27,18 @@ function sameBytes(a: ArrayBuffer | null, b: Uint8Array): boolean {
   return view.every((byte, i) => byte === b[i])
 }
 
+/**
+ * Exactly the fields the API takes. PushSubscription.toJSON() also has
+ * `expirationTime`, and the server refuses fields it does not know.
+ */
+function body(subscription: PushSubscription): PushSubscriptionBody {
+  const json = subscription.toJSON()
+  return {
+    endpoint: subscription.endpoint,
+    keys: { p256dh: json.keys?.p256dh ?? '', auth: json.keys?.auth ?? '' },
+  }
+}
+
 async function currentState(): Promise<PushState> {
   if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
     return {
@@ -40,7 +54,7 @@ async function currentState(): Promise<PushState> {
   if (!subscription) return { kind: 'off' }
   // The server may have lost the device, for example after a reset, so
   // send it again. Adding a known device changes nothing.
-  await api.subscribe(subscription.toJSON()).catch(() => undefined)
+  await api.subscribe(body(subscription)).catch(() => undefined)
   return { kind: 'on' }
 }
 
@@ -65,7 +79,7 @@ async function subscribe(key: string): Promise<void> {
     userVisibleOnly: true,
     applicationServerKey: serverKey,
   })
-  await api.subscribe(subscription.toJSON())
+  await api.subscribe(body(subscription))
 }
 
 async function unsubscribe(): Promise<void> {
@@ -77,22 +91,15 @@ async function unsubscribe(): Promise<void> {
   }
 }
 
-/** The push state of this device, and the actions that change it. */
-export function usePush() {
+/**
+ * The push state of this device, and the actions that change it.
+ * `serverKey` is the VAPID public key from /api/me, or null when the
+ * deployment has no push keys.
+ */
+export function usePush(serverKey: string | null) {
   const [state, setState] = useState<PushState>({ kind: 'checking' })
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
-  const serverKey = useRef<string | null>(null)
-
-  // Load the server key early, so a tap can subscribe at once.
-  useEffect(() => {
-    api
-      .pushStatus()
-      .then(({ key }) => {
-        serverKey.current = key
-      })
-      .catch(() => undefined)
-  }, [])
 
   const refresh = useCallback(async () => {
     setState(await currentState().catch(() => ({ kind: 'off' }) as const))
@@ -127,19 +134,22 @@ export function usePush() {
   )
 
   return {
-    state,
+    state: serverKey === null ? ({ kind: 'unsupported', hint: 'This tool-permit has no push keys, so it sends no notifications.' } as const) : state,
     busy,
     message,
     turnOn: () =>
       run(async () => {
-        const key = serverKey.current ?? (await api.pushStatus()).key
-        await subscribe(key)
+        if (serverKey === null) return 'This tool-permit sends no notifications.'
+        await subscribe(serverKey)
         return null
       }),
     turnOff: () => run(async () => (await unsubscribe(), 'Notifications are off for this device.')),
     test: () =>
       run(async () => {
-        const { sent } = await api.pushTest()
+        const answer = (await api.pushTest()) as { sent?: unknown } | undefined
+        // The contract does not type this answer; use the count if there is one.
+        const sent = typeof answer?.sent === 'number' ? answer.sent : null
+        if (sent === null) return 'Sent a test notification.'
         return sent > 0
           ? `Sent a test notification to ${sent} ${sent === 1 ? 'device' : 'devices'}.`
           : 'No device gets notifications yet.'

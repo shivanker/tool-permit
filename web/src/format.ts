@@ -1,24 +1,6 @@
-import type { Action, Argument, ToolRequest } from './api'
-
-/** The messages that have no method name: tool-permit gives them a key that starts with `:`. */
-const SPECIAL_KEYS: Record<string, { name: string; hint: string }> = {
-  ':stream': {
-    name: 'open stream',
-    hint: 'the agent opens a stream for messages from the tool server',
-  },
-  ':close-session': { name: 'close session', hint: 'the agent ends its session' },
-  ':reply': { name: 'reply', hint: 'the agent answers a question of the tool server' },
-  ':repeat-initialize': {
-    name: 'initialize again',
-    hint: 'the agent restarts a session that is already open. If you approve, calls still waiting in this session run on the new connection',
-  },
-}
-
-/** What the request does, for example `gmail.send_email`. */
-export function target(request: ToolRequest): string {
-  const name = reveal(actionName(request.action))
-  return request.server ? `${request.server}.${name}` : name
-}
+// Display logic that does not need React: marking characters that the owner
+// could not otherwise tell apart, times, and the shape of a mail card.
+// The marking (`reveal`) is the same as in rust-v1, and its tests carry over.
 
 // Characters that show as nothing or that reorder the text around them:
 // control and format characters (zero-width, bidirectional, tag characters),
@@ -93,31 +75,6 @@ export function hasCodePoint(text: string): boolean {
   return /⟦U\+[0-9A-F]{4,6}⟧/.test(text)
 }
 
-function actionName(action: Action): string {
-  switch (action.kind) {
-    case 'call_tool':
-      return action.tool
-    case 'read_resource':
-      return 'read resource'
-    case 'get_prompt':
-      return `get prompt ${action.name}`
-    case 'message':
-      return SPECIAL_KEYS[action.method]?.name ?? action.method
-    case 'shortened_call':
-      if (action.method === 'resources/read') return 'read resource'
-      if (action.name === null) return action.method
-      return action.method === 'prompts/get' ? `get prompt ${action.name}` : action.name
-    default:
-      // A kind that this version of the app does not know.
-      return unknownKind(action)
-  }
-}
-
-/** The kind of an action that the types do not cover: the server is newer than this app. */
-export function unknownKind(action: never): string {
-  return String((action as { kind?: unknown }).kind)
-}
-
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' })
 
 /** A short age such as "3 min ago", from an RFC 3339 time. */
@@ -139,25 +96,6 @@ export function dateTime(time: string): string {
   })
 }
 
-/**
- * Why a request has no result. agentgateway gives tool-permit the result of
- * a call only when it is a success, so "approved with no result" can mean
- * that the call failed: the history must not suggest that it is still
- * running, or that it did nothing.
- */
-export function noResult(request: ToolRequest): string {
-  if (request.status === 'pending') return 'The call waits for your decision.'
-  if (request.status !== 'approved') return 'The tool did not run.'
-  if (request.action.kind === 'message') {
-    return 'tool-permit does not see the answer to a message like this one.'
-  }
-  return (
-    'No result recorded. The tool may not have answered yet, or the answer was an error ' +
-    'or over 2 MiB: agentgateway gives tool-permit only successful results, so the agent ' +
-    'got that answer, and it is not recorded here.'
-  )
-}
-
 /** A JSON value as readable text: strings as they are, other values as JSON. */
 export function show(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
@@ -171,154 +109,56 @@ export function byteSize(bytes: number): string {
   return `${Number(value.toFixed(1))} ${unit}`
 }
 
-/** How much of a text tool-permit kept, such as "first 4 KiB of 1.9 MiB". */
-function firstOf(kept: string, fullSize: number): string {
-  const keptSize = new TextEncoder().encode(kept).length
-  const [part, whole] = [byteSize(keptSize), byteSize(fullSize)]
-  // Two sizes that round to the same words would look like nothing was cut.
-  return part === whole
-    ? `first ${keptSize} bytes of ${fullSize} bytes`
-    : `first ${part} of ${whole}`
+/** A time ahead such as "in 12 min", or "now" when it has passed. */
+export function until(time: string, now: number): string {
+  const seconds = Math.max(0, Math.round((Date.parse(time) - now) / 1000))
+  if (seconds < 45) return relative.format(seconds, 'second')
+  if (seconds < 45 * 60) return relative.format(Math.round(seconds / 60), 'minute')
+  if (seconds < 22 * 3600) return relative.format(Math.round(seconds / 3600), 'hour')
+  return relative.format(Math.round(seconds / 86400), 'day')
 }
 
-const CUT = 'a rule refused this, so tool-permit kept only the start'
-const AS_TEXT = 'a rule refused this, so tool-permit kept it as text'
-
-/** One labelled line on the card. */
-export interface Field {
-  label: string
-  /** What the line is, when its label does not say. */
-  hint?: string
-  text: string
-  /**
-   * A mark next to the text. Every argument that is not a string has one: its
-   * type. So the string "false" and the boolean false look different.
-   */
-  tag: string | null
+/** The arguments of a `mail` card: what the server's catalogue lets through. */
+export interface Mail {
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  body: string
 }
 
-/**
- * Shows an argument. `text` goes through unchanged: the browser must not
- * parse it, because a JavaScript number cannot hold every number that an
- * agent can send.
- */
-export function shownArgument(argument: Argument): Field {
-  // These labels are markers, which no argument name can imitate.
-  const label =
-    argument.key === null ? '⟦all arguments⟧' : argument.key === '' ? '⟦no name⟧' : reveal(argument.key)
-  if (argument.kind === 'string') {
-    // An empty string has no text to see.
-    return { label, text: argument.text, tag: argument.text === '' ? 'empty string' : null }
-  }
-  return { label, text: argument.text, tag: argument.kind }
-}
+const MAIL_KEYS = new Set(['to', 'cc', 'bcc', 'subject', 'body'])
 
-function plain(label: string, text: string, hint?: string): Field {
-  return { label, text, tag: null, hint }
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
 }
 
 /**
- * The lines of the card for an action, in the order the owner reads them:
- * what is asked, then the answers and the state of a retry, then everything
- * that tool-permit does not know. All of it is text, shown as text.
+ * The arguments as a mail, or null if they have any other shape. Null makes
+ * the card show the raw arguments: a field this app does not know about would
+ * otherwise be sent without the owner seeing it, so any extra key, wrong type
+ * or missing field counts as "not a mail".
  */
-export function fieldsOf(action: Action): Field[] {
-  // The labels are tool-permit's own, or names that are revealed already.
-  return rawFieldsOf(action).map((field) => ({ ...field, text: reveal(field.text) }))
+export function parseMail(args: unknown): Mail | null {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return null
+  const record = args as Record<string, unknown>
+  if (Object.keys(record).some((key) => !MAIL_KEYS.has(key))) return null
+  const { to, cc, bcc, subject, body } = record
+  if (!isStringList(to) || to.length === 0) return null
+  if (cc !== undefined && !isStringList(cc)) return null
+  if (bcc !== undefined && !isStringList(bcc)) return null
+  if (typeof subject !== 'string' || typeof body !== 'string') return null
+  return { to, cc: cc ?? [], bcc: bcc ?? [], subject, body }
 }
 
-function rawFieldsOf(action: Action): Field[] {
-  switch (action.kind) {
-    case 'call_tool':
-      return [...action.arguments.map(shownArgument), ...retryFields(action)]
-    case 'read_resource':
-      return [plain('uri', action.uri), ...retryFields(action)]
-    case 'get_prompt':
-      return [
-        plain('prompt', action.name),
-        ...action.arguments.map(shownArgument),
-        ...retryFields(action),
-      ]
-    case 'message': {
-      const fields = [plain('method', action.method, SPECIAL_KEYS[action.method]?.hint)]
-      if (action.id !== null) {
-        const size = action.id_size
-        fields.push(
-          size === null
-            ? plain('JSON-RPC id', action.id)
-            : plain(`JSON-RPC id (${firstOf(action.id, size)})`, action.id, CUT),
-        )
-      }
-      if (action.params !== null) {
-        const what = action.method === ':reply' ? (action.part ?? 'result or error') : 'params'
-        const size = action.params_size
-        fields.push(
-          size === null
-            ? plain(`${what} (raw JSON)`, action.params)
-            : plain(`${what} (${firstOf(action.params, size)}, raw JSON)`, action.params, CUT),
-        )
-      }
-      for (const extra of action.extras) {
-        const place = extra.place === 'header' ? 'unknown header' : 'unknown _meta'
-        if (extra.full_size === null) {
-          fields.push(plain(`${place} ${reveal(extra.name)}`, extra.value))
-        } else {
-          // A marker, which no name can imitate, before the name.
-          const cut = `⟦${firstOf(extra.name + extra.value, extra.full_size)}⟧`
-          fields.push(plain(`${place} ${cut} ${reveal(extra.name)}`, extra.value, CUT))
-        }
-      }
-      if (action.extras_omitted > 0) {
-        fields.push(
-          plain(
-            '⟦more unknown entries⟧',
-            `${action.extras_omitted} more unknown headers or _meta entries were not kept`,
-            'a rule refused this message, so tool-permit kept only the first ones',
-          ),
-        )
-      }
-      return fields
-    }
-    case 'shortened_call': {
-      const fields = [plain('method', action.method)]
-      if (action.name !== null) {
-        fields.push(plain(action.method === 'prompts/get' ? 'prompt' : 'tool', action.name))
-      }
-      // A call with many small arguments is kept as text, and can be whole.
-      const whole = new TextEncoder().encode(action.params).length >= action.params_size
-      fields.push(
-        whole
-          ? plain('params (raw JSON)', action.params, AS_TEXT)
-          : plain(
-              `params (${firstOf(action.params, action.params_size)}, raw JSON)`,
-              action.params,
-              CUT,
-            ),
-      )
-      return fields
-    }
-    default:
-      return []
-  }
-}
-
-/** The lines for a call that retries after the tool server asked for input. */
-function retryFields(action: {
-  input_responses: string | null
-  request_state: string | null
-}): Field[] {
-  const fields: Field[] = []
-  if (action.input_responses !== null) {
-    fields.push(
-      plain(
-        'inputResponses',
-        action.input_responses,
-        'the agent’s answers to the tool server’s questions (raw JSON)',
-      ),
-    )
-  }
-  if (action.request_state !== null) {
-    fields.push(plain('requestState', action.request_state, 'opaque text from the tool server'))
-  }
-  return fields
+/**
+ * Whether a JSON value holds a number. The browser parsed the API's JSON, and
+ * a JavaScript number cannot hold every number an agent can send, so the raw
+ * view warns when a number may have been rounded.
+ */
+export function hasNumber(value: unknown): boolean {
+  if (typeof value === 'number') return true
+  if (Array.isArray(value)) return value.some(hasNumber)
+  if (typeof value === 'object' && value !== null) return Object.values(value).some(hasNumber)
+  return false
 }

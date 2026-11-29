@@ -220,6 +220,11 @@ dd {
   background: color-mix(in oklab, var(--green) 14%, transparent);
 }
 
+.b-blue {
+  color: var(--blue);
+  background: color-mix(in oklab, var(--blue) 14%, transparent);
+}
+
 .b-grey {
   color: var(--muted);
   background: var(--soft);
@@ -349,7 +354,7 @@ dd {
 }
 
 .deny-form label,
-.login label {
+.inline-form label {
   font-size: 13px;
   color: var(--muted);
 }
@@ -377,29 +382,6 @@ input {
   background: color-mix(in oklab, var(--amber) 14%, transparent);
   color: var(--amber);
   font-size: 14px;
-}
-
-.blocked {
-  margin: 10px 0;
-  padding: 10px 12px;
-  border: 1px solid var(--red);
-  border-radius: 8px;
-  background: color-mix(in oklab, var(--red) 12%, transparent);
-  font-size: 14px;
-}
-
-.blocked p {
-  margin: 0 0 6px;
-}
-
-.blocked p:last-child {
-  margin-bottom: 0;
-}
-
-.blocked ul {
-  margin: 0 0 6px;
-  padding-left: 20px;
-  overflow-wrap: anywhere;
 }
 
 .empty {
@@ -486,10 +468,185 @@ input {
   }
 }
 
-.code {
-  font-size: 22px;
-  letter-spacing: 0.08em;
-  padding: 4px 10px;
+
+/* ---- The call card ---- */
+
+.times {
+  margin: 6px 0 0;
+}
+
+/* The body takes the whole width of the card: a long text in a narrow column
+   would be hard to read on a phone. */
+.arg.wide {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.arg.wide dt {
+  border-bottom: 1px solid var(--line);
+}
+
+/* One address per line, so a list cannot hide one address inside another. */
+.addr {
+  display: block;
+}
+
+/* "none" and "empty" are the app's words, in a style no agent text can take. */
+.none {
+  font-family: system-ui, sans-serif;
+  font-style: italic;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.notice {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--amber) 14%, transparent);
+  font-size: 14px;
+}
+
+.notice p,
+.notice ul {
+  margin: 0 0 6px;
+}
+
+.marks {
+  margin: 10px 0 0;
+}
+
+.confirm {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklab, var(--blue) 40%, transparent);
+}
+
+.confirm h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.confirm .question {
+  margin: 10px 0 0;
+  font-weight: 600;
+}
+
+.outcome {
+  margin-top: 12px;
+  padding: 10px 12px;
   border-radius: 8px;
   background: var(--soft);
+  font-size: 14px;
+}
+
+.outcome p {
+  margin: 0 0 6px;
+}
+
+.outcome p:last-child {
+  margin-bottom: 0;
+}
+
+.outcome.ok {
+  background: color-mix(in oklab, var(--green) 12%, transparent);
+}
+
+.outcome.bad {
+  background: color-mix(in oklab, var(--red) 10%, transparent);
+}
+
+.outcome.warn {
+  border: 2px solid var(--red);
+  background: color-mix(in oklab, var(--red) 14%, transparent);
+}
+
+/* ---- Agents and connections ---- */
+
+.inline-form {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.inline-form .row {
+  flex-wrap: nowrap;
+}
+
+.once {
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: var(--r);
+  border: 2px solid var(--amber);
+  background: var(--card);
+}
+
+.once h3 {
+  margin: 0 0 6px;
+  font-size: 15px;
+}
+
+.secret {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.grants {
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.grants legend {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.check input {
+  width: auto;
+}
+
+.tools {
+  width: 100%;
+  margin-top: 12px;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.tools th {
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.tools td,
+.tools th {
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+select {
+  font: inherit;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: inherit;
+}
+
+.card .details {
+  margin-top: 10px;
+}
+
+.tabs {
+  flex-wrap: wrap;
 }
