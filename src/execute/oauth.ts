@@ -310,6 +310,19 @@ export async function finishConnect(
     // Without a refresh token the connection would stop working within the hour.
     throw new ConnectError('provider_refused', 'Google did not grant offline access')
   }
+  // Google's consent screen lets a person untick a permission. A token
+  // without the permission that the tools need would connect and then fail
+  // every call, so the sign-in is refused instead. (`openid` and `email` are
+  // not compared: Google reports them under other names. A token answer
+  // without a `scope` means "as requested", by the OAuth standard.)
+  if (typeof tokens.scope === 'string') {
+    const granted = new Set(tokens.scope.split(' '))
+    const missing = kind.scopes.filter((scope) => scope.startsWith('https://') && !granted.has(scope))
+    if (missing.length > 0) {
+      ctx.log.warn('execute.connect_scope_missing', { profile, connection: connectionId, missing: missing.length })
+      throw new ConnectError('provider_refused', 'Google did not grant the permission that this connection needs')
+    }
+  }
 
   // Publish: one transaction, with the connection's row locked.
   const generation = await tx(ctx.pool, async (client) => {

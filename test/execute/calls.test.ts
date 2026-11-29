@@ -180,19 +180,6 @@ describe('failed: nothing can have been sent', () => {
     expect(calls()).toBe(0)
   })
 
-  test('a token without gmail.send is refused by Google: failed after one tools/call, and nothing is sent', async () => {
-    const narrow = await h.createConnection()
-    h.fake.switches.grant = 'without_send'
-    await h.connect(narrow)
-    h.fake.reset()
-    h.fake.switches.confirmationRounds = 0
-    const { outcome, marks } = await call({ connectionId: narrow, generation: (await connectionRow(h, narrow)).generation })
-    expect(outcome).toEqual({ kind: 'failed', error: 'http_403' })
-    expect(marks).toBe(1)
-    expect(calls()).toBe(1)
-    expect(h.fake.sentMail).toHaveLength(0)
-  })
-
   test('a connection of another profile answers like one that does not exist', async () => {
     const { outcome } = await call({ profile: 'bob' })
     expect(outcome).toEqual({ kind: 'failed', error: 'no_such_connection' })

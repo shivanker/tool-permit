@@ -169,6 +169,18 @@ describe('a sign-in', () => {
     expect(await secretRow(h, connectionId)).toBeNull()
   })
 
+  test('a sign-in in which the permission to send was not granted connects nothing', async () => {
+    const connectionId = await h.createConnection()
+    h.fake.switches.grant = 'without_send'
+    expect(await connectError(h.connect(connectionId))).toBe('provider_refused')
+    expect((await connectionRow(h, connectionId)).status).toBe('new')
+    expect(await secretRow(h, connectionId)).toBeNull()
+    // The same connection signs in when the permission is granted.
+    h.fake.switches.grant = 'requested'
+    await h.connect(connectionId)
+    expect((await connectionRow(h, connectionId)).status).toBe('connected')
+  })
+
   test.each(['expired', 'wrong_audience', 'wrong_key'] as const)('an id_token that is %s connects nothing', async (kind) => {
     const connectionId = await h.createConnection()
     h.fake.switches.idToken = kind
