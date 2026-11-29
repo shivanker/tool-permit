@@ -3,7 +3,7 @@
 
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { parseAgentKey } from '../../src/core/agent-key.ts'
+import { bearerKeyHash } from '../../src/core/agent-key.ts'
 import type { Agent, AgentList, CreatedAgent } from '../../src/decide/api-types.ts'
 import { MAX_AGENTS } from '../../src/decide/routes/agents.ts'
 import { makeConnection } from '../core/fixtures.ts'
@@ -55,7 +55,7 @@ describe('creating an agent (guarantee 6)', () => {
     const row = await f.db.pool.query<{ key_hash: Buffer }>('SELECT key_hash FROM agents WHERE id = $1', [created.agent.id])
     const expected = createHash('sha256').update(created.key, 'utf8').digest()
     expect(row.rows[0]?.key_hash.equals(expected)).toBe(true)
-    expect(parseAgentKey(`Bearer ${created.key}`)?.equals(expected)).toBe(true)
+    expect(bearerKeyHash(`Bearer ${created.key}`)?.equals(expected)).toBe(true)
   })
 
   it('refuses a bad name, and a name that is taken', async () => {
