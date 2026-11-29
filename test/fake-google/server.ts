@@ -170,6 +170,12 @@ export interface FakeGoogleSwitches {
   discovery: 'normal' | 'other_token_endpoint' | 'other_jwks_uri' | 'other_authorization_endpoint'
   /** The address of the account that signs in at the next authorize. */
   signInAs: string
+  /**
+   * What the owner grants at the next authorize. `without_send`: everything
+   * asked for but gmail.send, as when the owner unticks it on Google's
+   * consent screen.
+   */
+  grant: 'requested' | 'without_send'
 }
 
 export interface FakeGoogle {
@@ -233,6 +239,7 @@ function defaultSwitches(accounts: FakeAccount[]): FakeGoogleSwitches {
     redirectTo: 'http://127.0.0.1:9',
     discovery: 'normal',
     signInAs: accounts[0]!.email,
+    grant: 'requested',
   }
 }
 
@@ -249,6 +256,8 @@ interface Code {
 
 interface AccessToken {
   account: FakeAccount
+  /** The scopes granted, space-separated. */
+  scope: string
   clientId: string
   expired: boolean
 }
@@ -268,6 +277,8 @@ const DENIED_TEXT = 'Action canceled. The user declined the confirmation request
 const BLOCKED_TEXT = 'Action could not be completed. Your administrator has blocked third-party agents from performing this action.'
 
 const random = (bytes: number) => randomBytes(bytes).toString('base64url')
+/** The scope a token needs for Gmail's sending tools. */
+const GMAIL_SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send'
 
 export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<FakeGoogle> {
   const clientId = options.clientId ?? 'fake-client-id.apps.googleusercontent.com'
@@ -471,12 +482,14 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       back.searchParams.set('error', 'invalid_request')
     } else {
       const code = issue('4/0A')
+      const requested = (q.scope ?? '').split(' ').filter((item) => item !== '')
+      const granted = fake.switches.grant === 'without_send' ? requested.filter((item) => item !== GMAIL_SEND_SCOPE) : requested
       codes.set(code, {
         clientId,
         redirectUri: q.redirect_uri,
         challenge: q.code_challenge,
         challengeMethod: q.code_challenge_method ?? 'plain',
-        scope: q.scope ?? '',
+        scope: granted.join(' '),
         offline: q.access_type === 'offline',
         account,
         used: false,
@@ -484,7 +497,7 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       if (q.state !== undefined) back.searchParams.set('state', q.state)
       back.searchParams.set('iss', fake.baseUrl)
       back.searchParams.set('code', code)
-      back.searchParams.set('scope', q.scope ?? '')
+      back.searchParams.set('scope', granted.join(' '))
       back.searchParams.set('authuser', '0')
       back.searchParams.set('prompt', 'consent')
     }
@@ -545,7 +558,7 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         code.challengeMethod === 'S256' ? createHash('sha256').update(verifier).digest('base64url') : verifier
       if (expected !== code.challenge) return grant('invalid_grant', 'Invalid code verifier.')
       const access = issue('ya29.a0')
-      accessTokens.set(access, { account: code.account, clientId, expired: false })
+      accessTokens.set(access, { account: code.account, scope: code.scope, clientId, expired: false })
       const body: Record<string, unknown> = {
         access_token: access,
         expires_in: 3599,
@@ -580,7 +593,7 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         return grant('invalid_grant', 'Token has been expired or revoked.')
       }
       const access = issue('ya29.a0')
-      accessTokens.set(access, { account: refresh.account, clientId, expired: false })
+      accessTokens.set(access, { account: refresh.account, scope: refresh.scope, clientId, expired: false })
       if (fake.switches.rotateRefreshTokens) {
         const next = issue('1//0g')
         refreshTokens.delete(form.refresh_token ?? '')
@@ -764,6 +777,13 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     const clientInfo = (meta['io.modelcontextprotocol/clientInfo'] ?? {}) as { name?: unknown }
     const clientName = typeof clientInfo.name === 'string' ? clientInfo.name : 'this app'
     const capabilities = (meta['io.modelcontextprotocol/clientCapabilities'] ?? {}) as { elicitation?: { form?: unknown } | null }
+    // Google refuses a sending tool to a token without gmail.send, so a
+    // sign-in that asked for too little is noticed.
+    if (SENDING_TOOLS.has(tool) && !access.scope.split(' ').includes(GMAIL_SEND_SCOPE)) {
+      return send(res, 403, { error: { code: 403, message: 'Request had insufficient authentication scopes.', status: 'PERMISSION_DENIED' } }, {
+        'www-authenticate': `Bearer realm="https://accounts.google.com/", error="insufficient_scope", scope="${GMAIL_SEND_SCOPE}"`,
+      })
+    }
     const sub = access.account.sub
     const preApproved = fake.standingApprovals.some((item) => item.sub === sub && item.tool === tool)
     const needsConfirmation = SENDING_TOOLS.has(tool) && fake.switches.confirmationRounds > 0 && !preApproved

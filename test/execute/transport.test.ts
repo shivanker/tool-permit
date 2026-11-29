@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { type Attempt, createGuardedFetch, NotSentError } from '../../src/execute/fetch.ts'
 import { googleEndpoints } from '../../src/execute/google.ts'
 import { DeadlineError, ResponseTooLargeError, sendOnce } from '../../src/execute/http.ts'
+import { startSelfSignedTlsServer } from './tls-server.ts'
 
 const servers: Server[] = []
 afterEach(async () => {
@@ -174,3 +175,23 @@ function chainHas(error: unknown, type: new (...args: never[]) => Error): boolea
   }
   return false
 }
+
+describe('TLS', () => {
+  test('the server name comes from the URL, not from a Host header the caller supplies', async () => {
+    const tls = await startSelfSignedTlsServer()
+    try {
+      const guard = createGuardedFetch({ connectionUrl: `${tls.baseUrl}/mcp/v1`, endpoints: googleEndpoints(tls.baseUrl) })
+      const error = await guard
+        .fetch(`${tls.baseUrl}/.well-known/openid-configuration`, { headers: { host: 'accounts.google.com' } })
+        .catch((caught: unknown) => caught)
+      // The certificate is not trusted: nothing was sent.
+      expect(error).toBeInstanceOf(NotSentError)
+      expect((error as NotSentError).reason).toBe('connect_failed')
+      expect(tls.connections).toBe(1)
+      // An IP address in the URL: Node sends no server name at all.
+      expect(tls.serverNames).toEqual([])
+    } finally {
+      await tls.stop()
+    }
+  })
+})

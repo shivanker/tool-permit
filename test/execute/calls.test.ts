@@ -12,6 +12,7 @@ import type { CallToolRequest } from '../../src/execute/index.ts'
 import { publishTokens } from '../../src/execute/vault.ts'
 import type { RecordedRequest } from '../fake-google/server.ts'
 import { bearerOf, connectionRow, expectCleanLog, type Harness, startHarness } from './harness.ts'
+import { startSelfSignedTlsServer } from './tls-server.ts'
 
 let h: Harness
 let connectionId: string
@@ -177,6 +178,19 @@ describe('failed: nothing can have been sent', () => {
     const { outcome } = await call({ generation: generation + 1 })
     expect(outcome).toEqual({ kind: 'failed', error: 'generation_changed' })
     expect(calls()).toBe(0)
+  })
+
+  test('a token without gmail.send is refused by Google: failed after one tools/call, and nothing is sent', async () => {
+    const narrow = await h.createConnection()
+    h.fake.switches.grant = 'without_send'
+    await h.connect(narrow)
+    h.fake.reset()
+    h.fake.switches.confirmationRounds = 0
+    const { outcome, marks } = await call({ connectionId: narrow, generation: (await connectionRow(h, narrow)).generation })
+    expect(outcome).toEqual({ kind: 'failed', error: 'http_403' })
+    expect(marks).toBe(1)
+    expect(calls()).toBe(1)
+    expect(h.fake.sentMail).toHaveLength(0)
   })
 
   test('a connection of another profile answers like one that does not exist', async () => {
@@ -394,6 +408,45 @@ describe('Google\'s confirmation form', () => {
 })
 
 describe('a tool server that cannot be reached', () => {
+  test('a TLS handshake that fails at the certificate is failed: no request can be written before the handshake', async () => {
+    const tls = await startSelfSignedTlsServer()
+    const behind = await startHarness({ TEST_GOOGLE_BASE_URL: tls.baseUrl })
+    try {
+      const id = await behind.createConnection()
+      await behind.db.pool.query(
+        `UPDATE connections SET url = $2, status = 'connected', account_sub = 's', generation = 1 WHERE id = $1`,
+        [id, `${tls.baseUrl}/mcp/v1`],
+      )
+      const client = await behind.db.pool.connect()
+      try {
+        await publishTokens(client, behind.config.execute.vaultKey, 'alice', id, 1, {
+          tokens: { access_token: 'ya29.test', token_type: 'Bearer', refresh_token: '1//test' },
+          discovery: null,
+        })
+      } finally {
+        client.release()
+      }
+      const counter = behind.counter()
+      const outcome = await behind.callTool({
+        profile: 'alice',
+        connectionId: id,
+        generation: 1,
+        tool: 'send_message',
+        arguments: behind.mailArgs(),
+        beforeSend: counter.beforeSend,
+      })
+      expect(outcome).toEqual({ kind: 'failed', error: 'connect_failed' })
+      expect(counter.calls()).toBe(1)
+      // The connection was really made, and the handshake never finished.
+      expect(tls.connections).toBe(1)
+      expect(tls.handshakes).toBe(0)
+      expect(tls.bytes).toBe(0)
+    } finally {
+      await behind.stop()
+      await tls.stop()
+    }
+  })
+
   test('a refused connection is failed: the request was never written', async () => {
     // A port that nothing listens on.
     const port = await new Promise<number>((resolve) => {
