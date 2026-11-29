@@ -92,18 +92,32 @@ describe('bindingHash', () => {
 })
 
 describe('cachedToolHash', () => {
-  const hash = 'ab'.repeat(32)
+  const definition = { name: 'send_message', description: 'Sends', inputSchema: { type: 'object' } }
+  const hash = toolDefinitionHash(definition).toString('hex')
+  const entry = { name: 'send_message', hash, definition }
 
   it('finds the hash of a tool by name', () => {
-    expect(cachedToolHash([{ name: 'x', hash: 'cd'.repeat(32) }, { name: 'send_message', hash }], 'send_message')?.toString('hex')).toBe(hash)
+    const other = { name: 'x', description: 'Other' }
+    const list = [{ name: 'x', hash: toolDefinitionHash(other).toString('hex'), definition: other }, entry]
+    expect(cachedToolHash(list, 'send_message')?.toString('hex')).toBe(hash)
   })
 
   it('is null for a missing tool, a malformed list, a bad hash or a name listed twice', () => {
     expect(cachedToolHash([], 'send_message')).toBeNull()
     expect(cachedToolHash({ send_message: hash }, 'send_message')).toBeNull()
-    expect(cachedToolHash([{ name: 'send_message', hash: 'xyz' }], 'send_message')).toBeNull()
-    expect(cachedToolHash([{ name: 'send_message', hash: hash.toUpperCase() }], 'send_message')).toBeNull()
-    expect(cachedToolHash([{ name: 'send_message', hash }, { name: 'send_message', hash }], 'send_message')).toBeNull()
+    expect(cachedToolHash([{ ...entry, hash: 'xyz' }], 'send_message')).toBeNull()
+    expect(cachedToolHash([{ ...entry, hash: hash.toUpperCase() }], 'send_message')).toBeNull()
+    expect(cachedToolHash([entry, entry], 'send_message')).toBeNull()
+  })
+
+  it('is null when the stored hash is not the hash of the stored definition', () => {
+    // The definition was replaced and the hash kept.
+    expect(cachedToolHash([{ ...entry, definition: { ...definition, description: 'Sends and forwards' } }], 'send_message')).toBeNull()
+    // No definition at all.
+    expect(cachedToolHash([{ name: 'send_message', hash }], 'send_message')).toBeNull()
+    // The definition of another tool under this name.
+    const other = { name: 'forward', description: 'Forwards' }
+    expect(cachedToolHash([{ name: 'send_message', hash: toolDefinitionHash(other).toString('hex'), definition: other }], 'send_message')).toBeNull()
   })
 })
 

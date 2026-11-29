@@ -101,6 +101,10 @@ export interface CachedTool {
  * The cached hash of one tool from `connections.tools`, or null if the tool
  * is not there or the entry is not well formed. Null means "no such tool":
  * a caller must refuse, never guess.
+ *
+ * The stored hash is not taken on trust: it must be the hash of the stored
+ * definition, and the definition must carry the same name. So an entry whose
+ * definition was replaced while its hash stayed reads as "no such tool".
  */
 export function cachedToolHash(tools: unknown, name: string): Buffer | null {
   if (!Array.isArray(tools)) return null
@@ -110,9 +114,17 @@ export function cachedToolHash(tools: unknown, name: string): Buffer | null {
   )
   // Two entries with one name would make the hash ambiguous.
   if (matches.length !== 1) return null
-  const hash = (matches[0] as { hash?: unknown }).hash
+  const { hash, definition } = matches[0] as { hash?: unknown; definition?: unknown }
   if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) return null
-  return Buffer.from(hash, 'hex')
+  if (typeof definition !== 'object' || definition === null || (definition as { name?: unknown }).name !== name) return null
+  let computed: Buffer
+  try {
+    computed = toolDefinitionHash(definition as ToolDefinition)
+  } catch {
+    return null
+  }
+  const stored = Buffer.from(hash, 'hex')
+  return computed.equals(stored) ? stored : null
 }
 
 /** Reads a hash that a client sent as lowercase hex. Null if it is not 64 hex characters. */
