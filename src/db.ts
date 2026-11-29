@@ -24,6 +24,8 @@ export function createPool(databaseUrl: string): Pool {
   return pool
 }
 
+const TRANSACTION_START = `BEGIN; SET LOCAL idle_in_transaction_session_timeout = '15s'; SET LOCAL lock_timeout = '15s'`
+
 /**
  * Runs `work` in one transaction on one connection. Commits if it returns,
  * rolls back if it throws.
@@ -31,7 +33,13 @@ export function createPool(databaseUrl: string): Pool {
 export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>): Promise<T> {
   const client = await pool.connect()
   try {
-    await client.query('BEGIN')
+    // One round trip. The two limits are the database's own: if this process
+    // is frozen or killed in the middle of a transaction, Postgres ends the
+    // session after 15 s idle and so frees its row locks; and a statement
+    // that waits longer than 15 s for a lock fails, which the caller treats
+    // as a refusal. SET LOCAL lasts for this transaction only, so it also
+    // works through PgBouncer.
+    await client.query(TRANSACTION_START)
     const result = await work(client)
     await client.query('COMMIT')
     return result
