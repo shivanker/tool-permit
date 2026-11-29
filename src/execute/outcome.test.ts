@@ -5,15 +5,17 @@
 
 import { ProtocolError, SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client'
 import { describe, expect, test } from 'vitest'
-import { type Attempt, NotSentError, RedirectRefusedError } from './fetch.ts'
-import { answerTo, classifyError, classifyResult, nextAnswer, parseConfirmation } from './outcome.ts'
+import type { VerifiedAnswer } from './answer.ts'
+import { AnswerRefusedError, type Attempt, NotSentError, RedirectRefusedError } from './fetch.ts'
+import { classifyError, classifyResult, parseConfirmation } from './outcome.ts'
 
-const answered = (status: number): Attempt => ({ state: 'answered', status, requestId: 1, stream: null })
-const broken: Attempt = { state: 'error', status: null, requestId: 1, stream: null }
-const notSent: Attempt = { state: 'not_sent', status: null, requestId: 1, stream: null }
-const inFlight: Attempt = { state: 'in_flight', status: null, requestId: 1, stream: null }
-/** The server's error answer to our request, with this code. */
-const serverError = (code: number) => ({ kind: 'error' as const, code })
+/** A request that was answered with this status, and the response the guard verified in it, if any. */
+const answered = (status: number, answer: VerifiedAnswer | null = null): Attempt => ({ state: 'answered', status, requestId: 1, answer })
+const broken: Attempt = { state: 'error', status: null, requestId: 1, answer: null }
+const notSent: Attempt = { state: 'not_sent', status: null, requestId: 1, answer: null }
+const inFlight: Attempt = { state: 'in_flight', status: null, requestId: 1, answer: null }
+/** The server's error answer to our request, with this code, as the guard verified it. */
+const serverError = (code: number): VerifiedAnswer => ({ kind: 'error', code })
 
 const fetchFailed = (code: string) => new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) })
 
@@ -145,7 +147,7 @@ describe('classifyError', () => {
   )
 
   test.each([-32601, -32602, -32020, -32021, -32022])('a JSON-RPC error %i that the server sent is failed', async (code) => {
-    expect(await classifyError(new ProtocolError(code, 'refused'), [answered(200)], false, serverError(code))).toEqual({
+    expect(await classifyError(new ProtocolError(code, 'refused'), [answered(200, serverError(code))], false)).toEqual({
       kind: 'failed',
       error: `rpc_${code}`,
     })
@@ -153,21 +155,27 @@ describe('classifyError', () => {
 
   test('a JSON-RPC error that the server did not send (the SDK made it) is unknown', async () => {
     expect((await classifyError(new ProtocolError(-32602, 'local'), [answered(200)], false)).kind).toBe('unknown')
-    expect((await classifyError(new ProtocolError(-32602, 'local'), [answered(200)], false, serverError(-32603))).kind).toBe('unknown')
-    expect((await classifyError(new ProtocolError(-32602, 'local'), [answered(200)], false, { kind: 'result', result: {} })).kind).toBe(
+    expect((await classifyError(new ProtocolError(-32602, 'local'), [answered(200, serverError(-32603))], false)).kind).toBe('unknown')
+    expect((await classifyError(new ProtocolError(-32602, 'local'), [answered(200, { kind: 'result', result: {} })], false)).kind).toBe(
+      'unknown',
+    )
+    // The verified error of an earlier request (a 401 carries none) is not this one's.
+    expect((await classifyError(new ProtocolError(-32602, 'x'), [answered(401, serverError(-32602)), answered(200)], false)).kind).toBe(
       'unknown',
     )
   })
 
-  test('a JSON-RPC error with the right code is unknown if a response with another id arrived', async () => {
-    expect(await classifyError(new ProtocolError(-32602, 'x'), [answered(200)], false, { kind: 'foreign' })).toEqual({
-      kind: 'unknown',
-      error: 'foreign_response',
-    })
+  test('an answer the guard refused is unknown, with the guard\'s reason', async () => {
+    for (const problem of ['foreign_response', 'stream_broken', 'bad_event', 'bad_response', 'no_answer', 'server_request'] as const) {
+      expect(await classifyError(new AnswerRefusedError(problem), [answered(200)], false)).toEqual({ kind: 'unknown', error: problem })
+    }
+    // Also when it reaches us inside another error.
+    const wrapped = new Error('send failed', { cause: new AnswerRefusedError('stream_broken') })
+    expect(await classifyError(wrapped, [answered(200)], false)).toEqual({ kind: 'unknown', error: 'stream_broken' })
   })
 
   test('another JSON-RPC error is unknown', async () => {
-    expect(await classifyError(new ProtocolError(-32603, 'internal'), [answered(200)], false, serverError(-32603))).toEqual({
+    expect(await classifyError(new ProtocolError(-32603, 'internal'), [answered(200, serverError(-32603))], false)).toEqual({
       kind: 'unknown',
       error: 'rpc_-32603',
     })
@@ -199,50 +207,5 @@ describe('classifyError', () => {
     expect(await classifyError(http502, [answered(502)], false)).toEqual({ kind: 'unknown', error: 'http_502' })
     expect(await classifyError(new SyntaxError('bad'), [answered(200)], false)).toEqual({ kind: 'unknown', error: 'bad_response' })
     expect(await classifyError(new Error('?'), [answered(200)], false)).toEqual({ kind: 'unknown', error: 'unexpected' })
-  })
-})
-
-describe('answerTo', () => {
-  const result = (id: unknown) => ({ jsonrpc: '2.0', id, result: { content: [] } })
-  const error = (id: unknown, code = -32602) => ({ jsonrpc: '2.0', id, error: { code, message: 'x' } })
-
-  test('the response with exactly the id that was sent is the answer', () => {
-    expect(answerTo([result(1)], 1)).toEqual({ kind: 'result', result: { content: [] } })
-    expect(answerTo([error('a')], 'a')).toEqual({ kind: 'error', code: -32602 })
-  })
-
-  test('the same value as another type is not our answer, though the SDK would take it', () => {
-    expect(answerTo([result('1')], 1)).toEqual({ kind: 'foreign' })
-    expect(answerTo([error(1)], '1')).toEqual({ kind: 'foreign' })
-    expect(answerTo([error(1.0)], 1)).toEqual({ kind: 'error', code: -32602 })
-  })
-
-  test('another id, a null id, or a second answer makes it foreign', () => {
-    expect(answerTo([result(2)], 1)).toEqual({ kind: 'foreign' })
-    expect(answerTo([error(null)], 1)).toEqual({ kind: 'foreign' })
-    expect(answerTo([error(2), result(1)], 1)).toEqual({ kind: 'foreign' })
-    expect(answerTo([result(1), error(1)], 1)).toEqual({ kind: 'foreign' })
-    expect(answerTo([result(1)], undefined)).toEqual({ kind: 'foreign' })
-  })
-
-  test('requests and notifications from the server answer nothing', () => {
-    const notification = { jsonrpc: '2.0', method: 'notifications/message', params: {} }
-    const request = { jsonrpc: '2.0', id: 1, method: 'ping' }
-    expect(answerTo([notification, request], 1)).toBeNull()
-    expect(answerTo([notification, result(1)], 1)).toEqual({ kind: 'result', result: { content: [] } })
-    expect(answerTo([], 1)).toBeNull()
-  })
-})
-
-describe('nextAnswer', () => {
-  const result = { jsonrpc: '2.0', id: 1, result: { content: [] } }
-  test('keeps only the answer: notifications change nothing, a second answer or another id is foreign for good', () => {
-    const first = nextAnswer(null, result, 1)
-    expect(first).toEqual({ kind: 'result', result: { content: [] } })
-    expect(nextAnswer(first, { jsonrpc: '2.0', method: 'notifications/message', params: {} }, 1)).toBe(first)
-    const second = nextAnswer(first, result, 1)
-    expect(second).toEqual({ kind: 'foreign' })
-    expect(nextAnswer(second, { jsonrpc: '2.0', method: 'notifications/message' }, 1)).toEqual({ kind: 'foreign' })
-    expect(nextAnswer(nextAnswer(null, { ...result, id: 2 }, 1), result, 1)).toEqual({ kind: 'foreign' })
   })
 })

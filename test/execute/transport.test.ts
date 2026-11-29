@@ -3,7 +3,7 @@
 
 import { createServer, type Server } from 'node:net'
 import { afterEach, describe, expect, test } from 'vitest'
-import { type Attempt, createGuardedFetch, NotSentError } from '../../src/execute/fetch.ts'
+import { AnswerRefusedError, type Attempt, createGuardedFetch, NotSentError } from '../../src/execute/fetch.ts'
 import { googleEndpoints } from '../../src/execute/google.ts'
 import { DeadlineError, ResponseTooLargeError, sendOnce } from '../../src/execute/http.ts'
 import { startSelfSignedTlsServer } from './tls-server.ts'
@@ -153,17 +153,105 @@ describe('limits on an answer', () => {
     const { port, state } = await trickling()
     const base = `http://127.0.0.1:${port}`
     const guard = createGuardedFetch({ connectionUrl: `${base}/mcp/v1`, endpoints: googleEndpoints(base) })
-    const response = await guard.fetch(`${base}/mcp/v1`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-    })
-    const reading = response.text().catch((caught: unknown) => caught)
+    // The guard reads an MCP answer whole before fetch() returns, so the
+    // answer is still being read while fetch() is pending.
+    let answered = false
+    const reading = guard
+      .fetch(`${base}/mcp/v1`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      })
+      .then(
+        () => (answered = true),
+        (caught: unknown) => caught,
+      )
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(answered).toBe(false)
     guard.close()
     const started = Date.now()
     expect(await reading).toBeInstanceOf(Error)
     expect(Date.now() - started).toBeLessThan(1_000)
     expect(await waitUntil(() => state.closed)).toBe(true)
+  })
+})
+
+/** A server that answers every request with these raw bytes (headers and body) and closes the connection. */
+async function answering(raw: string | Buffer) {
+  return listen((socket) => {
+    socket.once('data', () => socket.end(raw))
+    socket.on('error', () => {})
+  })
+}
+
+const http = (status: string, type: string, body: string | Buffer) =>
+  Buffer.concat([
+    Buffer.from(`HTTP/1.1 ${status}\r\ncontent-type: ${type}\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n`),
+    Buffer.isBuffer(body) ? body : Buffer.from(body),
+  ])
+
+const listRequest = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+
+function listGuard(port: number) {
+  const base = `http://127.0.0.1:${port}`
+  const guard = createGuardedFetch({ connectionUrl: `${base}/mcp/v1`, endpoints: googleEndpoints(base) })
+  const list = () => guard.fetch(`${base}/mcp/v1`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: listRequest })
+  return { guard, list }
+}
+
+describe('the SDK sees only a complete, verified answer of the MCP endpoint', () => {
+  const answer = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+
+  test('a verified answer is handed on as the same bytes, with the content type that was checked', async () => {
+    const body = `: hello\r\nevent: message\r\ndata: ${answer}\r\n\r\n`
+    const { list } = listGuard(await answering(http('200 OK', 'Text/Event-Stream; charset=utf-8', body)))
+    const response = await list()
+    expect(response.headers.get('content-type')).toBe('text/event-stream')
+    expect(await response.text()).toBe(body)
+  })
+
+  test('a stream that ends normally in the middle of an event is refused: fetch throws, nothing is handed on', async () => {
+    const body = `event: message\ndata: ${answer}\n\nevent: message\ndata: ${answer}\n`
+    const { list } = listGuard(await answering(http('200 OK', 'text/event-stream', body)))
+    const error = await list().catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(AnswerRefusedError)
+    expect((error as AnswerRefusedError).problem).toBe('stream_broken')
+  })
+
+  test('a stream that breaks off after a whole answer is refused', async () => {
+    // Chunked, and the connection closes before the last chunk.
+    const port = await answering(
+      `HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n${(answer.length + 23).toString(16)}\r\nevent: message\ndata: ${answer}\n\n\r\n`,
+    )
+    const error = await listGuard(port).list().catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(AnswerRefusedError)
+    expect((error as AnswerRefusedError).problem).toBe('stream_broken')
+  })
+
+  test('a body that is not UTF-8, or a 2xx of another content type, is refused', async () => {
+    const latin1 = Buffer.concat([Buffer.from(answer.slice(0, -2)), Buffer.from([0xff]), Buffer.from('}}')])
+    expect(await listGuard(await answering(http('200 OK', 'application/json', latin1))).list().catch((caught: unknown) => caught)).toBeInstanceOf(
+      AnswerRefusedError,
+    )
+    expect(await listGuard(await answering(http('200 OK', 'text/plain', answer))).list().catch((caught: unknown) => caught)).toBeInstanceOf(
+      AnswerRefusedError,
+    )
+  })
+
+  test('a 400 carries an answer too: refused unless it is one verified response', async () => {
+    const error = JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'x' } })
+    const verified = await listGuard(await answering(http('400 Bad Request', 'text/html', error))).list()
+    expect(verified.status).toBe(400)
+    expect(await verified.text()).toBe(error)
+    const doubled = '{"jsonrpc":"2.0","id":2,"id":1,"error":{"code":-32602,"message":"x"}}'
+    const refusedAnswer = await listGuard(await answering(http('400 Bad Request', 'application/json', doubled))).list().catch((caught: unknown) => caught)
+    expect((refusedAnswer as AnswerRefusedError).problem).toBe('bad_response')
+  })
+
+  test('a status that carries no answer is handed on as it came', async () => {
+    const response = await listGuard(await answering(http('500 Internal Server Error', 'text/html', '<html>oops</html>'))).list()
+    expect(response.status).toBe(500)
+    expect(await response.text()).toBe('<html>oops</html>')
   })
 })
 

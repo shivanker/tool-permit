@@ -8,7 +8,7 @@
 
 import { ProtocolError, SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client'
 import type { Confirmation, Outcome, ToolResult } from '../core/types.ts'
-import { type Attempt, NotSentError, RedirectRefusedError } from './fetch.ts'
+import { AnswerRefusedError, type Attempt, NotSentError, RedirectRefusedError } from './fetch.ts'
 import { DeadlineError, ResponseTooLargeError } from './http.ts'
 
 /** The key of Google's form, and of the answer. */
@@ -133,42 +133,6 @@ export function classifyResult(result: unknown): Outcome {
   return { kind: 'succeeded', result: toolResult }
 }
 
-/**
- * The tool server's answer to the request that carried the call, as the SDK
- * received it: a result or an error, read from the envelope whose id is
- * exactly the one sent. `foreign`: a response with another id (or the same
- * value as another type, which the SDK would still take for ours), or a
- * second response. null: no response arrived.
- */
-export type ServerAnswer = { kind: 'result'; result: unknown } | { kind: 'error'; code: unknown } | { kind: 'foreign' } | null
-
-/**
- * The answer so far, after one more JSON-RPC message the SDK received. Kept
- * as messages arrive, so nothing but this needs to be remembered: the one
- * answer with our id, or that another response came. Messages that are not
- * responses (requests or notifications from the server) answer nothing and
- * change nothing.
- */
-export function nextAnswer(previous: ServerAnswer, message: unknown, requestId: string | number | undefined): ServerAnswer {
-  if (previous?.kind === 'foreign') return previous
-  if (!isObject(message) || !('id' in message) || !('result' in message || 'error' in message)) return previous
-  // Exactly our id, of the same type: the SDK looks an answer up by
-  // Number(id), so "1" would settle the request sent as 1.
-  if (requestId === undefined || typeof message.id !== typeof requestId || message.id !== requestId) return { kind: 'foreign' }
-  // A second answer to our request: which one did the server mean?
-  if (previous !== null) return { kind: 'foreign' }
-  return 'error' in message
-    ? { kind: 'error', code: isObject(message.error) ? message.error.code : undefined }
-    : { kind: 'result', result: message.result }
-}
-
-/** The answer in a list of messages, in order (nextAnswer applied to each). */
-export function answerTo(messages: readonly unknown[], requestId: string | number | undefined): ServerAnswer {
-  let answer: ServerAnswer = null
-  for (const message of messages) answer = nextAnswer(answer, message, requestId)
-  return answer
-}
-
 function findInChain<T>(error: unknown, test: (item: unknown) => item is T): T | null {
   let current: unknown = error
   for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth++) {
@@ -186,11 +150,11 @@ const CONNECTION_LOST_CODES = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE', 
 
 /**
  * Classifies an error thrown while sending the call. `attempts` are the
- * requests that carried the call (from the guarded fetch), `needsReauth`
- * whether Google refused the refresh, `answer` what the tool server answered
- * to the last of them (answerTo).
+ * requests that carried the call (from the guarded fetch, each with the
+ * response the guard verified, if any), `needsReauth` whether Google refused
+ * the refresh.
  */
-export function classifyError(error: unknown, attempts: Attempt[], needsReauth: boolean, answer: ServerAnswer = null): Outcome {
+export function classifyError(error: unknown, attempts: Attempt[], needsReauth: boolean): Outcome {
   const last = attempts.at(-1)
   // No request that carries the call was even started.
   if (attempts.length === 0) {
@@ -199,15 +163,13 @@ export function classifyError(error: unknown, attempts: Attempt[], needsReauth: 
   }
   const earlierRefused = attempts.slice(0, -1).every(refused)
 
-  // An answer with another id, or two answers: we cannot say which request
-  // the SDK settled with what, so nothing about it counts.
-  if (answer?.kind === 'foreign') return { kind: 'unknown', error: 'foreign_response' }
-
   // A JSON-RPC error counts only if the server really sent it, as the answer
-  // to this request: the code must be the error code in the envelope with
-  // our id, not just in an error the SDK made.
+  // to this request: the code must be the error code of the response that
+  // the guard verified (exactly our id, the only response in the body), not
+  // just in an error the SDK made.
   if (error instanceof ProtocolError && typeof error.code === 'number') {
     const code = error.code
+    const answer = last?.answer
     const serverSent = answer?.kind === 'error' && answer.code === code
     if (FAILED_RPC_CODES.has(code) && last?.state === 'answered' && earlierRefused && serverSent) {
       return { kind: 'failed', error: `rpc_${code}` }
@@ -231,6 +193,9 @@ export function classifyError(error: unknown, attempts: Attempt[], needsReauth: 
 
   // It may have run.
   if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout) return { kind: 'unknown', error: 'timeout' }
+  // An answer that the guard did not show the SDK: incomplete, or not one response with our id.
+  const refusedAnswer = findInChain(error, (item): item is AnswerRefusedError => item instanceof AnswerRefusedError)
+  if (refusedAnswer !== null) return { kind: 'unknown', error: refusedAnswer.problem }
   if (findInChain(error, (item): item is DeadlineError => item instanceof DeadlineError)) return { kind: 'unknown', error: 'timeout' }
   if (findInChain(error, (item): item is ResponseTooLargeError => item instanceof ResponseTooLargeError)) {
     return { kind: 'unknown', error: 'response_too_large' }

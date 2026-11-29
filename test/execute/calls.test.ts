@@ -256,6 +256,20 @@ describe('unknown: it may have run', () => {
     expect(calls()).toBe(1)
   })
 
+  test.each([
+    // JSON.parse keeps the last of two keys; another reader may keep the first.
+    ['two id keys, the sent id last', 'duplicate_id', 'bad_response'],
+    // Both become the sent id as a double; only their text says they are not it.
+    ['the sent id plus a fraction too small for a double', 'fractional_id', 'foreign_response'],
+    ['the sent id written with an exponent', 'exponent_id', 'foreign_response'],
+  ] as const)('a JSON refusal whose envelope has %s decides nothing: unknown', async (_name, toolCall, error) => {
+    h.fake.switches.toolCall = toolCall
+    const { outcome } = await call()
+    expect(outcome).toEqual({ kind: 'unknown', error })
+    expect(h.fake.sentMail).toHaveLength(1)
+    expect(calls()).toBe(1)
+  })
+
   test('an answer longer than 1 MiB is unknown: reading stops at the limit', async () => {
     h.fake.switches.toolCall = 'oversized'
     expect((await call()).outcome).toEqual({ kind: 'unknown', error: 'response_too_large' })
@@ -282,6 +296,12 @@ describe('unknown: it may have run', () => {
     ['a stream cut after a refusal', ['refusal', 'pause', 'cut'], 'stream_broken'],
     ['a stream cut after a success', ['success', 'pause', 'cut'], 'stream_broken'],
     ['a stream left open after a refusal', ['refusal', 'open'], 'timeout'],
+    // The body ends normally, but in the middle of an event: an event-stream
+    // parser drops that event without a word, so the refusal before it
+    // would look like the whole answer.
+    ['a refusal, then an unfinished event, then a normal end', ['refusal', 'unfinished'], 'stream_broken'],
+    ['a refusal, a pause, then an unfinished event', ['refusal', 'pause', 'unfinished'], 'stream_broken'],
+    ['a success, then an unfinished event', ['success', 'unfinished'], 'stream_broken'],
   ] as const)('a streamed answer stays provisional until its stream ends cleanly: %s is unknown', async (_name, stream, error) => {
     h.fake.switches.toolCall = 'stream'
     h.fake.switches.stream = [...stream]

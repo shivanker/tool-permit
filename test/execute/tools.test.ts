@@ -108,6 +108,25 @@ describe('the tool list', () => {
     expect((await changes(connectionId)).map((change) => change.new_hash?.toString('hex'))).toEqual([hashOf(2)])
   })
 
+  // A list is taken as "what the tool server says now" only from a complete,
+  // unambiguous answer: the SDK takes the first answer of a stream and would
+  // not notice what follows it.
+  test.each([
+    ['a first answer, then a stream that breaks off', 'answer_then_cut'],
+    ['a first answer, then a stream that runs over 1 MiB', 'answer_then_oversized'],
+    ['a first answer, then a second answer with another list', 'two_answers'],
+  ] as const)('%s is refused, and the stored list stays as it was', async (_name, toolsList) => {
+    const connectionId = await h.createConnection()
+    await h.executor.refreshTools('alice', connectionId)
+    const before = await connectionRow(h, connectionId)
+    // The first answer differs from what is stored, so storing it would show.
+    h.fake.switches.toolRevision = 1
+    h.fake.switches.toolsList = toolsList
+    await expect(h.executor.refreshTools('alice', connectionId)).rejects.toThrow()
+    expect(await connectionRow(h, connectionId)).toEqual(before)
+    expect(await changes(connectionId)).toEqual([])
+  })
+
   test('a connection of another profile is refused like one that does not exist', async () => {
     const connectionId = await h.createConnection('bob')
     await expect(h.executor.refreshTools('alice', connectionId)).rejects.toMatchObject({ code: 'no_such_connection' })

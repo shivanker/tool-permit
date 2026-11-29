@@ -28,7 +28,16 @@
 // immediately before sending, and sends nothing if that says no. And it
 // records, for each such request, how far it got, which is what decides
 // between `failed` and `unknown` afterwards (see outcome.ts).
+//
+// And it decides what the SDK may read from the MCP endpoint: the SDK never
+// sees an answer from there until the answer is complete and verified. The
+// guard reads the whole body (within the size limit and the deadline) and
+// hands the SDK a new Response made of the same bytes only if the body ended
+// normally and holds exactly one response with exactly the id that was sent
+// (see answer.ts, and checkedAnswer below). Otherwise the request throws, and
+// the SDK has seen nothing of it.
 
+import { type AnswerProblem, checkEventStreamAnswer, checkJsonAnswer, type VerifiedAnswer } from './answer.ts'
 import type { GoogleEndpoints } from './google.ts'
 import { type OnceProgress, sendOnce } from './http.ts'
 
@@ -39,6 +48,21 @@ export class NotSentError extends Error {
   constructor(reason: string, options?: { cause?: unknown }) {
     super(`not sent: ${reason}`, options)
     this.reason = reason
+  }
+}
+
+/**
+ * An answer of the MCP endpoint that the SDK was not shown: it is not one
+ * complete, verified response to the request (see answer.ts). The request
+ * was sent and answered, so for a call this is `unknown`, with `problem` as
+ * the error.
+ */
+export class AnswerRefusedError extends Error {
+  readonly problem: AnswerProblem
+
+  constructor(problem: AnswerProblem, options?: { cause?: unknown }) {
+    super(`answer refused: ${problem}`, options)
+    this.problem = problem
   }
 }
 
@@ -62,22 +86,14 @@ export interface Attempt {
   state: 'in_flight' | 'not_sent' | 'answered' | 'error'
   /** The HTTP status, once answered. */
   status: number | null
-  /**
-   * The JSON-RPC id of the tools/call this request carried, exactly as sent
-   * (a number or a string). Only an answer with exactly this id, of the same
-   * type, can decide the outcome (see upstream.ts).
-   */
+  /** The JSON-RPC id of the tools/call this request carried, exactly as sent (a number or a string). */
   requestId: string | number
   /**
-   * For an answer that came as an event stream: how its body ended, as read
-   * through the guard's own wrapper of it (not as the SDK reports it).
-   * `reading` until the last byte; `ended` when the body ended as HTTP says
-   * a body ends; `broken` for anything else (the connection was cut, the
-   * size limit or the deadline was passed, or the reader gave up). Null for
-   * an answer that is not a stream, whose body the SDK reads whole before it
-   * hands on a message.
+   * The response the guard verified and handed to the SDK, once there is
+   * one: the only answer to this request that the SDK can have seen. Null
+   * until then, and for an answer that carries none (a 401, a 500).
    */
-  stream: { state: 'reading' | 'ended' | 'broken' } | null
+  answer: VerifiedAnswer | null
 }
 
 export interface GuardOptions {
@@ -157,36 +173,6 @@ function bodyText(body: RequestInit['body']): Body | null {
   throw new NotSentError('policy_body')
 }
 
-/**
- * The same bytes, handed on as the reader asks for them, with a record of how
- * the body ended: `ended` only when the source said it was done.
- */
-function watchedBody(body: ReadableStream<Uint8Array>, watch: { state: 'reading' | 'ended' | 'broken' }): ReadableStream<Uint8Array> {
-  const reader = body.getReader()
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      let chunk: Awaited<ReturnType<typeof reader.read>>
-      try {
-        chunk = await reader.read()
-      } catch (error) {
-        watch.state = 'broken'
-        controller.error(error)
-        return
-      }
-      if (chunk.done) {
-        watch.state = 'ended'
-        controller.close()
-      } else {
-        controller.enqueue(chunk.value)
-      }
-    },
-    cancel(reason) {
-      if (watch.state === 'reading') watch.state = 'broken'
-      return reader.cancel(reason)
-    },
-  })
-}
-
 /** The OAuth error codes the token endpoint may answer that the SDK acts on. Anything else is `server_error`. */
 const OAUTH_ERROR_CODES = new Set([
   'invalid_grant',
@@ -228,29 +214,28 @@ function hasBearer(headers: Headers): boolean {
 }
 
 /**
- * What a POST body to the tool server is: not JSON text (refused at the MCP
- * endpoint, so that a call can never slip past the dispatch fence), a
- * tools/call with its id, or another message.
+ * What a POST body to the tool server's MCP endpoint is. The SDK writes it:
+ * one JSON-RPC message. Refused before sending: a body that is not JSON
+ * text (so a call can never slip past the dispatch fence), a batch (its
+ * answers would have several ids to match), and a request whose id is not a
+ * string or a number. `id` is the request's id, or null for a notification;
+ * `call` says whether it is a tools/call.
  */
-function toolCallOf(body: Body | null): { kind: 'not_json' } | { kind: 'other' } | { kind: 'call'; id: string | number } {
-  if (body === null || body.type !== 'text') return { kind: 'not_json' }
+function mcpMessageOf(body: Body | null): { id: null; call: false } | { id: string | number; call: boolean } {
+  if (body === null || body.type !== 'text') throw new NotSentError('policy_body')
   let parsed: unknown
   try {
     parsed = JSON.parse(body.text)
   } catch {
-    return { kind: 'not_json' }
+    throw new NotSentError('policy_body')
   }
-  const isCall = (message: unknown) => (message as { method?: unknown } | null)?.method === 'tools/call'
-  // The SDK sends one message per request. A batch with a call in it would
-  // have several ids to match; it is refused.
-  if (Array.isArray(parsed)) {
-    if (parsed.some(isCall)) throw new NotSentError('policy_batch')
-    return { kind: 'other' }
-  }
-  if (!isCall(parsed)) return { kind: 'other' }
-  const id = (parsed as { id?: unknown }).id
-  if (typeof id !== 'string' && typeof id !== 'number') throw new NotSentError('policy_body')
-  return { kind: 'call', id }
+  if (Array.isArray(parsed)) throw new NotSentError('policy_batch')
+  if (typeof parsed !== 'object' || parsed === null) throw new NotSentError('policy_body')
+  const message = parsed as { method?: unknown; id?: unknown }
+  const call = message.method === 'tools/call'
+  if (message.id === undefined && !call) return { id: null, call: false }
+  if (typeof message.id !== 'string' && typeof message.id !== 'number') throw new NotSentError('policy_body')
+  return { id: message.id, call }
 }
 
 /** The endpoints the guard knows. `document`: protected-resource metadata, discovery, the key list. */
@@ -334,6 +319,64 @@ function callerHeaders(init: RequestInit['headers']): Headers {
   return headers
 }
 
+/** The statuses whose body the SDK reads as the answer to its request: 2xx, and 400 (a JSON-RPC error sent with it). */
+const carriesAnswer = (status: number) => (status >= 200 && status < 300) || status === 400
+
+/**
+ * An answer of the MCP endpoint, read whole and checked, as a new Response
+ * of the same bytes; or a throw, and then the SDK sees nothing of it.
+ *
+ * The body is read to its end first, so the size limit and the deadline
+ * (http.ts) apply to all of it, and a body that breaks off is never handed
+ * on. For a request with an id and a status whose body the SDK reads as the
+ * answer (2xx, 400), the body must then be exactly one response with that id
+ * (answer.ts): as JSON, or as a complete event stream for a 2xx answered as
+ * `text/event-stream` (the SDK reads a 400's body as JSON whatever its
+ * type). Any other content type of a 2xx is refused. A body that is not
+ * UTF-8 is refused. The verified response is recorded on the attempt.
+ *
+ * The new Response says the content type that was checked, so the SDK reads
+ * the body the same way. Other answers (401, 403, 500, ...) carry no answer
+ * for the SDK to take; their bytes are handed on as they came.
+ */
+async function checkedAnswer(
+  response: Response,
+  requestId: string | number | null,
+  attempt: Attempt | null,
+): Promise<Response> {
+  const { status, statusText } = response
+  const type = contentTypeOf(response.headers)
+  const answers = requestId !== null && carriesAnswer(status)
+  const stream = answers && status !== 400 && type === 'text/event-stream'
+  let bytes: Uint8Array
+  try {
+    bytes = new Uint8Array(await response.arrayBuffer())
+  } catch (error) {
+    // A stream that broke off (cut, too long, past the deadline) may have
+    // held anything after the part that came; it decides nothing.
+    if (stream) throw new AnswerRefusedError('stream_broken', { cause: error })
+    throw error
+  }
+  const headers = new Headers(response.headers)
+  if (answers) {
+    let text: string
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      throw new AnswerRefusedError(stream ? 'bad_event' : 'bad_response')
+    }
+    const json = status === 400 || type === 'application/json'
+    if (!stream && !json) throw new AnswerRefusedError('bad_response')
+    const check = stream ? checkEventStreamAnswer(text, requestId) : checkJsonAnswer(text, requestId)
+    if (!check.ok) throw new AnswerRefusedError(check.problem)
+    if (attempt) attempt.answer = check.answer
+    headers.set('content-type', stream ? 'text/event-stream' : 'application/json')
+  }
+  // A status without a body (204, 205) cannot be given one, even an empty one.
+  const body = status === 204 || status === 205 ? null : bytes
+  return new Response(body, { status, statusText, headers })
+}
+
 export function createGuardedFetch(options: GuardOptions): GuardedFetch {
   const connection = new URL(options.connectionUrl)
   const { endpoints } = options
@@ -402,22 +445,16 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     }
     const endpoint = check(url, method, headers, body)
 
-    let callId: string | number | null = null
-    if (endpoint === 'mcp') {
-      // The MCP endpoint: the SDK sends JSON text, and nothing else is let
-      // through, so a call can never slip past the dispatch fence.
-      const toolCall = toolCallOf(body)
-      if (toolCall.kind === 'not_json') throw new NotSentError('policy_body')
-      if (toolCall.kind === 'call') callId = toolCall.id
-    }
+    // The MCP endpoint: which request this is, and its id.
+    const mcp = endpoint === 'mcp' ? mcpMessageOf(body) : null
 
     let attempt: Attempt | null = null
-    if (callId !== null) {
+    if (mcp?.call) {
       if (options.beforeSend === undefined) throw new NotSentError('no_dispatch_fence')
       // The dispatch mark. It must be the last thing before the request goes out.
       if (!(await options.beforeSend())) throw new NotSentError('not_dispatched')
       if (closed) throw new NotSentError('closed')
-      attempt = { state: 'in_flight', status: null, requestId: callId, stream: null }
+      attempt = { state: 'in_flight', status: null, requestId: mcp.id, answer: null }
       options.onAttempt?.(attempt)
     }
 
@@ -452,14 +489,8 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
       throw new RedirectRefusedError(response.status)
     }
     if (endpoint === 'token') return minimalTokenAnswer(response)
-    if (attempt && response.body !== null && contentTypeOf(response.headers) === 'text/event-stream') {
-      // The answer to the call comes as a stream: upstream.ts decides only
-      // once this stream has ended cleanly.
-      const stream: NonNullable<Attempt['stream']> = { state: 'reading' }
-      attempt.stream = stream
-      return new Response(watchedBody(response.body, stream), { status: response.status, statusText: response.statusText, headers: response.headers })
-    }
-    return response
+    if (mcp === null) return response
+    return checkedAnswer(response, mcp.id, attempt)
   }
 
   return {

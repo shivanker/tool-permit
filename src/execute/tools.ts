@@ -61,6 +61,9 @@ export async function refreshTools(ctx: ExecuteContext, profile: string, connect
   const began = await ctx.pool.query<{ now: string }>('SELECT clock_timestamp()::text AS now')
   const startedAt = began.rows[0]!.now
 
+  // The guard shows the SDK only complete answers, each exactly one response
+  // with the id of its request (fetch.ts): a list is never taken from a
+  // stream that breaks off, runs over, or answers twice.
   const guard = createGuardedFetch({ connectionUrl: connection.url, endpoints: ctx.endpoints })
   let fetched: StoredTool[]
   try {

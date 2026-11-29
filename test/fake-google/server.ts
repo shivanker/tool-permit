@@ -97,8 +97,15 @@ export interface FakeGoogleSwitches {
   requestState: 'normal' | 'number' | 'none'
   /** Changes send_message's description, as if Google had changed the tool. */
   toolRevision: number
-  /** `oversized`: tools/list answers more than 1 MiB, chunked. */
-  toolsList: 'normal' | 'oversized'
+  /**
+   * How tools/list answers. `oversized`: more than 1 MiB of JSON, chunked.
+   * The others answer an event stream whose first event is the whole list
+   * under the sent id, followed by: `answer_then_cut`, nothing, and the
+   * connection is closed (the stream does not end); `answer_then_oversized`,
+   * notifications past 1 MiB; `two_answers`, a second answer under the same
+   * id with another list.
+   */
+  toolsList: 'normal' | 'oversized' | 'answer_then_cut' | 'answer_then_oversized' | 'two_answers'
   /** What the MCP endpoint does with a tools/call that carries a good token. */
   toolCall:
     | 'normal'
@@ -123,6 +130,15 @@ export interface FakeGoogleSwitches {
     /** The mail goes out; the answer is -32602 under the sent id as a string ("1" for 1). */
     | 'string_id'
     /**
+     * The mail goes out; the answer is a JSON -32602 whose envelope has two
+     * `id` keys, another id first and the sent id last (JSON.parse keeps the last).
+     */
+    | 'duplicate_id'
+    /** The mail goes out; the answer is a JSON -32602 whose id is the sent id plus 1e-16, which rounds to the sent id. */
+    | 'fractional_id'
+    /** The mail goes out; the answer is a JSON -32602 whose id is the sent id written with an exponent (`1e0` for 1). */
+    | 'exponent_id'
+    /**
      * The mail goes out; the answer is a stream whose first event is an
      * unrelated -32602 error (id plus 1000), then an answer with the sent id
      * whose result the SDK cannot read.
@@ -139,10 +155,12 @@ export interface FakeGoogleSwitches {
    * `success` (a result under the sent id), `malformed` (an event whose data
    * is not JSON), `pause` (100 ms, so that the client has handled what came
    * before), `cut` (the connection is closed: the stream does not end),
-   * `open` (nothing more is sent, and the stream is left open). Without
-   * `cut` or `open` the stream ends as it should.
+   * `open` (nothing more is sent, and the stream is left open),
+   * `unfinished` (a success under the sent id without the blank line that
+   * ends an event: a parser drops it when the body ends). Without `cut` or
+   * `open` the stream ends as it should.
    */
-  stream: ('refusal' | 'success' | 'malformed' | 'pause' | 'cut' | 'open')[]
+  stream: ('refusal' | 'success' | 'malformed' | 'pause' | 'cut' | 'open' | 'unfinished')[]
   /** Answer 401 to every tools/call, whatever the token. */
   rejectAllTokens: boolean
   /** Answer the MCP endpoint as Server-Sent Events instead of JSON. Google does both. */
@@ -680,6 +698,18 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         return sendRpc(res, 200, rpcResult(otherId, result))
       case 'string_id':
         return sendRpc(res, 200, rpcError(String(id), -32602, 'Invalid params'))
+      case 'duplicate_id':
+      case 'fractional_id':
+      case 'exponent_id': {
+        // Written by hand: JSON.stringify cannot write these ids.
+        const written =
+          fake.switches.toolCall === 'duplicate_id'
+            ? `"id":${JSON.stringify(otherId)},"id":${JSON.stringify(id)}`
+            : fake.switches.toolCall === 'fractional_id'
+              ? `"id":${String(id)}.0000000000000001`
+              : `"id":${String(id)}e0`
+        return send(res, 200, `{"jsonrpc":"2.0",${written},"error":{"code":-32602,"message":"Invalid params"}}`)
+      }
       case 'oversized':
         // Chunked: no content-length, so only counting the bytes can stop it.
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -717,6 +747,8 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       if (step === 'refusal') res.write(event(JSON.stringify(rpcError(id, -32602, 'Invalid params'))))
       if (step === 'success') res.write(event(JSON.stringify(rpcResult(id, result))))
       if (step === 'malformed') res.write(event('{"jsonrpc":"2.0","id":'))
+      // One line feed, not two: the event is never finished.
+      if (step === 'unfinished') res.write(`event: message\ndata: ${JSON.stringify(rpcResult(id, result))}\n`)
       // Long enough for the client to have handled what came before.
       if (step === 'pause') await new Promise((resolve) => setTimeout(resolve, 100))
       // Once what came before has left, the connection goes: no end of the chunked body.
@@ -846,6 +878,45 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     return sendMail(req, res, id, access.account, tool, args)
   }
 
+  // tools/list, with the `toolsList` switch.
+  const toolsListAnswer = (req: IncomingMessage, res: ServerResponse, message: Record<string, unknown>) => {
+    const id = message.id
+    if (fake.switches.toolsList === 'oversized') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      // A well-formed list, only too long.
+      res.write(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":[`)
+      for (let index = 0; index < 18; index++) res.write(`${index === 0 ? '' : ','}{"name":"tool_${index}","description":"${'x'.repeat(64 * 1024)}","inputSchema":{"type":"object"}}`)
+      res.end(']}}')
+      return
+    }
+    const list = (tools: Record<string, unknown>[]) => rpcResult(id, { resultType: 'complete', ttlMs: 0, cacheScope: 'private', tools })
+    const event = (payload: unknown) => `event: message\ndata: ${JSON.stringify(payload)}\n\n`
+    const tools = toolList(fake.switches.toolRevision)
+    switch (fake.switches.toolsList) {
+      case 'answer_then_cut':
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+        return void res.write(event(list(tools)), () => req.socket.destroy())
+      case 'answer_then_oversized': {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+        res.write(event(list(tools)))
+        const progress = { jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: 'x'.repeat(64 * 1024) } }
+        for (let index = 0; index < 18; index++) res.write(event(progress))
+        return void res.end()
+      }
+      case 'two_answers':
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+        return void res.end(event(list(tools)) + event(list(toolList(fake.switches.toolRevision + 1))))
+      default:
+        break
+    }
+    // Google answers tools/list without a token.
+    const answer = list(tools)
+    const hold = toolsListHold
+    toolsListHold = null
+    if (hold === null) return sendRpc(res, 200, answer)
+    return hold().then(() => sendRpc(res, 200, answer))
+  }
+
   const mcp = (req: IncomingMessage, rec: RecordedRequest, res: ServerResponse) => {
     // Google's MCP servers are stateless and POST only.
     if (rec.method !== 'POST') return send(res, 405, { error: { code: 405, message: 'Method Not Allowed' } }, { allow: 'POST' })
@@ -887,22 +958,8 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
             capabilities: { tools: {} },
           }),
         )
-      case 'tools/list': {
-        if (fake.switches.toolsList === 'oversized') {
-          res.writeHead(200, { 'content-type': 'application/json' })
-          // A well-formed list, only too long.
-          res.write(`{"jsonrpc":"2.0","id":${JSON.stringify(message.id)},"result":{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":[`)
-          for (let index = 0; index < 18; index++) res.write(`${index === 0 ? '' : ','}{"name":"tool_${index}","description":"${'x'.repeat(64 * 1024)}","inputSchema":{"type":"object"}}`)
-          res.end(']}}')
-          return
-        }
-        // Google answers tools/list without a token.
-        const answer = rpcResult(message.id, { resultType: 'complete', ttlMs: 0, cacheScope: 'private', tools: toolList(fake.switches.toolRevision) })
-        const hold = toolsListHold
-        toolsListHold = null
-        if (hold === null) return sendRpc(res, 200, answer)
-        return hold().then(() => sendRpc(res, 200, answer))
-      }
+      case 'tools/list':
+        return toolsListAnswer(req, res, message)
       case 'tools/call':
         return toolsCall(req, rec, res, message)
       default:
