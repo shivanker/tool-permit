@@ -1,7 +1,7 @@
 // refreshTools: the tool list, its hashes, and the record of what changed.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
-import { toolDefinitionHash } from '../../src/execute/tool-hash.ts'
+import { toolDefinitionHash } from '../../src/core/hash.ts'
 import { toolList } from '../fake-google/tools.ts'
 import { connectionRow, expectCleanLog, type Harness, policyVersion, startHarness } from './harness.ts'
 

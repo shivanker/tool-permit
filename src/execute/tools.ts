@@ -13,7 +13,7 @@ import { ConnectError } from '../core/types.ts'
 import { tx } from '../db.ts'
 import { connectClient, type ExecuteContext, loadConnection } from './context.ts'
 import { createGuardedFetch } from './fetch.ts'
-import { toolDefinitionHash } from './tool-hash.ts'
+import { toolDefinitionHash } from '../core/hash.ts'
 
 const LIST_TIMEOUT_MS = 30_000
 
