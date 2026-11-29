@@ -114,8 +114,12 @@ export interface FakeGoogleSwitches {
   rejectAllTokens: boolean
   /** Answer the MCP endpoint as Server-Sent Events instead of JSON. Google does both. */
   sse: boolean
-  /** What the token endpoint does with a refresh. `status_421`: HTTP 421 to the first refresh, then normal. */
-  refresh: 'normal' | 'invalid_grant' | 'status_421'
+  /**
+   * What the token endpoint does with a refresh. `status_421`: HTTP 421 to the
+   * first refresh, then normal. `malformed_error`: an error page that is not
+   * an OAuth error. `not_json`: a 200 that is not JSON.
+   */
+  refresh: 'normal' | 'invalid_grant' | 'status_421' | 'malformed_error' | 'not_json'
   /** What the token endpoint does with an authorization code. */
   codeExchange: 'normal' | 'no_refresh_token' | 'no_id_token' | 'redirect'
   /** How the id_token is made. */
@@ -432,10 +436,15 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     return token
   }
 
+  // Error descriptions carry a value that is registered as a secret: the
+  // provider's text must never reach a log or the console (the SDK writes it
+  // to console.warn if it sees it).
+  const described = (text: string) => `${text} [${issue('desc-')}]`
+
   const token = async (req: RecordedRequest, res: ServerResponse) => {
     const form = (req.body ?? {}) as Record<string, string>
-    if (tokenClient(req, form) === null) return send(res, 401, { error: 'invalid_client', error_description: 'Unauthorized' })
-    const grant = (error: string, description: string) => send(res, 400, { error, error_description: description })
+    if (tokenClient(req, form) === null) return send(res, 401, { error: 'invalid_client', error_description: described('Unauthorized') })
+    const grant = (error: string, description: string) => send(res, 400, { error, error_description: described(description) })
 
     if (form.grant_type === 'authorization_code') {
       if (fake.switches.codeExchange === 'redirect') {
@@ -475,6 +484,8 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         fake.switches.refresh = 'normal'
         return send(res, 421, { error: 'misdirected_request' })
       }
+      if (fake.switches.refresh === 'malformed_error') return send(res, 400, `<html><body>Error ${issue('page-')}</body></html>`)
+      if (fake.switches.refresh === 'not_json') return send(res, 200, `access_token=${issue('ya29.a0')}&oops`)
       const refresh = refreshTokens.get(form.refresh_token ?? '')
       if (fake.switches.refresh === 'invalid_grant' || !refresh) {
         return grant('invalid_grant', 'Token has been expired or revoked.')

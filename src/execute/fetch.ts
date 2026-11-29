@@ -138,6 +138,42 @@ function bodyText(body: RequestInit['body']): Body | null {
   throw new NotSentError('policy_body')
 }
 
+/** The OAuth error codes the token endpoint may answer that the SDK acts on. Anything else is `server_error`. */
+const OAUTH_ERROR_CODES = new Set([
+  'invalid_grant',
+  'invalid_client',
+  'invalid_request',
+  'unauthorized_client',
+  'unsupported_grant_type',
+  'invalid_scope',
+])
+
+/**
+ * The token endpoint's answer, with any error cut down to its code. The SDK
+ * writes the provider's error_description, and for a body it cannot read the
+ * raw body, to console.warn, past our logger; and a body that is not JSON
+ * would end up in a SyntaxError's message. So the SDK only ever sees a
+ * well-formed token answer or `{"error": "<code>"}`.
+ */
+async function minimalTokenAnswer(response: Response): Promise<Response> {
+  const text = await response.text()
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    parsed = undefined
+  }
+  const object = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null
+  const headers = { 'content-type': 'application/json' }
+  if (response.ok && object !== null && object.error === undefined) {
+    return new Response(text, { status: response.status, headers })
+  }
+  const error = typeof object?.error === 'string' && OAUTH_ERROR_CODES.has(object.error) ? object.error : 'server_error'
+  // A 2xx that is not a token answer is an error all the same.
+  const status = response.ok ? 502 : response.status
+  return new Response(JSON.stringify({ error }), { status, headers })
+}
+
 function hasBearer(headers: Headers): boolean {
   return /^\s*bearer\s/i.test(headers.get('authorization') ?? '')
 }
@@ -278,6 +314,7 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
       await response.body?.cancel().catch(() => {})
       throw new RedirectRefusedError(response.status)
     }
+    if (url.href === endpoints.tokenEndpoint) return minimalTokenAnswer(response)
     return response
   }
 

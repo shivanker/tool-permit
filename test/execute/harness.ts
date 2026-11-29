@@ -2,6 +2,7 @@
 // wired to both, and a captured log.
 
 import { randomBytes } from 'node:crypto'
+import { inspect } from 'node:util'
 import { expect } from 'vitest'
 import type { Config } from '../../src/config.ts'
 import { createLogger } from '../../src/core/log.ts'
@@ -12,6 +13,28 @@ import { syncProfiles } from '../../src/migrate.ts'
 import { type FakeGoogle, signIn, startFakeGoogle } from '../fake-google/server.ts'
 import { testConfig } from '../helpers/config.ts'
 import { createTestDatabase, type TestDatabase } from '../helpers/db.ts'
+
+/**
+ * Everything written to the console or to stderr in this test file: the SDK
+ * writes some errors there, past our logger. Captured once per worker (each
+ * test file runs in its own), and checked by expectCleanLog.
+ */
+const consoleLines: string[] = []
+for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+  const original = console[method].bind(console)
+  console[method] = (...args: unknown[]) => {
+    consoleLines.push(args.map((arg) => (typeof arg === 'string' ? arg : inspect(arg))).join(' '))
+    original(...args)
+  }
+}
+const writeStderr = process.stderr.write.bind(process.stderr)
+process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => {
+  consoleLines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk as Uint8Array).toString('utf8'))
+  return (writeStderr as (...a: unknown[]) => boolean)(chunk, ...rest)
+}) as typeof process.stderr.write
+
+/** What the console and stderr received so far in this file. */
+export const capturedConsole = (): readonly string[] => consoleLines
 
 export interface Harness {
   db: TestDatabase
@@ -113,6 +136,13 @@ export function expectCleanLog(harness: Harness): void {
     }
     // Each line is one JSON object with an event name.
     expect(typeof (JSON.parse(line) as { event?: unknown }).event).toBe('string')
+  }
+  // The console and stderr too: the SDK writes there, past our logger.
+  for (const line of consoleLines) {
+    for (const secret of secrets) {
+      // The secret is not printed: the message names only where it was found.
+      if (line.includes(secret)) throw new Error(`the console received a secret or an argument (${line.length} characters)`)
+    }
   }
 }
 

@@ -95,6 +95,20 @@ describe('refresh', () => {
     expect(h.fake.sentMail).toHaveLength(0)
   })
 
+  test.each(['invalid_grant', 'malformed_error', 'not_json'] as const)(
+    'a token endpoint that answers %s: the provider\'s text reaches neither the log nor the console',
+    async (refresh) => {
+      const { connectionId, generation } = await connected()
+      h.fake.expireAccessTokens()
+      h.fake.switches.refresh = refresh
+      const outcome = await send(connectionId, generation, h.counter().beforeSend)
+      expect(outcome.kind).toBe('failed')
+      expect(h.fake.sentMail).toHaveLength(0)
+      // Checked here and not only at the end, so a failure names this case.
+      expectCleanLog(h)
+    },
+  )
+
   test('a refused refresh does not mark a newer sign-in needs_reauth', async () => {
     const { connectionId, generation } = await connected()
     h.fake.expireAccessTokens()
