@@ -227,6 +227,20 @@ describe('unknown: it may have run', () => {
     expect(h.fake.sentMail).toHaveLength(0)
   })
 
+  test.each([
+    ['another id', 'wrong_id'],
+    ['the sent id as another type', 'string_id'],
+    ['an unrelated error line before the real answer, in a stream', 'stray_error_line'],
+  ] as const)('an answer with %s decides nothing: unknown, and quickly', async (_name, toolCall) => {
+    h.fake.switches.toolCall = toolCall
+    const started = Date.now()
+    const { outcome } = await call({ timeoutMs: 5_000 })
+    expect(outcome).toEqual({ kind: 'unknown', error: 'foreign_response' })
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect(h.fake.sentMail).toHaveLength(1)
+    expect(calls()).toBe(1)
+  })
+
   test('a redirect is not followed and is unknown', async () => {
     h.fake.switches.toolCall = 'redirect'
     expect((await call()).outcome).toEqual({ kind: 'unknown', error: 'redirect' })

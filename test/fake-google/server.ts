@@ -110,6 +110,16 @@ export interface FakeGoogleSwitches {
      * after a 421; tool-permit must not.
      */
     | 'status_421'
+    /** The mail goes out; the answer carries another id (a number, the sent id plus 1000). */
+    | 'wrong_id'
+    /** The mail goes out; the answer is -32602 under the sent id as a string ("1" for 1). */
+    | 'string_id'
+    /**
+     * The mail goes out; the answer is a stream whose first event is an
+     * unrelated -32602 error (id plus 1000), then an answer with the sent id
+     * whose result the SDK cannot read.
+     */
+    | 'stray_error_line'
   /** Answer 401 to every tools/call, whatever the token. */
   rejectAllTokens: boolean
   /** Answer the MCP endpoint as Server-Sent Events instead of JSON. Google does both. */
@@ -565,7 +575,22 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       return
     }
     const message = { id: random(12), threadId: random(12), labelIds: ['SENT'], viewUrl: 'https://mail.google.com/mail/u/0/#sent' }
-    sendRpc(res, 200, rpcResult(id, { resultType: 'complete', content: [{ type: 'text', text: JSON.stringify(message) }], structuredContent: message }))
+    const result = { resultType: 'complete', content: [{ type: 'text', text: JSON.stringify(message) }], structuredContent: message }
+    const otherId = typeof id === 'number' ? id + 1000 : `${String(id)}-other`
+    switch (fake.switches.toolCall) {
+      case 'wrong_id':
+        return sendRpc(res, 200, rpcResult(otherId, result))
+      case 'string_id':
+        return sendRpc(res, 200, rpcError(String(id), -32602, 'Invalid params'))
+      case 'stray_error_line': {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+        res.write(`event: message\ndata: ${JSON.stringify(rpcError(otherId, -32602, 'Invalid params'))}\n\n`)
+        res.end(`event: message\ndata: ${JSON.stringify(rpcResult(id, { resultType: 'complete', content: 'sent' }))}\n\n`)
+        return
+      }
+      default:
+        return sendRpc(res, 200, rpcResult(id, result))
+    }
   }
 
   const toolsCall = (req: IncomingMessage, rec: RecordedRequest, res: ServerResponse, rpc: Record<string, unknown>) => {

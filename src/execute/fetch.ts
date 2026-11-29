@@ -57,11 +57,11 @@ export interface Attempt {
   /** The HTTP status, once answered. */
   status: number | null
   /**
-   * The JSON-RPC error code in the answer's body, if the body is one. Read
-   * from a copy of the body, so that a ProtocolError from the SDK can be told
-   * apart from one the server sent.
+   * The JSON-RPC id of the tools/call this request carried, exactly as sent
+   * (a number or a string). Only an answer with exactly this id, of the same
+   * type, can decide the outcome (see upstream.ts).
    */
-  rpcErrorCode: Promise<number | null>
+  requestId: string | number
 }
 
 export interface GuardOptions {
@@ -179,40 +179,29 @@ function hasBearer(headers: Headers): boolean {
 }
 
 /**
- * Whether a request body is a JSON-RPC tools/call. Null if the body is not a
- * JSON string, which the SDK always sends: such a POST to the tool server is
- * refused, so that a call can never slip past the dispatch fence.
+ * What a POST body to the tool server is: not JSON text (refused at the MCP
+ * endpoint, so that a call can never slip past the dispatch fence), a
+ * tools/call with its id, or another message.
  */
-function isToolCall(body: unknown): boolean | null {
-  if (typeof body !== 'string') return null
+function toolCallOf(body: Body | null): { kind: 'not_json' } | { kind: 'other' } | { kind: 'call'; id: string | number } {
+  if (body === null || body.type !== 'text') return { kind: 'not_json' }
+  let parsed: unknown
   try {
-    const parsed = JSON.parse(body) as unknown
-    const messages = Array.isArray(parsed) ? parsed : [parsed]
-    return messages.some((message) => (message as { method?: unknown } | null)?.method === 'tools/call')
+    parsed = JSON.parse(body.text)
   } catch {
-    return null
+    return { kind: 'not_json' }
   }
-}
-
-/** The JSON-RPC error code in a JSON body or in the data lines of an SSE body, or null. */
-async function rpcErrorCodeOf(response: Response): Promise<number | null> {
-  const text = await response.text()
-  const type = response.headers.get('content-type') ?? ''
-  const candidates = type.includes('text/event-stream')
-    ? text
-        .split('\n')
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5))
-    : [text]
-  for (const candidate of candidates) {
-    try {
-      const code = (JSON.parse(candidate) as { error?: { code?: unknown } } | null)?.error?.code
-      if (typeof code === 'number') return code
-    } catch {
-      // not JSON; try the next line
-    }
+  const isCall = (message: unknown) => (message as { method?: unknown } | null)?.method === 'tools/call'
+  // The SDK sends one message per request. A batch with a call in it would
+  // have several ids to match; it is refused.
+  if (Array.isArray(parsed)) {
+    if (parsed.some(isCall)) throw new NotSentError('policy_batch')
+    return { kind: 'other' }
   }
-  return null
+  if (!isCall(parsed)) return { kind: 'other' }
+  const id = (parsed as { id?: unknown }).id
+  if (typeof id !== 'string' && typeof id !== 'number') throw new NotSentError('policy_body')
+  return { kind: 'call', id }
 }
 
 export function createGuardedFetch(options: GuardOptions): GuardedFetch {
@@ -267,26 +256,26 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
       headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
     }
 
-    let carriesCall = false
+    let callId: string | number | null = null
     if (method === 'POST' && url.origin === connection.origin) {
-      const toolCall = isToolCall(body?.type === 'text' ? body.text : undefined)
+      const toolCall = toolCallOf(body)
       if (url.pathname === connection.pathname) {
         // The MCP endpoint: the SDK sends JSON text, and nothing else is let through.
-        if (toolCall === null) throw new NotSentError('policy_body')
-        carriesCall = toolCall
-      } else if (toolCall === true) {
+        if (toolCall.kind === 'not_json') throw new NotSentError('policy_body')
+        if (toolCall.kind === 'call') callId = toolCall.id
+      } else if (toolCall.kind === 'call') {
         // A call to another path of the tool server's origin: not ours.
         throw new NotSentError('policy_path')
       }
     }
 
     let attempt: Attempt | null = null
-    if (carriesCall) {
+    if (callId !== null) {
       if (options.beforeSend === undefined) throw new NotSentError('no_dispatch_fence')
       // The dispatch mark. It must be the last thing before the request goes out.
       if (!(await options.beforeSend())) throw new NotSentError('not_dispatched')
       if (closed) throw new NotSentError('closed')
-      attempt = { state: 'in_flight', status: null, rpcErrorCode: Promise.resolve(null) }
+      attempt = { state: 'in_flight', status: null, requestId: callId }
       options.onAttempt?.(attempt)
     }
 
@@ -306,8 +295,6 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     if (attempt) {
       attempt.state = 'answered'
       attempt.status = response.status
-      // A copy of the body, read on the side; the SDK reads the original.
-      attempt.rpcErrorCode = rpcErrorCodeOf(response.clone()).catch(() => null)
     }
     // http.ts never follows a redirect; the 3xx comes back here and is refused.
     if (response.status >= 300 && response.status < 400) {

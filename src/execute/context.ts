@@ -55,6 +55,8 @@ export async function connectClient(
   url: string,
   fetch: FetchLike,
   authProvider?: OAuthClientProvider,
+  /** Sees every JSON-RPC message the SDK receives, before the SDK handles it. */
+  observe?: (message: unknown) => void,
 ): Promise<Client> {
   const client = new Client(
     { name: 'tool-permit', version: '2' },
@@ -79,5 +81,14 @@ export async function connectClient(
   await client.connect(transport, {
     prior: { kind: 'modern', discover: { supportedVersions: [PROTOCOL_VERSION], capabilities: { tools: {} } } },
   })
+  if (observe !== undefined) {
+    // connect() installed the SDK's handler; ours runs first and hands on
+    // the same message. Each answer the SDK acts on passes through here.
+    const deliver = transport.onmessage
+    transport.onmessage = (message) => {
+      observe(message)
+      deliver?.(message)
+    }
+  }
   return client
 }

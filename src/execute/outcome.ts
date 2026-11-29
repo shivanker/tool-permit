@@ -132,6 +132,36 @@ export function classifyResult(result: unknown): Outcome {
   return { kind: 'succeeded', result: toolResult }
 }
 
+/**
+ * The tool server's answer to the request that carried the call, as the SDK
+ * received it: a result or an error, read from the envelope whose id is
+ * exactly the one sent. `foreign`: a response with another id (or the same
+ * value as another type, which the SDK would still take for ours), or a
+ * second response. null: no response arrived.
+ */
+export type ServerAnswer = { kind: 'result'; result: unknown } | { kind: 'error'; code: unknown } | { kind: 'foreign' } | null
+
+/**
+ * Reads the answer from the JSON-RPC messages the SDK received, in order.
+ * Messages that are not responses (requests or notifications from the
+ * server) do not answer anything and are skipped.
+ */
+export function answerTo(messages: readonly unknown[], requestId: string | number | undefined): ServerAnswer {
+  let answer: ServerAnswer = null
+  for (const message of messages) {
+    if (!isObject(message) || !('id' in message) || !('result' in message || 'error' in message)) continue
+    // Exactly our id, of the same type: the SDK looks an answer up by
+    // Number(id), so "1" would settle the request sent as 1.
+    if (requestId === undefined || typeof message.id !== typeof requestId || message.id !== requestId) return { kind: 'foreign' }
+    if (answer !== null) return { kind: 'foreign' }
+    answer =
+      'error' in message
+        ? { kind: 'error', code: isObject(message.error) ? message.error.code : undefined }
+        : { kind: 'result', result: message.result }
+  }
+  return answer
+}
+
 function findInChain<T>(error: unknown, test: (item: unknown) => item is T): T | null {
   let current: unknown = error
   for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth++) {
@@ -150,9 +180,10 @@ const CONNECTION_LOST_CODES = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE', 
 /**
  * Classifies an error thrown while sending the call. `attempts` are the
  * requests that carried the call (from the guarded fetch), `needsReauth`
- * whether Google refused the refresh.
+ * whether Google refused the refresh, `answer` what the tool server answered
+ * to the last of them (answerTo).
  */
-export async function classifyError(error: unknown, attempts: Attempt[], needsReauth: boolean): Promise<Outcome> {
+export function classifyError(error: unknown, attempts: Attempt[], needsReauth: boolean, answer: ServerAnswer = null): Outcome {
   const last = attempts.at(-1)
   // No request that carries the call was even started.
   if (attempts.length === 0) {
@@ -161,11 +192,17 @@ export async function classifyError(error: unknown, attempts: Attempt[], needsRe
   }
   const earlierRefused = attempts.slice(0, -1).every(refused)
 
-  // A JSON-RPC error counts only if the server really sent it: the code must
-  // be in the body of the last answer, not just in an error the SDK made.
+  // An answer with another id, or two answers: we cannot say which request
+  // the SDK settled with what, so nothing about it counts.
+  if (answer?.kind === 'foreign') return { kind: 'unknown', error: 'foreign_response' }
+
+  // A JSON-RPC error counts only if the server really sent it, as the answer
+  // to this request: the code must be the error code in the envelope with
+  // our id, not just in an error the SDK made.
   if (error instanceof ProtocolError && typeof error.code === 'number') {
     const code = error.code
-    if (FAILED_RPC_CODES.has(code) && last?.state === 'answered' && earlierRefused && (await last.rpcErrorCode) === code) {
+    const serverSent = answer?.kind === 'error' && answer.code === code
+    if (FAILED_RPC_CODES.has(code) && last?.state === 'answered' && earlierRefused && serverSent) {
       return { kind: 'failed', error: `rpc_${code}` }
     }
     return { kind: 'unknown', error: `rpc_${code}` }

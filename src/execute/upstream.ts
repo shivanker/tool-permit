@@ -17,7 +17,7 @@ import { tx } from '../db.ts'
 import { connectClient, type ExecuteContext, loadConnection } from './context.ts'
 import { type Attempt, createGuardedFetch } from './fetch.ts'
 import { createRunProvider } from './oauth.ts'
-import { ALLOW_ONCE, CONFIRMATION_KEY, classifyError, classifyResult } from './outcome.ts'
+import { ALLOW_ONCE, answerTo, CONFIRMATION_KEY, classifyError, classifyResult } from './outcome.ts'
 import { readTokens, updateTokens } from './vault.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -104,17 +104,34 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
     params.inputResponses = { [CONFIRMATION_KEY]: { action: 'accept', content: { [CONFIRMATION_KEY]: ALLOW_ONCE } } }
   }
 
+  // Every JSON-RPC message the SDK receives, in order. The outcome is read
+  // from the one whose id is exactly that of the request we sent, not from
+  // whatever the SDK settled the request with (it matches ids by Number(id)).
+  const received: unknown[] = []
+  // A response with another id ends the wait at once: it decides nothing.
+  const stop = new AbortController()
+  const observe = (message: unknown) => {
+    received.push(message)
+    if (answerTo(received, attempts.at(-1)?.requestId)?.kind === 'foreign') stop.abort(new Error('a response with another id'))
+  }
+
   let outcome: Outcome
   try {
-    const client = await connectClient(connection.url, guard.fetch, provider)
+    const client = await connectClient(connection.url, guard.fetch, provider, observe)
     try {
       // allowInputRequired: Google's form comes back to us instead of being
       // answered by the SDK.
-      const result = await client.request({ method: 'tools/call', params } as never, {
+      await client.request({ method: 'tools/call', params } as never, {
         allowInputRequired: true,
         timeout: request.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        signal: stop.signal,
       })
-      outcome = classifyResult(result)
+      // The SDK accepted an answer. Classify the raw result in the envelope
+      // with our id: the SDK's decoded copy drops fields it does not expect.
+      const answer = answerTo(received, attempts.at(-1)?.requestId)
+      if (answer?.kind === 'result') outcome = classifyResult(answer.result)
+      else if (answer?.kind === 'foreign') outcome = { kind: 'unknown', error: 'foreign_response' }
+      else outcome = { kind: 'unknown', error: 'bad_response' }
     } finally {
       // Nothing more goes out for this call, even if the SDK still had a
       // retry on its way.
@@ -124,7 +141,7 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
   } catch (error) {
     guard.close()
     const needsReauth = state.refreshRefused && !state.clientRefused
-    outcome = await classifyError(error, attempts, needsReauth)
+    outcome = classifyError(error, attempts, needsReauth, answerTo(received, attempts.at(-1)?.requestId))
     if (!(outcome.kind === 'failed' && outcome.error === 'not_dispatched')) {
       ctx.log.warn('execute.call_error', { profile, connection: connectionId, error: errorName(error), attempts: attempts.length })
     }
