@@ -1,0 +1,77 @@
+import { describe, expect, it } from 'vitest'
+import { strictParse } from './strict-json.ts'
+
+describe('strictParse', () => {
+  it('parses one JSON value', () => {
+    expect(strictParse('{"a":1,"b":[true,null,"x"],"c":{"d":2.5}}')).toEqual({
+      ok: true,
+      value: { a: 1, b: [true, null, 'x'], c: { d: 2.5 } },
+    })
+    expect(strictParse(' "text" ')).toEqual({ ok: true, value: 'text' })
+    expect(strictParse('7')).toEqual({ ok: true, value: 7 })
+  })
+
+  it('refuses a key that repeats with different values', () => {
+    expect(strictParse('{"to":"a@x.test","to":"b@x.test"}')).toEqual({ ok: false, error: 'repeated_key' })
+  })
+
+  it('refuses a key that repeats with equal values', () => {
+    expect(strictParse('{"to":"a","to":"a"}')).toEqual({ ok: false, error: 'repeated_key' })
+  })
+
+  it('refuses a key that repeats deep inside objects and arrays', () => {
+    expect(strictParse('{"params":{"arguments":{"x":{"subject":"a","subject":"b"}}}}')).toEqual({
+      ok: false,
+      error: 'repeated_key',
+    })
+    expect(strictParse('[1,{"a":[{"k":1,"k":1}]}]')).toEqual({ ok: false, error: 'repeated_key' })
+  })
+
+  it('refuses keys that are equal only after decoding escapes', () => {
+    expect(strictParse('{"a":1,"\\u0061":2}')).toEqual({ ok: false, error: 'repeated_key' })
+    expect(strictParse('{"\\/":1,"/":2}')).toEqual({ ok: false, error: 'repeated_key' })
+  })
+
+  it('allows the same key in different objects', () => {
+    expect(strictParse('{"a":{"k":1},"b":{"k":2},"c":[{"k":3},{"k":4}]}').ok).toBe(true)
+  })
+
+  it('reads __proto__ as an ordinary key and refuses it twice', () => {
+    const result = strictParse('{"__proto__":{"polluted":true}}')
+    expect(result.ok).toBe(true)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    if (result.ok) expect(Object.keys(result.value as object)).toEqual(['__proto__'])
+    expect(strictParse('{"__proto__":1,"__proto__":1}')).toEqual({ ok: false, error: 'repeated_key' })
+  })
+
+  it('parses a batch: refusing batches is the caller\'s job', () => {
+    expect(strictParse('[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]').ok).toBe(true)
+  })
+
+  it.each([
+    ['a comment', '{"a":1 /* x */}'],
+    ['a line comment', '// x\n{"a":1}'],
+    ['a trailing comma in an object', '{"a":1,}'],
+    ['a trailing comma in an array', '[1,2,]'],
+    ['two values', '{"a":1} {"b":2}'],
+    ['a value and text after it', '{"a":1}x'],
+    ['empty text', ''],
+    ['only spaces', '   '],
+    ['NaN', 'NaN'],
+    ['Infinity', '{"a":Infinity}'],
+    ['single quotes', "{'a':1}"],
+    ['a key without quotes', '{a:1}'],
+    ['a byte order mark', '﻿{}'],
+    ['a control character in a string', '"a\u0001b"'],
+    ['an unclosed object', '{"a":1'],
+    ['a leading zero', '[01]'],
+    ['a hex number', '0x10'],
+  ])('refuses %s', (_name, text) => {
+    expect(strictParse(text)).toEqual({ ok: false, error: 'invalid_json' })
+  })
+
+  it('does not throw on very deep nesting', () => {
+    const text = '['.repeat(200_000) + ']'.repeat(200_000)
+    expect(() => strictParse(text)).not.toThrow()
+  })
+})
