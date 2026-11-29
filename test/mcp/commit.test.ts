@@ -131,7 +131,26 @@ describe('the answer to a new call\'s COMMIT is lost', () => {
     const check = await post(appWith(w.deps, db.pool), 'alice', w.agent.key, callRequest('check_call', { id }))
     expect(check.body?.result?.isError).toBe(true)
     expect(resultText(check)).toContain('There is no such call')
-    expect(resultText(check)).toContain('you may send that call again')
+    expect(resultText(check)).toContain('If an earlier answer to this same agent key said that it was not certain')
+    expect(resultText(check)).toContain('you may send it again')
+  })
+
+  it('the permission to send again is only for the agent key that got "not certain", for that id; anyone else is told to ask the user', async () => {
+    const w = await world()
+    const answer = await post(appWith(w.deps, lossyPool(isCommit(), 'after_commit', true)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    const text = resultText(answer)
+    expect(text).toContain('with the same agent key as this request')
+    expect(text).toContain('ask the user before you send the call again')
+    const id = /Call id: ([0-9a-f-]{36})/.exec(text)?.[1]
+    // The call is stored. The same client with another agent's key cannot see it.
+    expect((await callRows(db.pool, w.agent.id)).map((row) => row.id)).toEqual([id])
+    const other = await makeKeyedAgent(db.pool, 'alice', `other-${randomBytes(3).toString('hex')}`)
+    const check = await post(appWith(w.deps, db.pool), 'alice', other.key, callRequest('check_call', { id }))
+    const checkText = resultText(check)
+    expect(checkText).toContain('There is no such call')
+    expect(checkText).toContain('stored for this agent (the agent key of this request)')
+    expect(checkText).toContain('In every other case this answer does not mean that you may send a call again: ask the user before you do.')
+    expect(checkText).not.toContain('nothing ran')
   })
 
   it('the commit went through and the database answers again at once: the endpoint finds the call and holds as usual', async () => {

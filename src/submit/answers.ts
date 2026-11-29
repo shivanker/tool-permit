@@ -96,13 +96,18 @@ export const CHECK_CALL_BAD_ARGUMENTS = errorResult(
 
 /**
  * The store waits for any creation of this agent's that is still committing
- * before it says this (getAgentCall), so "no such call" is certain, also for
- * the id of an answer that said it was not certain whether a call was stored.
+ * before it says this (getAgentCall), so "no such call" is certain for this
+ * agent, also for the id of an answer that said it was not certain whether a
+ * call was stored. It is not certain for anyone else: a call of another
+ * agent (another key) reads exactly like a missing one, and the same client
+ * may come back with another key. So the permission to send again holds only
+ * for the agent that got the "not certain" answer, for that exact id.
  */
 export const NO_SUCH_CALL = errorResult(
-  `There is no such call: no call with this id is stored for you, so nothing ran under it. ` +
-    `If an earlier answer said that it was not certain whether a call with this id was stored, it was not stored, and you may send that call again. ` +
-    `Otherwise use ${CHECK_CALL} only with an id from a receipt that you got yourself.`,
+  `There is no such call: no call with this id is stored for this agent (the agent key of this request). ` +
+    `If an earlier answer to this same agent key said that it was not certain whether a call with exactly this id was stored, that call was not stored, and you may send it again. ` +
+    'In every other case this answer does not mean that you may send a call again: ask the user before you do. ' +
+    `Use ${CHECK_CALL} only with an id from a receipt that you got yourself.`,
 )
 
 /** check_call could not read the call. It says nothing about the call itself. */
@@ -117,13 +122,15 @@ export const FAILED_BEFORE_CALL = errorResult(
 
 /**
  * The database's answer to the commit of a new call was lost: the call may or
- * may not be stored. check_call settles it.
+ * may not be stored. check_call settles it, but only for the same agent key
+ * (see NO_SUCH_CALL).
  */
 export function notCertainIfStored(id: string): ToolResult {
   return errorResult(
     `tool-permit lost the database's answer while it stored this call, so it is not certain whether the call was stored. ` +
-      `Do not send it again. Call id: ${id}. Call ${CHECK_CALL} with {"id": "${id}"}: ` +
-      'if it answers that there is no such call, the call was not stored and you may send it again; otherwise it gives the outcome.',
+      `Do not send it again yet. Call id: ${id}. Call ${CHECK_CALL} with {"id": "${id}"}, with the same agent key as this request: ` +
+      'if it answers that there is no such call, the call was not stored and you may send it again; otherwise it gives the outcome. ' +
+      `If you cannot call ${CHECK_CALL} with the same agent key (for example because your connection to tool-permit now uses another key), ask the user before you send the call again.`,
   )
 }
 
