@@ -113,9 +113,12 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
       // stored. (Under the refresh lock this does not happen; kept for a save
       // made without it.)
     },
-    // Google refused our refresh token: newer tokens of the same generation, if another call saved some.
+    // Google refused our refresh token: newer tokens of the same generation,
+    // if another call saved some. Read on the refresh lock's transaction when
+    // there is one: that client is idle while Google answers, and the pool
+    // may have no other to give (the runs waiting for the lock hold the rest).
     async () => {
-      const current = await readTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId)
+      const current = await readTokens(refreshTx ?? ctx.pool, ctx.config.vaultKey, profile, connectionId)
       if (current === null || current.generation !== generation || current.revision <= revision) return null
       revision = current.revision
       ctx.log.info('execute.token_reloaded', { profile, connection: connectionId })

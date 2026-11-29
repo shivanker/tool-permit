@@ -2,6 +2,7 @@
 // the new tokens under the same generation only, and a refused refresh asks
 // for a new sign-in. See docs/design.md, "Connecting Google", "Refresh".
 
+import pg from 'pg'
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { createLogger } from '../../src/core/log.ts'
 import { createExecuteContext } from '../../src/execute/index.ts'
@@ -235,6 +236,36 @@ describe('refresh', () => {
     const next = await send(connectionId, generation, h.counter().beforeSend)
     expect(next).toEqual({ kind: 'failed', error: 'not_connected' })
     expect(h.fake.toolCalls()).toHaveLength(1)
+  })
+
+  test('five calls refreshing at once against a refused refresh: needs_reauth, all failed, no wait for a pool connection', async () => {
+    // The pool has 5 connections. The call that holds the refresh lock keeps
+    // its transaction's connection while Google answers; the four others each
+    // hold one while they wait for the lock. Whatever the holder reads after
+    // the refusal must go through its own transaction, or it waits for a
+    // sixth connection until the pool gives up (10 s).
+    const { connectionId, generation } = await connected()
+    h.fake.expireAccessTokens()
+    h.fake.switches.refresh = 'invalid_grant'
+    const release = h.fake.holdRefresh()
+    // The test's own connection, so that watching the waiters takes none of the pool's.
+    const watcher = new pg.Pool({ connectionString: h.db.url, max: 1 })
+    try {
+      const started = Date.now()
+      const pending = Array.from({ length: 5 }, () => send(connectionId, generation, h.counter().beforeSend))
+      await waitFor(() => refreshRequests().length === 1 && h.fake.toolCalls().length === 5)
+      await waitForLockWaiters(watcher, 4)
+      release()
+      const outcomes = await Promise.all(pending)
+      expect(outcomes.map((outcome) => outcome.kind)).toEqual(['failed', 'failed', 'failed', 'failed', 'failed'])
+      expect(outcomes).toContainEqual({ kind: 'failed', error: 'needs_reauth', needsReauth: true })
+      expect((await connectionRow(h, connectionId)).status).toBe('needs_reauth')
+      expect(h.fake.sentMail).toHaveLength(0)
+      expect(Date.now() - started).toBeLessThan(5_000)
+    } finally {
+      release()
+      await watcher.end()
+    }
   })
 
   test('a refresh token is sent once: HTTP 421 from the token endpoint fails the call, nothing is resent', async () => {
