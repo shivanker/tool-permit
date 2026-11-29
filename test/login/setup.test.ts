@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto'
 import pg from 'pg'
 import { describe, expect, it } from 'vitest'
-import { createSetupToken, hashSetupToken } from '../../src/decide/setup.ts'
+import { createSetupToken } from '../../src/decide/setup.ts'
 import { Authenticator, Browser, enrol, registerPasskey, signIn, signInWithPasskey, startSetup, ticketFor } from '../helpers/login.ts'
 import { countRows, passkeysOf, sessionProfile, unusedTokens, useLoginFixture } from './fixture.ts'
 
@@ -152,15 +152,30 @@ describe('setup links', () => {
   it('an ordinary link whose options were made before the profile had a passkey is refused once it has one', async () => {
     const early = await link('alice')
     const pending = await startRegistration(early)
-    await enrol(f.app, f.db.pool, f.config, 'alice')
-    // Enrolling used every link of the profile, so `early` is used already.
-    // Mark it unused again, as if it had been made after the enrolment, to
-    // check the passkey count on its own.
-    await f.db.pool.query('UPDATE setup_tokens SET used_at = NULL WHERE token_hash = $1', [hashSetupToken(early)])
+    // A passkey appears by another way than this link (as by a recovery
+    // link in another browser). Inserted directly, so the token, its ticket
+    // and the nonce stay live, and only the "the profile has no passkey"
+    // condition can refuse what follows.
+    await f.db.pool.query(
+      `INSERT INTO passkey (id, name, "publicKey", "userId", "credentialID", counter, "deviceType", "backedUp", transports, "createdAt")
+       SELECT 'other-passkey', 'other', 'AAAA', u.id, 'other-credential', 0, 'singleDevice', false, '', clock_timestamp()
+       FROM "user" u WHERE u.profile = 'alice'`,
+    )
+    expect(await unusedTokens(f, 'alice')).toBe(1)
+    expect((await f.db.pool.query(`SELECT count(*)::int AS n FROM setup_tickets WHERE profile = 'alice'`)).rows[0].n).toBe(1)
+
     const response = await pending.verify()
     expect(response.status).toBe(401)
     expect(await passkeysOf(f, 'alice')).toBe(1)
+    expect(await countRows(f, 'session')).toBe(0)
     expect(await unusedTokens(f, 'alice')).toBe(1)
+  })
+
+  it('the control: the same steps without the competing passkey enrol', async () => {
+    const early = await link('alice')
+    const pending = await startRegistration(early)
+    expect((await pending.verify()).status).toBe(200)
+    expect(await passkeysOf(f, 'alice')).toBe(1)
   })
 
   it('using a link of one profile does not touch the links of another', async () => {
