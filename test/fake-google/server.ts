@@ -96,6 +96,7 @@ export interface FakeGoogleSwitches {
     | 'status_500'
     | 'rpc_invalid_params'
     | 'error_result'
+    | 'user_denied'
     | 'admin_policy_block'
     | 'hang'
     | 'drop_after_send'
@@ -561,6 +562,8 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         return sendRpc(res, 200, rpcError(id, -32602, 'Invalid params'))
       case 'error_result':
         return sendRpc(res, 200, rpcResult(id, { resultType: 'complete', isError: true, content: [{ type: 'text', text: 'Internal error while sending.' }] }))
+      case 'user_denied':
+        return sendRpc(res, 200, rpcResult(id, googleError('UserDeniedAction', DENIED_TEXT, 'FAILED_PRECONDITION', 400)))
       case 'admin_policy_block':
         return sendRpc(res, 200, rpcResult(id, googleError('AdminPolicyBlock', BLOCKED_TEXT, 'PERMISSION_DENIED', 403)))
       default:
