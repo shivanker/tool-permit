@@ -5,6 +5,7 @@
 import { Hono } from 'hono'
 import type { Config } from './config.ts'
 import { errorName, type Logger } from './core/log.ts'
+import { type Notifier, createNotifier } from './core/notify.ts'
 import type { Deps, Executor } from './core/types.ts'
 import type { Pool } from './db.ts'
 import { type Auth, createAuth } from './decide/auth.ts'
@@ -21,6 +22,8 @@ export interface AppOptions {
   /** Tests may pass their own executor or login, to test one module alone. */
   executor?: Executor
   auth?: Auth
+  /** Sends push messages. Tests pass one with a fake sender. */
+  notifier?: Notifier
 }
 
 export function createApp(options: AppOptions): Hono {
@@ -54,8 +57,11 @@ export function createApp(options: AppOptions): Hono {
   })
 
   // submit gets only `run`: agent-facing code cannot reach the connection methods.
-  app.route('/mcp', createSubmitRoutes(deps, { run: (profile, callId) => executor.run(profile, callId) }))
-  app.route('/api', createDecideRoutes(deps, executor, auth))
+  // One notifier for both: submit tells the owner's devices about a held
+  // call, and the owner's API sends the test message.
+  const notifier = options.notifier ?? createNotifier(deps)
+  app.route('/mcp', createSubmitRoutes(deps, { run: (profile, callId) => executor.run(profile, callId) }, (profile, call) => notifier.notify(profile, call)))
+  app.route('/api', createDecideRoutes(deps, executor, auth, { notifier }))
 
   app.notFound((c) => c.json({ error: 'not found' }, 404))
   return app
