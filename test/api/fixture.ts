@@ -266,7 +266,8 @@ export function apiRoutes(app: Hono): { method: string; path: string }[] {
   const seen = new Set<string>()
   const out: { method: string; path: string }[] = []
   for (const route of app.routes) {
-    if (!route.path.startsWith('/api/') || route.path.endsWith('*')) continue
+    // The login's own routes (/api/auth/...) are tested in test/login.
+    if (!route.path.startsWith('/api/') || route.path.startsWith('/api/auth/') || route.path.endsWith('*')) continue
     const key = `${route.method} ${route.path}`
     if (seen.has(key)) continue
     seen.add(key)
