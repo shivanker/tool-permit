@@ -98,6 +98,8 @@ beforeAll(async () => {
     HOLD_SECONDS: String(HOLD_SECONDS),
   })
   sensitive.push(fake.clientSecret, vapid.privateKey)
+  // As in Google's console: the client's one registered redirect URI.
+  fake.redirectUris.push(`${config.shared.appOrigin}/oauth/callback`)
   await syncProfiles(db.pool, config.shared.profiles)
   const logger = createLogger((line) => log.push(line))
   // The push service is the one outside party that is faked here: the

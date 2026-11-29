@@ -56,6 +56,8 @@ async function main(): Promise<void> {
     GOOGLE_CLIENT_SECRET: fake.clientSecret,
     HOLD_SECONDS: holdSeconds,
   })
+  // As in Google's console: the client's one registered redirect URI.
+  fake.redirectUris.push(`${APP_ORIGIN}/oauth/callback`)
   await syncProfiles(db.pool, config.shared.profiles)
   const events: string[] = []
   const log = createLogger((line) => {
