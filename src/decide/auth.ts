@@ -451,18 +451,22 @@ export function buildAuth(deps: Deps) {
     const locked = await sql<{ profile: string }>`SELECT profile FROM "user" WHERE id = ${userId} FOR UPDATE`.execute(trx)
     if (locked.rows.length !== 1 || !isConfigured(locked.rows[0]?.profile)) throw refused()
 
-    const fresh = await sql`
-      SELECT 1 FROM session
+    // Claim the old session: check that it is still there, fresh and
+    // unexpired, and end it, in one statement. The plugin creates a new
+    // session for the browser after this, and the old one is no longer in
+    // its cookie. One statement, so a sign-out that commits while this runs
+    // cannot slip between a check and the delete: the DELETE waits for the
+    // sign-out's lock on the row, then finds no row, and the add is refused.
+    const claimed = await sql`
+      DELETE FROM session
       WHERE id = ${sessionId} AND "userId" = ${userId}
-        AND "createdAt" > clock_timestamp() - make_interval(secs => ${FRESH_SESSION_SECONDS})`.execute(trx)
-    if (fresh.rows.length !== 1) throw refused()
+        AND "createdAt" > clock_timestamp() - make_interval(secs => ${FRESH_SESSION_SECONDS})
+        AND "expiresAt" > clock_timestamp()
+      RETURNING id`.execute(trx)
+    if (claimed.rows.length !== 1) throw refused()
 
+    // If this refuses, the transaction rolls back and the old session is kept.
     if ((await countPasskeys(trx, userId)) >= MAX_PASSKEYS) throw refused()
-
-    // The plugin creates a new session for the browser after this. The old
-    // one is no longer in the browser's cookie, so end it rather than leave
-    // it valid until it expires.
-    await sql`DELETE FROM session WHERE id = ${sessionId}`.execute(trx)
   }
 
   async function countPasskeys(trx: Transaction<AnyDB>, userId: string): Promise<number> {

@@ -200,6 +200,43 @@ describe('setup links', () => {
     expect(await passkeysOf(f, 'alice')).toBe(1)
   })
 
+  it('a session that was signed out between the options and the verification cannot add a passkey', async () => {
+    const { browser } = await enrol(f.app, f.db.pool, f.config, 'alice')
+    const options = await browser.request('GET', '/api/auth/passkey/generate-register-options')
+    expect(options.status).toBe(200)
+    const response = new Authenticator().create(f.config.shared.appOrigin, await options.json())
+    // Signed out elsewhere (the row is gone), while this browser still sends the cookie.
+    await f.db.pool.query('DELETE FROM session')
+    const verify = await browser.request('POST', '/api/auth/passkey/verify-registration', { body: { response, createSession: true } })
+    expect(verify.status).toBe(401)
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+  })
+
+  it('a sign-out that commits while the verification runs stops the passkey from being added', async () => {
+    const { browser } = await enrol(f.app, f.db.pool, f.config, 'alice')
+    const options = await browser.request('GET', '/api/auth/passkey/generate-register-options')
+    const response = new Authenticator().create(f.config.shared.appOrigin, await options.json())
+
+    // Hold the session row from outside, as a sign-out in progress does, so
+    // the verification reaches its claim of the session and waits there.
+    // Then sign out and let it go on: it must see the session gone.
+    const signOut = new pg.Client({ connectionString: f.db.url })
+    await signOut.connect()
+    try {
+      await signOut.query('BEGIN')
+      await signOut.query('SELECT 1 FROM session FOR UPDATE')
+      const verify = browser.request('POST', '/api/auth/passkey/verify-registration', { body: { response, createSession: true } })
+      await waitForLockWaiters(signOut, 1)
+      await signOut.query('DELETE FROM session')
+      await signOut.query('COMMIT')
+      expect((await verify).status).toBe(401)
+    } finally {
+      await signOut.end()
+    }
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+    expect(await countRows(f, 'session')).toBe(0)
+  })
+
   it('a recovery link works for an enrolled profile, and an ordinary one does not', async () => {
     await enrol(f.app, f.db.pool, f.config, 'alice')
 
