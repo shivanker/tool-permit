@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { type Call, approveCall, denyCall, getCall } from '../../src/core/calls.ts'
 import type { Deps } from '../../src/core/types.ts'
 import { type TestDatabase, createTestDatabase } from '../helpers/db.ts'
-import { SEND_ARGS, grant, makeConnection, makeProfiles, setRule } from '../core/fixtures.ts'
+import { SEND_ARGS, grant, makeConnection, makeProfiles, separateClient, setRule } from '../core/fixtures.ts'
 import {
   type FakeBehaviour,
   type FakeRunner,
@@ -298,6 +298,36 @@ describe('guarantee 10: check_call answers only the agent that made the call', (
     } finally {
       await http.close()
     }
+  })
+})
+
+describe('a connection that is not the agent\'s to use', () => {
+  it('not granted, not connected, missing, or without the tool: the same answer at once, without waiting for any lock', async () => {
+    const w = await world()
+    const suffix = randomBytes(3).toString('hex')
+    const ungranted = await makeConnection(db.pool, w.deps, 'alice', `other-${suffix}`)
+    expect(ungranted.id).toBeDefined()
+    const unconnected = await makeConnection(db.pool, w.deps, 'alice', `down-${suffix}`)
+    await grant(db.pool, 'alice', w.agent.id, unconnected.id)
+    await db.pool.query(`UPDATE connections SET status = 'needs_reauth' WHERE id = $1`, [unconnected.id])
+    const names = [`other-${suffix}__send_message`, `down-${suffix}__send_message`, `none-${suffix}__send_message`, w.tool.replace('send_message', 'reply')]
+
+    // While the profile's row is locked, any creation would wait for it.
+    const holder = await separateClient(db)
+    try {
+      await holder.query('BEGIN')
+      await holder.query(`SELECT 1 FROM profiles WHERE name = 'alice' FOR UPDATE`)
+      for (const name of names) {
+        const started = Date.now()
+        const answer = await post(w.app, 'alice', w.agent.key, callRequest(name, SEND_ARGS))
+        expect(Date.now() - started).toBeLessThan(1_000)
+        expect(resultText(answer)).toBe('There is no such tool. Nothing was stored and nothing ran. Use only the tools from the tool list.')
+      }
+    } finally {
+      await holder.query('ROLLBACK')
+      await holder.end()
+    }
+    expect(await callRows(db.pool, w.agent.id)).toEqual([])
   })
 })
 
