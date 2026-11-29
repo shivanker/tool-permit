@@ -57,7 +57,7 @@ export function createSubmitRoutes(
     let agent
     try {
       // 2. The key. Every failure is the same 401, and the body is not read.
-      agent = await findAgent(deps.pool, c.req.param('profile'), c.req.header('authorization'))
+      agent = await findAgent(deps, c.req.param('profile'), c.req.header('authorization'))
       if (agent === null) {
         log.info('mcp_refused', { reason: 'unauthorized', status: 401 })
         return unauthorized()

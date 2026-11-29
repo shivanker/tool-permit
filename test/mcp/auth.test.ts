@@ -118,6 +118,17 @@ describe('guarantee 5: without a valid key nothing is read', () => {
     expect(pulled).toBe(false)
   })
 
+  it('a key of a profile that is no longer in the configuration gets the same 401', async () => {
+    // The rows stay, for history; the key stops working.
+    const { deps: without } = capturedDeps(db, { HOLD_SECONDS: '1', PROFILES: 'alice:Alice' })
+    const smaller = submitApp(without, fakeRunner(without))
+    const refused = await post(smaller, 'bob', bobAgent.key, listRequest())
+    const reference = await post(smaller, 'alice', null, listRequest())
+    expect(refused.status).toBe(401)
+    expect(refused.text).toBe(reference.text)
+    expect((await post(smaller, 'alice', alice.key, listRequest())).status).toBe(200)
+  })
+
   it('a valid key at its own profile gets through', async () => {
     const answer = await post(app, 'alice', alice.key, listRequest())
     expect(answer.status).toBe(200)

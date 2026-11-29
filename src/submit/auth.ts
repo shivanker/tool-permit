@@ -19,12 +19,15 @@ const PROFILE_NAME = /^[a-z][a-z0-9-]{0,31}$/
  * kind of failure, so that the caller answers all of them in the same way.
  * Throws only if the database cannot be asked: the caller refuses then too.
  */
-export async function findAgent(db: Deps['pool'], profile: string, authorization: string | undefined): Promise<Agent | null> {
+export async function findAgent(deps: Pick<Deps, 'pool' | 'config'>, profile: string, authorization: string | undefined): Promise<Agent | null> {
   const hash = bearerKeyHash(authorization)
   if (hash === null || !PROFILE_NAME.test(profile)) return null
+  // A profile that was taken out of the configuration keeps its rows, for
+  // history, but its agents' keys stop working.
+  if (!deps.config.profiles.some((item) => item.name === profile)) return null
   // One statement: the key, the profile and the enabled flag are checked
   // together, so the answer cannot tell which of them was wrong.
-  const result = await db.query<{ id: string; name: string; profile: string }>(
+  const result = await deps.pool.query<{ id: string; name: string; profile: string }>(
     'SELECT id, name, profile FROM agents WHERE key_hash = $1 AND profile = $2 AND NOT disabled',
     [hash, profile],
   )
