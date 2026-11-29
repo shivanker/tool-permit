@@ -39,7 +39,7 @@
 
 import { type AnswerProblem, checkEventStreamAnswer, checkJsonAnswer, type VerifiedAnswer } from './answer.ts'
 import type { GoogleEndpoints } from './google.ts'
-import { type OnceProgress, sendOnce } from './http.ts'
+import { DeadlineError, type OnceProgress, sendOnce } from './http.ts'
 
 /** A request that was not sent. `reason` is a short code for the outcome. */
 export class NotSentError extends Error {
@@ -104,6 +104,13 @@ export interface GuardOptions {
   beforeSend?: () => Promise<boolean>
   /** Receives each request that carries the call, before it is sent. */
   onAttempt?: (attempt: Attempt) => void
+  /**
+   * Limits for all the MCP endpoint's answers together, from the creation of
+   * the guard: their bodies add up to at most `maxBytes`, and the last of
+   * them must be read within `deadlineMs`. Each request still has its own
+   * limits too. Used for the pages of one tool list.
+   */
+  budget?: { maxBytes: number; deadlineMs: number }
 }
 
 export interface GuardedFetch {
@@ -343,7 +350,7 @@ async function checkedAnswer(
   response: Response,
   requestId: string | number | null,
   attempt: Attempt | null,
-): Promise<Response> {
+): Promise<{ response: Response; bytes: number }> {
   const { status, statusText } = response
   const type = contentTypeOf(response.headers)
   const answers = requestId !== null && carriesAnswer(status)
@@ -374,7 +381,7 @@ async function checkedAnswer(
   }
   // A status without a body (204, 205) cannot be given one, even an empty one.
   const body = status === 204 || status === 205 ? null : bytes
-  return new Response(body, { status, statusText, headers })
+  return { response: new Response(body, { status, statusText, headers }), bytes: bytes.byteLength }
 }
 
 export function createGuardedFetch(options: GuardOptions): GuardedFetch {
@@ -383,6 +390,10 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
   let closed = false
   // One per request sent, so that close() can end those still being read.
   const inflight = new Set<AbortController>()
+  // What is left of the budget for the MCP endpoint's answers, if there is one.
+  const budget = options.budget
+    ? { bytesLeft: options.budget.maxBytes, deadlineMs: options.budget.deadlineMs, endsAt: Date.now() + options.budget.deadlineMs }
+    : null
 
   // The exact URLs this guard sends to, each with its rule.
   const metadataUrls = resourceMetadataUrls(connection)
@@ -448,6 +459,15 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     // The MCP endpoint: which request this is, and its id.
     const mcp = endpoint === 'mcp' ? mcpMessageOf(body) : null
 
+    const rule = ENDPOINT_RULES[endpoint]
+    let { maxBytes, deadlineMs } = rule
+    if (mcp !== null && budget !== null) {
+      const timeLeft = budget.endsAt - Date.now()
+      if (timeLeft <= 0) throw new DeadlineError(budget.deadlineMs)
+      maxBytes = Math.min(maxBytes, budget.bytesLeft)
+      deadlineMs = Math.min(deadlineMs, timeLeft)
+    }
+
     let attempt: Attempt | null = null
     if (mcp?.call) {
       if (options.beforeSend === undefined) throw new NotSentError('no_dispatch_fence')
@@ -460,16 +480,11 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
 
     let response: Response
     const progress: OnceProgress = { connected: false }
-    const rule = ENDPOINT_RULES[endpoint]
     const ours = new AbortController()
     inflight.add(ours)
     const signal = init?.signal ? AbortSignal.any([init.signal, ours.signal]) : ours.signal
     try {
-      response = await sendOnce(
-        url,
-        { method, headers, body: body?.text ?? null, signal, maxBytes: rule.maxBytes, deadlineMs: rule.deadlineMs },
-        progress,
-      )
+      response = await sendOnce(url, { method, headers, body: body?.text ?? null, signal, maxBytes, deadlineMs }, progress)
     } catch (error) {
       if (!progress.connected && isNotConnectedError(error)) {
         if (attempt) attempt.state = 'not_sent'
@@ -490,7 +505,9 @@ export function createGuardedFetch(options: GuardOptions): GuardedFetch {
     }
     if (endpoint === 'token') return minimalTokenAnswer(response)
     if (mcp === null) return response
-    return checkedAnswer(response, mcp.id, attempt)
+    const checked = await checkedAnswer(response, mcp.id, attempt)
+    if (budget !== null) budget.bytesLeft -= checked.bytes
+    return checked.response
   }
 
   return {

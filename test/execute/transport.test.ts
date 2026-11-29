@@ -192,9 +192,9 @@ const http = (status: string, type: string, body: string | Buffer) =>
 
 const listRequest = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
 
-function listGuard(port: number) {
+function listGuard(port: number, budget?: { maxBytes: number; deadlineMs: number }) {
   const base = `http://127.0.0.1:${port}`
-  const guard = createGuardedFetch({ connectionUrl: `${base}/mcp/v1`, endpoints: googleEndpoints(base) })
+  const guard = createGuardedFetch({ connectionUrl: `${base}/mcp/v1`, endpoints: googleEndpoints(base), ...(budget ? { budget } : {}) })
   const list = () => guard.fetch(`${base}/mcp/v1`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: listRequest })
   return { guard, list }
 }
@@ -252,6 +252,19 @@ describe('the SDK sees only a complete, verified answer of the MCP endpoint', ()
     const response = await listGuard(await answering(http('500 Internal Server Error', 'text/html', '<html>oops</html>'))).list()
     expect(response.status).toBe(500)
     expect(await response.text()).toBe('<html>oops</html>')
+  })
+
+  test('the budget covers all answers of one guard: bytes add up, and the deadline runs from the start', async () => {
+    const port = await answering(http('200 OK', 'application/json', answer))
+    const bytes = listGuard(port, { maxBytes: answer.length * 2 + 10, deadlineMs: 5_000 })
+    await bytes.list()
+    await bytes.list()
+    expect(chainHas(await bytes.list().catch((caught: unknown) => caught), ResponseTooLargeError)).toBe(true)
+
+    const time = listGuard(port, { maxBytes: 1024 * 1024, deadlineMs: 200 })
+    await time.list()
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    expect(await time.list().catch((caught: unknown) => caught)).toBeInstanceOf(DeadlineError)
   })
 })
 

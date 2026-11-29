@@ -127,6 +127,44 @@ describe('the tool list', () => {
     expect(await changes(connectionId)).toEqual([])
   })
 
+  test('a list of a few pages within the limits is stored whole', async () => {
+    const connectionId = await h.createConnection()
+    h.fake.switches.toolsListPaging = { pages: 3, delayMs: 20, padBytes: 1_000 }
+    await h.executor.refreshTools('alice', connectionId)
+    expect((await connectionRow(h, connectionId)).tools.map((tool) => tool.name)).toEqual([
+      'send_message',
+      'reply',
+      'forward',
+      'filler_2',
+      'filler_3',
+    ])
+  })
+
+  test.each([
+    // Each page is far below 1 MiB; together (4 x 300 KiB after the first) they are above it.
+    ['pages that together pass 1 MiB', { pages: 5, delayMs: 0, padBytes: 300 * 1024 }],
+    ['more than 8 pages', { pages: 9, delayMs: 0, padBytes: 10 }],
+  ] as const)('a list of %s is refused, and the stored list stays as it was', async (_name, paging) => {
+    const connectionId = await h.createConnection()
+    await h.executor.refreshTools('alice', connectionId)
+    const before = await connectionRow(h, connectionId)
+    h.fake.switches.toolsListPaging = paging
+    await expect(h.executor.refreshTools('alice', connectionId)).rejects.toThrow()
+    expect(await connectionRow(h, connectionId)).toEqual(before)
+  })
+
+  test('one deadline covers every page: pages that each come in time but together take too long are refused', async () => {
+    const connectionId = await h.createConnection()
+    await h.executor.refreshTools('alice', connectionId)
+    const before = await connectionRow(h, connectionId)
+    // Six pages of 300 ms against a deadline of 1 s (20 s in production).
+    h.fake.switches.toolsListPaging = { pages: 6, delayMs: 300, padBytes: 10 }
+    const started = Date.now()
+    await expect(refreshTools(ctx, 'alice', connectionId, { deadlineMs: 1_000, maxBytes: 1024 * 1024, maxPages: 8 })).rejects.toThrow()
+    expect(Date.now() - started).toBeLessThan(1_500)
+    expect(await connectionRow(h, connectionId)).toEqual(before)
+  })
+
   test('a connection of another profile is refused like one that does not exist', async () => {
     const connectionId = await h.createConnection('bob')
     await expect(h.executor.refreshTools('alice', connectionId)).rejects.toMatchObject({ code: 'no_such_connection' })

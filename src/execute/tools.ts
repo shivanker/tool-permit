@@ -24,7 +24,22 @@ import { connectClient, type ExecuteContext, loadConnection } from './context.ts
 import { createGuardedFetch } from './fetch.ts'
 import { toolDefinitionHash } from '../core/hash.ts'
 
-const LIST_TIMEOUT_MS = 30_000
+/**
+ * Limits for one fetch of the tool list, over all its pages together: the
+ * SDK walks the pages itself, and would otherwise give each page its own
+ * timeout and its own 1 MiB (fetch.ts), up to 64 pages. Past any of these the
+ * fetch fails, and nothing is stored.
+ */
+export interface ListLimits {
+  /** From the first request to the last byte of the last page. */
+  deadlineMs: number
+  /** The bodies of all pages together. */
+  maxBytes: number
+  /** The most pages. */
+  maxPages: number
+}
+
+export const LIST_LIMITS: ListLimits = { deadlineMs: 20_000, maxBytes: 1024 * 1024, maxPages: 8 }
 
 export interface StoredTool {
   name: string
@@ -50,7 +65,13 @@ export interface ToolsRefresh {
   diff: ToolsDiff
 }
 
-export async function refreshTools(ctx: ExecuteContext, profile: string, connectionId: string): Promise<ToolsRefresh> {
+export async function refreshTools(
+  ctx: ExecuteContext,
+  profile: string,
+  connectionId: string,
+  /** Tests pass shorter limits. */
+  limits: ListLimits = LIST_LIMITS,
+): Promise<ToolsRefresh> {
   const connection = await loadConnection(ctx.pool, profile, connectionId)
   const kind = connection === null ? null : catalogueKind(connection.kind, ctx.shared)
   if (connection === null || kind === null) throw new ConnectError('no_such_connection', 'no such connection')
@@ -61,15 +82,21 @@ export async function refreshTools(ctx: ExecuteContext, profile: string, connect
   const began = await ctx.pool.query<{ now: string }>('SELECT clock_timestamp()::text AS now')
   const startedAt = began.rows[0]!.now
 
-  // The guard shows the SDK only complete answers, each exactly one response
-  // with the id of its request (fetch.ts): a list is never taken from a
-  // stream that breaks off, runs over, or answers twice.
-  const guard = createGuardedFetch({ connectionUrl: connection.url, endpoints: ctx.endpoints })
+  // The guard keeps the deadline and the byte budget for all pages together,
+  // and shows the SDK only complete answers, each exactly one response with
+  // the id of its request (fetch.ts): a list is never taken from a stream
+  // that breaks off, runs over, or answers twice.
+  const guard = createGuardedFetch({
+    connectionUrl: connection.url,
+    endpoints: ctx.endpoints,
+    budget: { maxBytes: limits.maxBytes, deadlineMs: limits.deadlineMs },
+  })
   let fetched: StoredTool[]
   try {
-    const client = await connectClient(connection.url, guard.fetch)
+    const client = await connectClient(connection.url, guard.fetch, undefined, limits.maxPages)
     try {
-      const { tools } = await client.listTools(undefined, { timeout: LIST_TIMEOUT_MS, cacheMode: 'bypass' })
+      // The SDK's timeout applies to each page; the guard's deadline, to all of them.
+      const { tools } = await client.listTools(undefined, { timeout: limits.deadlineMs, cacheMode: 'bypass' })
       fetched = tools.map((tool) => {
         const definition: StoredTool['definition'] = { name: tool.name }
         if (tool.description !== undefined) definition.description = tool.description

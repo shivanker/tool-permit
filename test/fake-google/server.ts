@@ -106,6 +106,12 @@ export interface FakeGoogleSwitches {
    * id with another list.
    */
   toolsList: 'normal' | 'oversized' | 'answer_then_cut' | 'answer_then_oversized' | 'two_answers'
+  /**
+   * Splits the tool list into pages: the first page is the usual list, then
+   * `pages - 1` more pages of one filler tool each, whose description has
+   * `padBytes` bytes. Each page is answered after `delayMs`. null: one page.
+   */
+  toolsListPaging: { pages: number; delayMs: number; padBytes: number } | null
   /** What the MCP endpoint does with a tools/call that carries a good token. */
   toolCall:
     | 'normal'
@@ -246,6 +252,7 @@ function defaultSwitches(accounts: FakeAccount[]): FakeGoogleSwitches {
     requestState: 'normal',
     toolRevision: 0,
     toolsList: 'normal',
+    toolsListPaging: null,
     toolCall: 'normal',
     stream: [],
     rejectAllTokens: false,
@@ -878,8 +885,8 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     return sendMail(req, res, id, access.account, tool, args)
   }
 
-  // tools/list, with the `toolsList` switch.
-  const toolsListAnswer = (req: IncomingMessage, res: ServerResponse, message: Record<string, unknown>) => {
+  // tools/list, with the `toolsList` and `toolsListPaging` switches.
+  const toolsListAnswer = async (req: IncomingMessage, res: ServerResponse, message: Record<string, unknown>) => {
     const id = message.id
     if (fake.switches.toolsList === 'oversized') {
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -889,7 +896,8 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
       res.end(']}}')
       return
     }
-    const list = (tools: Record<string, unknown>[]) => rpcResult(id, { resultType: 'complete', ttlMs: 0, cacheScope: 'private', tools })
+    const list = (tools: Record<string, unknown>[], nextCursor?: string) =>
+      rpcResult(id, { resultType: 'complete', ttlMs: 0, cacheScope: 'private', tools, ...(nextCursor === undefined ? {} : { nextCursor }) })
     const event = (payload: unknown) => `event: message\ndata: ${JSON.stringify(payload)}\n\n`
     const tools = toolList(fake.switches.toolRevision)
     switch (fake.switches.toolsList) {
@@ -908,6 +916,18 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         return void res.end(event(list(tools)) + event(list(toolList(fake.switches.toolRevision + 1))))
       default:
         break
+    }
+    const paging = fake.switches.toolsListPaging
+    if (paging !== null) {
+      // The cursor names the page: none for the first, `page-2` for the second, and so on.
+      const params = (message.params ?? {}) as { cursor?: unknown }
+      const page = typeof params.cursor === 'string' ? Number(params.cursor.slice('page-'.length)) : 1
+      const next = page < paging.pages ? `page-${page + 1}` : undefined
+      const pageTools =
+        page === 1 ? tools : [{ name: `filler_${page}`, description: 'x'.repeat(paging.padBytes), inputSchema: { type: 'object' } }]
+      await new Promise((resolve) => setTimeout(resolve, paging.delayMs))
+      if (res.destroyed) return
+      return sendRpc(res, 200, list(pageTools, next))
     }
     // Google answers tools/list without a token.
     const answer = list(tools)

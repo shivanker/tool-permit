@@ -61,6 +61,8 @@ export async function connectClient(
   url: string,
   fetch: FetchLike,
   authProvider?: AuthProvider | OAuthClientProvider,
+  /** The most pages the SDK reads of one list (it fails past them). The SDK's default is 64. */
+  listMaxPages?: number,
 ): Promise<Client> {
   const client = new Client(
     { name: 'tool-permit', version: '2' },
@@ -68,6 +70,7 @@ export async function connectClient(
       capabilities: { elicitation: { form: {} } },
       inputRequired: { autoFulfill: false },
       supportedProtocolVersions: [PROTOCOL_VERSION],
+      ...(listMaxPages === undefined ? {} : { listMaxPages }),
     },
   )
   const transport = new StreamableHTTPClientTransport(new URL(url), {
