@@ -1,0 +1,209 @@
+// Every text that an agent reads from the MCP endpoint, in one place.
+//
+// These are instructions to a language model, so they are plain sentences
+// that say what is true and what to do next. Three rules:
+// - Never claim that a call did not run unless that is certain (the store
+//   says `pending`, `denied`, `expired` or `failed`, or no call was made).
+// - A receipt always says: do not call the tool again, call check_call.
+// - Never echo the agent's arguments, and never name what exists to an agent
+//   that may not see it (every kind of "not found" reads the same).
+//
+// The table of statuses and answers is in docs/design.md, "The MCP endpoint".
+
+import { type Call, openCallResult } from '../core/calls.ts'
+import type { CreateRefusal } from '../core/calls.ts'
+import type { ToolResult } from '../core/types.ts'
+
+/** The name of the built-in tool. */
+export const CHECK_CALL = 'check_call'
+
+/** A tool result that reports a problem. */
+function errorResult(text: string): ToolResult {
+  return { content: [{ type: 'text', text }], isError: true }
+}
+
+/** A normal tool result with one text block. */
+function textResult(text: string): ToolResult {
+  return { content: [{ type: 'text', text }] }
+}
+
+function checkCallLine(id: string): string {
+  return `To get the outcome, call ${CHECK_CALL} with {"id": "${id}"}.`
+}
+
+// ---------------------------------------------------------------------------
+// tools/list
+
+/** Added to the description of every tool that the owner can hold. */
+export function holdSentence(holdSeconds: number): string {
+  return (
+    `Each call waits for the owner's approval, for up to ${holdSeconds} seconds. ` +
+    `If the owner has not decided by then, the call returns a receipt with a call id instead of a result: ` +
+    `then do not call this tool again for the same request, but call ${CHECK_CALL} with that id to get the outcome.`
+  )
+}
+
+export function checkCallDescription(holdSeconds: number): string {
+  return (
+    `Gets the outcome of an earlier tool call that returned a receipt instead of a result. ` +
+    `Pass the call id from the receipt. It waits up to ${holdSeconds} seconds for the outcome. ` +
+    `If the call is still not finished, it returns another receipt; you may do other work and call ${CHECK_CALL} again later. ` +
+    `It never runs or repeats the call itself.`
+  )
+}
+
+export const CHECK_CALL_ID_DESCRIPTION = 'The call id from the receipt.'
+
+// ---------------------------------------------------------------------------
+// Refusals before a call exists. Nothing was stored and nothing ran.
+
+/** The same text for a connection that does not exist, is not granted, is not connected, or a tool that is not offered. */
+export const NO_SUCH_TOOL = errorResult(
+  'There is no such tool. Nothing was stored and nothing ran. Use only the tools from the tool list.',
+)
+
+export function refusal(reason: CreateRefusal, detail: string | undefined): ToolResult {
+  switch (reason) {
+    case 'no_such_connection':
+    case 'not_granted':
+    case 'not_connected':
+    case 'no_such_tool':
+      return NO_SUCH_TOOL
+    case 'invalid_arguments':
+      return errorResult(
+        `The arguments were refused, so nothing was stored and nothing ran. Problems: ${detail ?? 'the arguments do not match the input schema'}. ` +
+          'Fix the arguments and call the tool again.',
+      )
+    case 'too_many_open_calls':
+      return errorResult(
+        'Too many of your calls are waiting for the owner or still running, so this call was refused. Nothing was stored and nothing ran. ' +
+          `Wait for your earlier calls to finish (use ${CHECK_CALL} with their ids) before you make new ones.`,
+      )
+    case 'too_many_argument_bytes':
+      return errorResult(
+        'Your calls that are waiting for the owner or still running carry too much data, so this call was refused. Nothing was stored and nothing ran. ' +
+          `Wait for your earlier calls to finish (use ${CHECK_CALL} with their ids) before you make new ones.`,
+      )
+    case 'no_such_agent':
+    case 'agent_disabled':
+      return errorResult('This agent is not allowed to make calls. Nothing was stored and nothing ran. Ask the user.')
+  }
+}
+
+export const CHECK_CALL_BAD_ARGUMENTS = errorResult(
+  `${CHECK_CALL} takes exactly one argument, {"id": "<call id>"}, with the id from a receipt.`,
+)
+
+export const NO_SUCH_CALL = errorResult(
+  `There is no such call. Use ${CHECK_CALL} only with an id from a receipt that you got yourself.`,
+)
+
+/** check_call could not read the call. It says nothing about the call itself. */
+export const CHECK_CALL_UNAVAILABLE = errorResult(
+  `tool-permit could not read the call because of an internal error. This says nothing about whether the call ran. Call ${CHECK_CALL} again later.`,
+)
+
+/** An error before a call was created: it is certain that nothing ran. */
+export const FAILED_BEFORE_CALL = errorResult(
+  'tool-permit could not process this request because of an internal error. Nothing was stored and nothing ran. You may try again later.',
+)
+
+/** An error after a call was created: it may be anywhere in its life, so the agent must not repeat it. */
+export function failedAfterCall(id: string): ToolResult {
+  return errorResult(
+    `tool-permit had an internal error while it handled this call, so its state is not known here. It may or may not run. ` +
+      `Do not call the tool again for this request. Call id: ${id}. ${checkCallLine(id)}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Answers by status
+
+/** The receipt for a call that is not final. A normal result, not an error. */
+export function receipt(call: Call, exposedName: string): ToolResult {
+  if (call.status === 'pending') {
+    return textResult(
+      `The owner has not decided on this call yet. It has NOT run: nothing was sent. It is stored and waits for the owner's approval. ` +
+        `Call id: ${call.id}. ` +
+        `Do not call ${exposedName} again for this request: that would create a second request. ` +
+        `${checkCallLine(call.id)} If you have other work, do it first and call ${CHECK_CALL} later.`,
+    )
+  }
+  // approved, running, needs_confirmation: it may already be on its way.
+  return textResult(
+    `This call was approved and is in progress. Its outcome is not known yet; it may already have been sent. ` +
+      `Call id: ${call.id}. ` +
+      `Do not call ${exposedName} again for this request: that could do it twice. ${checkCallLine(call.id)}`,
+  )
+}
+
+/** The text blocks of a tool server's error result, shortened. Used only for `unknown`. */
+function errorText(result: ToolResult | null): string | null {
+  if (result === null || !Array.isArray(result.content)) return null
+  const texts = result.content
+    .filter((block): block is { type: 'text'; text: string } => {
+      const value = block as { type?: unknown; text?: unknown }
+      return value.type === 'text' && typeof value.text === 'string'
+    })
+    .map((block) => block.text)
+  if (texts.length === 0) return null
+  const text = texts.join('\n')
+  return text.length > 2000 ? `${text.slice(0, 2000)}…` : text
+}
+
+/** A tool server's result, passed on as MCP defines it: only content and an object structuredContent. */
+function passOn(result: ToolResult): ToolResult {
+  const answer: ToolResult = { content: Array.isArray(result.content) ? result.content : [] }
+  const structured = result.structuredContent
+  if (typeof structured === 'object' && structured !== null && !Array.isArray(structured)) answer.structuredContent = structured
+  if (result.isError === true) answer.isError = true
+  return answer
+}
+
+/**
+ * The answer for a call, by its status. `historyKey` opens a kept result.
+ * `exposedName` is the tool's name as the agent knows it, for the receipt.
+ */
+export function answerFor(call: Call, historyKey: Buffer, exposedName: string): ToolResult {
+  switch (call.status) {
+    case 'succeeded': {
+      const result = openCallResult(historyKey, call)
+      if (result === null) {
+        return textResult(`The call ${call.id} succeeded. Its result is no longer kept, so it cannot be shown.`)
+      }
+      return passOn(result)
+    }
+    case 'denied':
+      if (call.decidedBy === 'rule') {
+        return errorResult(
+          'A rule set by the owner refuses this call, so it did not run. Do not retry it. If you need it, ask the user.',
+        )
+      }
+      return errorResult(
+        `The owner denied this call. It did not run. ` +
+          `${call.denyReason !== null && call.denyReason !== '' ? `The owner's reason: ${call.denyReason}` : 'The owner gave no reason.'} ` +
+          'Do not retry this call. Ask the user how to continue.',
+      )
+    case 'expired':
+      return errorResult(
+        'Nobody approved this call in time, so it expired. It did not run. If it is still needed, ask the user before you call the tool again.',
+      )
+    case 'failed':
+      return errorResult(
+        `This call was not sent and did not run. The reason: ${call.error ?? 'not recorded'}. You may call the tool again if it is still needed.`,
+      )
+    case 'unknown': {
+      const text = errorText(openCallResult(historyKey, call))
+      return errorResult(
+        `This call may or may not have been sent: tool-permit cannot tell whether it ran. ` +
+          `${text !== null ? `The tool server said: ${text} ` : ''}` +
+          'Do not retry. Ask the user to check the Sent folder.',
+      )
+    }
+    case 'pending':
+    case 'approved':
+    case 'running':
+    case 'needs_confirmation':
+      return receipt(call, exposedName)
+  }
+}

@@ -1,0 +1,32 @@
+// Step 2 of a request: who is calling. The agent key decides; nothing that
+// the agent sends in the body (clientInfo, _meta) does.
+
+import { bearerKeyHash } from '../core/agent-key.ts'
+import type { Queryable } from '../db.ts'
+
+/** The agent a request belongs to, from its key. */
+export interface Agent {
+  id: string
+  name: string
+  profile: string
+}
+
+const PROFILE_NAME = /^[a-z][a-z0-9-]{0,31}$/
+
+/**
+ * The agent whose key is in the `Authorization` header, if it exists, is
+ * enabled and belongs to `profile` (the profile in the path). Null for every
+ * kind of failure, so that the caller answers all of them in the same way.
+ * Throws only if the database cannot be asked: the caller refuses then too.
+ */
+export async function findAgent(db: Queryable, profile: string, authorization: string | undefined): Promise<Agent | null> {
+  const hash = bearerKeyHash(authorization)
+  if (hash === null || !PROFILE_NAME.test(profile)) return null
+  // One statement: the key, the profile and the enabled flag are checked
+  // together, so the answer cannot tell which of them was wrong.
+  const result = await db.query<{ id: string; name: string; profile: string }>(
+    'SELECT id, name, profile FROM agents WHERE key_hash = $1 AND profile = $2 AND NOT disabled',
+    [hash, profile],
+  )
+  return result.rows[0] ?? null
+}

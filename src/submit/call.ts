@@ -1,0 +1,186 @@
+// tools/call: a call of a catalogue tool, or of check_call.
+//
+// Only the tool's name and the validated arguments go any further. The
+// store (createCall) checks the agent, grant, connection, tool, arguments,
+// rule and limits in one transaction; this file maps its answer to what the
+// agent sees, holds the request while the owner decides, and answers by the
+// call's status (answers.ts).
+
+import { type Call, createCall, getAgentCall } from '../core/calls.ts'
+import { exposedToolName, splitToolName } from '../core/catalogue.ts'
+import { errorName } from '../core/log.ts'
+import type { Deps, Runner, ToolResult } from '../core/types.ts'
+import {
+  CHECK_CALL,
+  CHECK_CALL_BAD_ARGUMENTS,
+  CHECK_CALL_UNAVAILABLE,
+  FAILED_BEFORE_CALL,
+  NO_SUCH_CALL,
+  NO_SUCH_TOOL,
+  answerFor,
+  failedAfterCall,
+  refusal,
+} from './answers.ts'
+import type { Agent } from './auth.ts'
+import { holdCall, runWithinHold } from './hold.ts'
+
+/** Tells the owner's devices about a new held call. Sending pushes is built elsewhere. */
+export type Notify = (profile: string, call: Call) => Promise<void>
+
+/** How long a push may take before we stop waiting for it. */
+const NOTIFY_CAP_MS = 3_000
+
+/** What one request knows besides its body. */
+export interface CallContext {
+  deps: Deps
+  runner: Runner
+  notify: Notify
+  agent: Agent
+  /** When the hold ends, in ms since the epoch on this server: HOLD_SECONDS after the request arrived. */
+  deadline: number
+  /** Aborts when the client goes away. */
+  signal: AbortSignal
+}
+
+/**
+ * Starts the notifier and returns a promise that settles within
+ * NOTIFY_CAP_MS and never rejects. Its failure or slowness never touches the
+ * call; the caller awaits it only so that a serverless function does not stop
+ * before the push left.
+ */
+function startNotify(context: CallContext, call: Call): Promise<void> {
+  const { deps, agent } = context
+  const fields = { agent: agent.name, profile: agent.profile, call: call.id }
+  let timer: NodeJS.Timeout | undefined
+  const cap = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      deps.log.warn('notify_slow', fields)
+      resolve()
+    }, NOTIFY_CAP_MS)
+  })
+  let sent: Promise<void>
+  try {
+    sent = context.notify(agent.profile, call).catch((error: unknown) => {
+      deps.log.warn('notify_failed', { ...fields, error: errorName(error) })
+    })
+  } catch (error) {
+    deps.log.warn('notify_failed', { ...fields, error: errorName(error) })
+    sent = Promise.resolve()
+  }
+  return Promise.race([sent, cap]).finally(() => clearTimeout(timer))
+}
+
+/** Holds if the call is not final, then answers by its status. */
+async function holdAndAnswer(context: CallContext, call: Call, exposedName: string): Promise<ToolResult> {
+  const { deps, runner, agent, deadline, signal } = context
+  const latest = await holdCall(deps, runner, agent, call.id, deadline, signal)
+  // The call cannot vanish (calls are never deleted while their agent exists),
+  // but if it did, the last thing we knew is the honest answer.
+  const final = latest ?? call
+  deps.log.info('call_answered', { agent: agent.name, profile: agent.profile, call: final.id, status: final.status })
+  return answerFor(final, deps.config.historyKey, exposedName)
+}
+
+/** tools/call for a name from tools/list. */
+export async function callTool(context: CallContext, name: string, args: unknown): Promise<ToolResult> {
+  if (name === CHECK_CALL) return checkCall(context, args)
+
+  const { deps, runner, agent, deadline, signal } = context
+  let call: Call
+  // Until createCall has returned, it is certain that nothing ran.
+  try {
+    const split = splitToolName(name)
+    if (split === null) return NO_SUCH_TOOL
+    const connection = await deps.pool.query<{ id: string }>('SELECT id FROM connections WHERE profile = $1 AND name = $2', [
+      agent.profile,
+      split.connectionName,
+    ])
+    const connectionId = connection.rows[0]?.id
+    if (connectionId === undefined) return NO_SUCH_TOOL
+
+    const created = await createCall(deps, {
+      profile: agent.profile,
+      agentId: agent.id,
+      connectionId,
+      tool: split.toolName,
+      arguments: args,
+    })
+    if (!created.ok) {
+      deps.log.info('call_refused', { agent: agent.name, profile: agent.profile, reason: created.reason })
+      return refusal(created.reason, created.detail)
+    }
+    call = created.call
+  } catch (error) {
+    deps.log.error('call_create_error', { agent: agent.name, profile: agent.profile, error: errorName(error) })
+    return FAILED_BEFORE_CALL
+  }
+
+  const exposedName = exposedToolName(call.connectionName, call.tool)
+  deps.log.info('call_created', {
+    agent: agent.name,
+    profile: agent.profile,
+    call: call.id,
+    connection: call.connectionName,
+    tool: call.tool,
+    status: call.status,
+    args_bytes: call.argsBytes,
+  })
+
+  // From here on the call exists, so an error must not claim that it did not run.
+  try {
+    if (call.status === 'denied') return answerFor(call, deps.config.historyKey, exposedName)
+
+    if (call.status === 'approved') {
+      // An allow rule: run it now, within the hold.
+      await runWithinHold(deps, runner, agent, call.id, deadline, signal)
+      return await holdAndAnswer(context, call, exposedName)
+    }
+
+    // pending: tell the owner, and hold.
+    const notified = startNotify(context, call)
+    try {
+      return await holdAndAnswer(context, call, exposedName)
+    } finally {
+      await notified
+    }
+  } catch (error) {
+    deps.log.error('call_hold_error', { agent: agent.name, profile: agent.profile, call: call.id, error: errorName(error) })
+    return failedAfterCall(call.id)
+  }
+}
+
+/** check_call: the outcome of this agent's own call, held like a tool call. */
+async function checkCall(context: CallContext, args: unknown): Promise<ToolResult> {
+  const { deps, agent } = context
+  // Exactly { id: string }.
+  if (
+    typeof args !== 'object' ||
+    args === null ||
+    Array.isArray(args) ||
+    Object.keys(args).length !== 1 ||
+    typeof (args as { id?: unknown }).id !== 'string'
+  ) {
+    return CHECK_CALL_BAD_ARGUMENTS
+  }
+  const id = (args as { id: string }).id
+
+  let call: Call | null
+  try {
+    // Another agent's call, another profile's call and a made-up id all give null.
+    call = await getAgentCall(deps, agent.profile, agent.id, id)
+  } catch (error) {
+    deps.log.error('check_call_error', { agent: agent.name, profile: agent.profile, error: errorName(error) })
+    return CHECK_CALL_UNAVAILABLE
+  }
+  if (call === null) {
+    deps.log.info('check_call_no_such_call', { agent: agent.name, profile: agent.profile })
+    return NO_SUCH_CALL
+  }
+
+  try {
+    return await holdAndAnswer(context, call, exposedToolName(call.connectionName, call.tool))
+  } catch (error) {
+    deps.log.error('check_call_error', { agent: agent.name, profile: agent.profile, call: call.id, error: errorName(error) })
+    return failedAfterCall(call.id)
+  }
+}
