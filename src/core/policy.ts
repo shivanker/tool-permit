@@ -7,6 +7,12 @@
 // (FOR SHARE) before it reads the policy. So a change either commits before
 // the claim reads, or waits until the claim has committed: a claim never
 // reads half of a change. See docs/design.md, "The rechecks at the claim".
+//
+// Call it first in the transaction, before the change itself. The claim and
+// the creation of a call take the profile's lock first and then a row (the
+// call, the agent). A change that locked such a row first (for example
+// deleting a connection, which updates its calls) and then waited for the
+// profile would deadlock with them; Postgres would then abort one side.
 
 import type { Client } from '../db.ts'
 
