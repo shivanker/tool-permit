@@ -77,6 +77,10 @@ describe('classifyResult', () => {
     ['a number property', (form: any) => (form.inputRequests.approval_choice.params.requestedSchema.properties.approval_choice.type = 'number')],
     ['no ALLOW_ONCE', (form: any) => (form.inputRequests.approval_choice.params.requestedSchema.properties.approval_choice.enum = ['ALLOW_TOOL_ALWAYS'])],
     ['a non-string requestState', (form: any) => (form.requestState = 7)],
+    ['no requestState', (form: any) => delete form.requestState],
+    ['an empty requestState', (form: any) => (form.requestState = '')],
+    ['a second required field', (form: any) => form.inputRequests.approval_choice.params.requestedSchema.required.push('reason')],
+    ['the required field twice', (form: any) => form.inputRequests.approval_choice.params.requestedSchema.required.push('approval_choice')],
     ['a second input request', (form: any) => (form.inputRequests.other = form.inputRequests.approval_choice)],
   ])('a form with %s is unknown', (_name, spoil) => {
     const form = googleForm()

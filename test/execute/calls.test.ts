@@ -276,7 +276,7 @@ describe('Google\'s confirmation form', () => {
     expect(h.fake.sentMail).toHaveLength(0)
   })
 
-  test.each(['two_inputs', 'other_key', 'no_allow_once'] as const)('a form of another shape (%s) is unknown and nothing answers it', async (form) => {
+  test.each(['two_inputs', 'other_key', 'no_allow_once', 'two_required'] as const)('a form of another shape (%s) is unknown and nothing answers it', async (form) => {
     h.fake.switches.confirmationRounds = 1
     h.fake.switches.form = form
     expect((await call()).outcome).toEqual({ kind: 'unknown', error: 'unexpected_input_request' })
@@ -284,9 +284,26 @@ describe('Google\'s confirmation form', () => {
     expect(h.fake.sentMail).toHaveLength(0)
   })
 
-  test('a confirmation under another key is refused before anything is sent', async () => {
-    const { outcome } = await call({ confirmation: { key: 'choice', requestState: 'x' } })
-    expect(outcome).toEqual({ kind: 'failed', error: 'bad_confirmation' })
+  test.each(['number', 'none'] as const)('a form whose requestState is %s is unknown and nothing answers it', async (requestState) => {
+    h.fake.switches.confirmationRounds = 1
+    h.fake.switches.requestState = requestState
+    expect((await call()).outcome).toEqual({ kind: 'unknown', error: 'unexpected_input_request' })
+    expect(calls()).toBe(1)
+    expect(h.fake.sentMail).toHaveLength(0)
+    const [request] = h.fake.toolCalls()
+    expect((request!.body as { params: Record<string, unknown> }).params.inputResponses).toBeUndefined()
+  })
+
+  test('a confirmation under another key, or without a requestState, is refused before anything is sent', async () => {
+    for (const confirmation of [
+      { key: 'choice', requestState: 'x' },
+      { key: 'approval_choice', requestState: null },
+      { key: 'approval_choice', requestState: '' },
+    ]) {
+      const { outcome, marks } = await call({ confirmation })
+      expect(outcome).toEqual({ kind: 'failed', error: 'bad_confirmation' })
+      expect(marks).toBe(0)
+    }
     expect(calls()).toBe(0)
   })
 

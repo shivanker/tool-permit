@@ -46,10 +46,12 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 /**
- * Google's confirmation form, if the input requests are exactly that form:
- * one request, keyed `approval_choice`, of method `elicitation/create` and
- * mode `form`, asking for one required string property `approval_choice`
- * whose enum contains ALLOW_ONCE. Anything else is null, and the call becomes
+ * Google's confirmation form, if the result is exactly that form: one input
+ * request, keyed `approval_choice`, of method `elicitation/create` and mode
+ * `form`, asking for one string property `approval_choice` whose enum
+ * contains ALLOW_ONCE, with that property and nothing else required; and a
+ * non-empty string `requestState`, which Google's flow always carries (the
+ * retry must send it back). Anything else is null, and the call becomes
  * `unknown`.
  */
 export function parseConfirmation(result: Record<string, unknown>): Confirmation | null {
@@ -65,7 +67,9 @@ export function parseConfirmation(result: Record<string, unknown>): Confirmation
   if (!isObject(schema) || schema.type !== 'object' || !isObject(schema.properties)) return null
   const properties = Object.keys(schema.properties)
   if (properties.length !== 1 || properties[0] !== CONFIRMATION_KEY) return null
-  if (!Array.isArray(schema.required) || !schema.required.includes(CONFIRMATION_KEY)) return null
+  // Exactly one required field: a form that also requires something else
+  // asks for an answer that tool-permit does not give.
+  if (!Array.isArray(schema.required) || schema.required.length !== 1 || schema.required[0] !== CONFIRMATION_KEY) return null
   const property = schema.properties[CONFIRMATION_KEY]
   if (!isObject(property) || property.type !== 'string' || !Array.isArray(property.enum)) return null
   if (!property.enum.every((value) => typeof value === 'string')) return null
@@ -73,13 +77,13 @@ export function parseConfirmation(result: Record<string, unknown>): Confirmation
   if (index === -1) return null
   const names = Array.isArray(property.enumNames) ? property.enumNames : []
   const label = names[index]
-  if (result.requestState !== undefined && typeof result.requestState !== 'string') return null
+  if (typeof result.requestState !== 'string' || result.requestState === '') return null
   return {
     key: CONFIRMATION_KEY,
     message: params.message,
     question: typeof property.title === 'string' ? property.title : '',
     allowLabel: typeof label === 'string' && label !== '' ? label : 'Allow once',
-    requestState: typeof result.requestState === 'string' ? result.requestState : null,
+    requestState: result.requestState,
   }
 }
 

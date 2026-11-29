@@ -75,7 +75,11 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
   const tool = catalogueTool(kind, request.tool)
   if (tool === null) return failed('tool_not_in_catalogue')
   if (!tool.parse(request.arguments).ok) return failed('arguments_invalid')
-  if (request.confirmation !== undefined && request.confirmation.key !== CONFIRMATION_KEY) return failed('bad_confirmation')
+  // The retry after a form: Google's key, and the requestState that the form carried.
+  if (request.confirmation !== undefined) {
+    const { key, requestState } = request.confirmation
+    if (key !== CONFIRMATION_KEY || typeof requestState !== 'string' || requestState === '') return failed('bad_confirmation')
+  }
   const stored = await readTokens(ctx.pool, ctx.config.vaultKey, profile, connectionId)
   if (stored === null) return failed('no_token')
   if (stored.generation !== generation) return failed('generation_changed')
@@ -95,7 +99,7 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
 
   const params: Record<string, unknown> = { name: request.tool, arguments: request.arguments }
   if (request.confirmation !== undefined) {
-    if (request.confirmation.requestState !== null) params.requestState = request.confirmation.requestState
+    params.requestState = request.confirmation.requestState
     // The only answer tool-permit ever sends.
     params.inputResponses = { [CONFIRMATION_KEY]: { action: 'accept', content: { [CONFIRMATION_KEY]: ALLOW_ONCE } } }
   }

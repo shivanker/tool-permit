@@ -86,7 +86,9 @@ export interface FakeGoogleSwitches {
   /** How many confirmation forms a sending call answers before it sends. 0: it sends at once. */
   confirmationRounds: number
   /** The shape of the form. Only `google` is what Google sends. */
-  form: 'google' | 'two_inputs' | 'other_key' | 'no_allow_once'
+  form: 'google' | 'two_inputs' | 'other_key' | 'no_allow_once' | 'two_required'
+  /** The form's requestState. Only `normal` (an opaque string) is what Google sends. */
+  requestState: 'normal' | 'number' | 'none'
   /** Changes send_message's description, as if Google had changed the tool. */
   toolRevision: number
   /** What the MCP endpoint does with a tools/call that carries a good token. */
@@ -152,6 +154,7 @@ function defaultSwitches(accounts: FakeAccount[]): FakeGoogleSwitches {
   return {
     confirmationRounds: 1,
     form: 'google',
+    requestState: 'normal',
     toolRevision: 0,
     toolCall: 'normal',
     rejectAllTokens: false,
@@ -511,6 +514,11 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         return { choice: request('choice') }
       case 'no_allow_once':
         return { approval_choice: request('approval_choice', ['ALLOW_TOOL_ALWAYS', 'DENY_ONCE'], ['Always allow this tool', "Don't allow"]) }
+      case 'two_required': {
+        const form = request('approval_choice')
+        form.params.requestedSchema.required.push('reason')
+        return { approval_choice: form }
+      }
     }
   }
 
@@ -518,11 +526,10 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     const elicitationId = randomUUID()
     const binding = bindingOf(sub, tool, args, elicitationId)
     challenges.set(elicitationId, { binding, sub, tool, round, used: false })
-    return rpcResult(id, {
-      resultType: 'input_required',
-      inputRequests: confirmationForm(args, clientName, tool),
-      requestState: JSON.stringify({ elicitationId, requestBinding: binding }),
-    })
+    const result: Record<string, unknown> = { resultType: 'input_required', inputRequests: confirmationForm(args, clientName, tool) }
+    if (fake.switches.requestState === 'normal') result.requestState = JSON.stringify({ elicitationId, requestBinding: binding })
+    if (fake.switches.requestState === 'number') result.requestState = 12345
+    return rpcResult(id, result)
   }
 
   const sendMail = (req: IncomingMessage, res: ServerResponse, id: unknown, account: FakeAccount, tool: string, args: Record<string, unknown>) => {
