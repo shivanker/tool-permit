@@ -226,15 +226,26 @@ describe('guarantee 10: check_call answers only the agent that made the call', (
     expect(array.body?.error?.code).toBe(-32602)
   })
 
-  it('the client goes away during the hold: polling stops, the call stays pending, waiting_until is cleared, and the call can be collected later', async () => {
+  // Once as a 2025-era request (served by the SDK's streamable HTTP
+  // transport) and once on 2026-07-28 (served by createMcpHandler).
+  it.each(['2025-era', '2026-07-28'])('the client goes away during the hold (%s): polling stops, the call stays pending, waiting_until is cleared, and the call can be collected later', async (era) => {
     const w = await world({ hold: 20 })
     const http = await startHttp(w.app)
     try {
       const controller = new AbortController()
+      const modern = era === '2026-07-28'
+      const body = callRequest(w.tool, SEND_ARGS, modern
+        ? { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} } }
+        : {})
       const request = fetch(`${http.url}/mcp/alice`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${w.agent.key}` },
-        body: JSON.stringify(callRequest(w.tool, SEND_ARGS)),
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${w.agent.key}`,
+          ...(modern ? { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': w.tool } : {}),
+        },
+        body: JSON.stringify(body),
         signal: controller.signal,
       }).catch(() => null)
       const call = await theCall(w)
