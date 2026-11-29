@@ -13,8 +13,8 @@ import { claimCall, finishCall, getCall, markDispatched } from '../core/calls.ts
 import { cachedToolHash } from '../core/hash.ts'
 import { errorName } from '../core/log.ts'
 import type { Deps, Outcome } from '../core/types.ts'
-import { type ExecuteContext, loadConnection } from './context.ts'
-import { refreshTools } from './tools.ts'
+import type { ExecuteContext } from './context.ts'
+import { refreshTools, type ToolsRefresh } from './tools.ts'
 import { callTool } from './upstream.ts'
 
 /**
@@ -61,16 +61,18 @@ export async function runCall(
 
   try {
     // What does the tool server say the tool is, now? A definition that
-    // changed since the owner saw the card ends the call before anything is sent.
+    // changed since the owner saw the card ends the call before anything is
+    // sent. Compared with what this run's own fetch saw, not with the cache,
+    // which another fetch may have written since.
+    let observed: ToolsRefresh
     try {
-      await refreshTools(ctx, profile, run.connectionId)
+      observed = await refreshTools(ctx, profile, run.connectionId)
     } catch (error) {
       deps.log.warn('tool_list_unavailable', { profile, call: callId, error: errorName(error) })
       await finish({ kind: 'failed', error: 'tool_list_unavailable' })
       return
     }
-    const connection = await loadConnection(ctx.pool, profile, run.connectionId)
-    const current = connection === null ? null : cachedToolHash(connection.tools, run.tool)
+    const current = cachedToolHash(observed.tools, run.tool)
     if (current === null || !current.equals(before.toolHash)) {
       await finish({ kind: 'failed', error: 'recheck:tool_hash' })
       return

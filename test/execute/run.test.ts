@@ -148,6 +148,24 @@ describe('a run', () => {
     expect((await read(next.call.id)).status).toBe('succeeded')
   })
 
+  test('the run compares the definition its own fetch saw, even if a newer fetch stored the old one meanwhile', async () => {
+    const { call } = await approved()
+    // The run's fetch sees a changed definition, and is held.
+    h.fake.switches.toolRevision = 2
+    const hold = h.fake.holdNextToolsList()
+    const running = h.executor.run('alice', call.id)
+    await hold.arrived
+    // Meanwhile a fetch that began later sees the old definition again and stores it.
+    h.fake.switches.toolRevision = 0
+    await h.executor.refreshTools('alice', connectionId)
+    hold.release()
+    await running
+
+    expect(toolCalls()).toBe(0)
+    expect(h.fake.sentMail).toHaveLength(0)
+    expect((await read(call.id)).error).toBe('recheck:tool_hash')
+  })
+
   test('a run that wakes after its deadline sends nothing, though its dispatch mark is set', async () => {
     const { call } = await approved()
     const ctx = {

@@ -177,6 +177,12 @@ export interface FakeGoogle {
    * stops holding.
    */
   holdRefresh(): (count?: number) => void
+  /**
+   * Holds the answer to the next tools/list. The list is taken when the
+   * request arrives (with the switches as they are then); the answer goes out
+   * on release().
+   */
+  holdNextToolsList(): { arrived: Promise<void>; release(): void }
   /** Puts the switches back and forgets the records. Tokens stay valid. */
   reset(): void
   stop(): Promise<void>
@@ -256,6 +262,8 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
   const refreshTokens = new Map<string, { account: FakeAccount; clientId: string; scope: string }>()
   const challenges = new Map<string, Challenge>()
   const issued: string[] = []
+  // A hold on the next tools/list: called when the request arrives, returns the wait.
+  let toolsListHold: (() => Promise<void>) | null = null
   // While refreshes are held: the waiting answers, in arrival order.
   let refreshHeld = false
   const heldRefreshes: (() => void)[] = []
@@ -286,6 +294,21 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
         if (count === undefined) refreshHeld = false
         for (const release of heldRefreshes.splice(0, count ?? heldRefreshes.length)) release()
       }
+    },
+    holdNextToolsList: () => {
+      let arrive!: () => void
+      let release!: () => void
+      const arrived = new Promise<void>((resolve) => {
+        arrive = resolve
+      })
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      toolsListHold = () => {
+        arrive()
+        return released
+      }
+      return { arrived, release }
     },
     reset: () => {
       fake.switches = defaultSwitches(accounts)
@@ -761,13 +784,14 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
             capabilities: { tools: {} },
           }),
         )
-      case 'tools/list':
+      case 'tools/list': {
         // Google answers tools/list without a token.
-        return sendRpc(
-          res,
-          200,
-          rpcResult(message.id, { resultType: 'complete', ttlMs: 0, cacheScope: 'private', tools: toolList(fake.switches.toolRevision) }),
-        )
+        const answer = rpcResult(message.id, { resultType: 'complete', ttlMs: 0, cacheScope: 'private', tools: toolList(fake.switches.toolRevision) })
+        const hold = toolsListHold
+        toolsListHold = null
+        if (hold === null) return sendRpc(res, 200, answer)
+        return hold().then(() => sendRpc(res, 200, answer))
+      }
       case 'tools/call':
         return toolsCall(req, rec, res, message)
       default:

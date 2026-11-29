@@ -2,13 +2,19 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { toolDefinitionHash } from '../../src/core/hash.ts'
+import { createLogger } from '../../src/core/log.ts'
+import type { ExecuteContext } from '../../src/execute/context.ts'
+import { createExecuteContext } from '../../src/execute/index.ts'
+import { refreshTools } from '../../src/execute/tools.ts'
 import { toolList } from '../fake-google/tools.ts'
 import { connectionRow, expectCleanLog, type Harness, policyVersion, startHarness } from './harness.ts'
 
 let h: Harness
+let ctx: ExecuteContext
 
 beforeAll(async () => {
   h = await startHarness()
+  ctx = createExecuteContext({ config: h.config.shared, pool: h.db.pool, log: createLogger((line) => h.log.push(line)) }, h.config.execute)
 })
 afterAll(async () => {
   expectCleanLog(h)
@@ -65,6 +71,32 @@ describe('the tool list', () => {
     await h.executor.refreshTools('alice', connectionId)
     expect(await changes(connectionId)).toEqual([])
     expect(await policyVersion(h)).toBe(version)
+  })
+
+  test('of two overlapping fetches, the one that began later wins: an older answer that arrives late is not stored', async () => {
+    const connectionId = await h.createConnection()
+    await h.executor.refreshTools('alice', connectionId)
+    const hashOf = (revision: number) => toolDefinitionHash(toolList(revision)[0] as never).toString('hex')
+
+    // The older fetch sees revision 1 and is held.
+    h.fake.switches.toolRevision = 1
+    const hold = h.fake.holdNextToolsList()
+    const older = refreshTools(ctx, 'alice', connectionId)
+    await hold.arrived
+    // The newer fetch sees revision 2 and stores it.
+    h.fake.switches.toolRevision = 2
+    const newer = await refreshTools(ctx, 'alice', connectionId)
+    expect(newer.stored).toBe(true)
+    // The older one answers last.
+    hold.release()
+    const late = await older
+    expect(late.stored).toBe(false)
+    expect(late.diff).toEqual({ added: [], changed: [], removed: [] })
+    // It still says what it saw.
+    expect(late.tools[0]!.hash).toBe(hashOf(1))
+    // And the cache holds the newer definition, with one change recorded (0 -> 2).
+    expect((await connectionRow(h, connectionId)).tools[0]!.hash).toBe(hashOf(2))
+    expect((await changes(connectionId)).map((change) => change.new_hash?.toString('hex'))).toEqual([hashOf(2)])
   })
 
   test('a connection of another profile is refused like one that does not exist', async () => {

@@ -6,6 +6,15 @@
 // get a row in `tool_changes`, and the policy version goes up, so a claim
 // that read the old hashes and this change never overlap. See docs/design.md,
 // "The rechecks at the claim".
+//
+// Two fetches can overlap (two runs, or a run and the owner's refresh). The
+// newer one wins: `tools_fetched_at` is the database time at which the stored
+// list's fetch began, and a fetch stores its list only if it began later than
+// that. An older fetch that answers late therefore cannot put back a
+// definition that a newer fetch already replaced. And each caller gets the
+// list its own fetch saw, whether stored or not: a run compares the tool's
+// hash with that, not with the cache, which another fetch may have written
+// in between.
 
 import { catalogueKind } from '../core/catalogue.ts'
 import { bumpPolicyVersion } from '../core/policy.ts'
@@ -31,11 +40,26 @@ export interface ToolsDiff {
   removed: string[]
 }
 
-export async function refreshTools(ctx: ExecuteContext, profile: string, connectionId: string): Promise<ToolsDiff> {
+/** What one refreshTools saw and did. */
+export interface ToolsRefresh {
+  /** The tool list this fetch received, whether or not it was stored. */
+  tools: StoredTool[]
+  /** False if a fetch that began later had already stored its list; then nothing was stored or recorded. */
+  stored: boolean
+  /** What changed in the stored list. Empty if not stored. */
+  diff: ToolsDiff
+}
+
+export async function refreshTools(ctx: ExecuteContext, profile: string, connectionId: string): Promise<ToolsRefresh> {
   const connection = await loadConnection(ctx.pool, profile, connectionId)
   const kind = connection === null ? null : catalogueKind(connection.kind, ctx.shared)
   if (connection === null || kind === null) throw new ConnectError('no_such_connection', 'no such connection')
   if (connection.url !== kind.url) throw new ConnectError('failed', 'the connection does not point at its tool server')
+
+  // When this fetch began, by the database clock. As text: a JS Date would
+  // drop the microseconds, and two fetches can begin within a millisecond.
+  const began = await ctx.pool.query<{ now: string }>('SELECT clock_timestamp()::text AS now')
+  const startedAt = began.rows[0]!.now
 
   const guard = createGuardedFetch({ connectionUrl: connection.url, endpoints: ctx.endpoints })
   let fetched: StoredTool[]
@@ -61,13 +85,20 @@ export async function refreshTools(ctx: ExecuteContext, profile: string, connect
     throw new Error('the tool server lists a tool name twice')
   }
 
-  const diff = await tx(ctx.pool, async (client) => {
-    const locked = await client.query<{ tools: StoredTool[]; tools_fetched_at: Date | null }>(
-      'SELECT tools, tools_fetched_at FROM connections WHERE id = $1 AND profile = $2 FOR UPDATE',
-      [connectionId, profile],
+  const outcome = await tx(ctx.pool, async (client): Promise<{ stored: boolean; diff: ToolsDiff }> => {
+    // The profile's lock first, as src/core/policy.ts asks (the same lock its
+    // bump takes), then the connection's row.
+    await client.query('SELECT 1 FROM profiles WHERE name = $1 FOR NO KEY UPDATE', [profile])
+    const locked = await client.query<{ tools: StoredTool[]; first: boolean; older: boolean }>(
+      `SELECT tools, tools_fetched_at IS NULL AS first,
+              (tools_fetched_at IS NULL OR tools_fetched_at < $3::timestamptz) AS older
+         FROM connections WHERE id = $1 AND profile = $2 FOR UPDATE`,
+      [connectionId, profile, startedAt],
     )
     const row = locked.rows[0]
     if (row === undefined) throw new ConnectError('no_such_connection', 'no such connection')
+    // A fetch that began later has stored its list already: ours is older.
+    if (!row.older) return { stored: false, diff: { added: [], changed: [], removed: [] } }
     const before = new Map(row.tools.map((tool) => [tool.name, tool.hash]))
     const after = new Map(fetched.map((tool) => [tool.name, tool.hash]))
     const result: ToolsDiff = { added: [], changed: [], removed: [] }
@@ -80,7 +111,7 @@ export async function refreshTools(ctx: ExecuteContext, profile: string, connect
 
     // The first list of a connection is not a change: there was nothing to
     // compare it with, and the owner has seen nothing yet.
-    if (row.tools_fetched_at !== null) {
+    if (!row.first) {
       const changes = [
         ...result.added.map((name) => [name, null, after.get(name)!] as const),
         ...result.changed.map((name) => [name, before.get(name)!, after.get(name)!] as const),
@@ -101,21 +132,23 @@ export async function refreshTools(ctx: ExecuteContext, profile: string, connect
       }
     }
     await client.query(
-      'UPDATE connections SET tools = $3::jsonb, tools_fetched_at = clock_timestamp() WHERE id = $1 AND profile = $2',
-      [connectionId, profile, JSON.stringify(fetched)],
+      'UPDATE connections SET tools = $3::jsonb, tools_fetched_at = $4::timestamptz WHERE id = $1 AND profile = $2',
+      [connectionId, profile, JSON.stringify(fetched), startedAt],
     )
     if (result.added.length + result.changed.length + result.removed.length > 0) {
       await bumpPolicyVersion(client, profile)
     }
-    return result
+    return { stored: true, diff: result }
   })
+  const { diff } = outcome
   ctx.log.info('execute.tools_refreshed', {
     profile,
     connection: connectionId,
     tools: fetched.length,
+    stored: outcome.stored,
     added: diff.added.length,
     changed: diff.changed.length,
     removed: diff.removed.length,
   })
-  return diff
+  return { tools: fetched, stored: outcome.stored, diff }
 }
