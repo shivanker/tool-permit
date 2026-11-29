@@ -21,6 +21,16 @@ export function createPool(databaseUrl: string): Pool {
   })
   // An idle connection that the server closed must not crash the process.
   pool.on('error', () => {})
+  // A connection that is lost while a client is checked out must not crash
+  // it either. pg emits `error` on the client then, and pg-pool takes its own
+  // listener off a client while it is checked out, so with no listener of
+  // ours that would be an uncaught exception. tx() adds its own listener;
+  // this one covers clients that a library checks out (Kysely, for Better
+  // Auth). The error still reaches the query that was waiting, and pg-pool
+  // drops such a client when it is released (it is no longer queryable).
+  pool.on('connect', (client) => {
+    client.on('error', () => {})
+  })
   return pool
 }
 
@@ -68,6 +78,19 @@ export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>, op
     start += `; SET LOCAL statement_timeout = ${ms}`
   }
   const client = await pool.connect()
+  // True once the connection can no longer be trusted: it was lost. Such a client
+  // is released with release(true), which closes it.
+  let broken = false
+  // pg-pool takes its own `error` listener off a client while it is checked
+  // out. If the connection is lost now (the server or the network drops it),
+  // pg emits `error` on the client; with no listener that is an uncaught
+  // exception, which can end the process before the catch below runs. The
+  // waiting query fails with the error as well, so all this listener has to
+  // do is note it.
+  const onError = () => {
+    broken = true
+  }
+  client.on('error', onError)
   let committing = false
   try {
     // One round trip. The two limits are the database's own: if this process
@@ -88,21 +111,20 @@ export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>, op
       if (typeof error !== 'object' || error === null) error = new Error(String(error))
       commitAttempted.add(error as object)
     }
-    try {
-      await client.query('ROLLBACK')
-    } catch {
-      // The connection is broken; release(true) below drops it.
-      client.release(true)
-      throw error
+    // A broken connection cannot roll back; closing it does (Postgres rolls
+    // back a transaction whose session ends).
+    if (!broken) {
+      try {
+        await client.query('ROLLBACK')
+      } catch {
+        broken = true
+      }
     }
     throw error
   } finally {
-    // release() after release(true) throws, so check.
-    try {
-      client.release()
-    } catch {
-      // Already released above.
-    }
+    // Taken off just before the release, which puts pg-pool's own listener back.
+    client.removeListener('error', onError)
+    client.release(broken)
   }
 }
 

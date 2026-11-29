@@ -5,12 +5,14 @@
 // "nothing was stored" answer.
 
 import { randomBytes } from 'node:crypto'
+import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createLogger } from '../../src/core/log.ts'
 import type { Deps } from '../../src/core/types.ts'
 import type { Pool } from '../../src/db.ts'
 import { testConfig } from '../helpers/config.ts'
 import { type TestDatabase, createTestDatabase } from '../helpers/db.ts'
+import { lockAtCommit, waitForBackend } from '../helpers/lost-connection.ts'
 import { SEND_ARGS, grant, makeConnection, makeProfiles } from '../core/fixtures.ts'
 import { type KeyedAgent, callRequest, callRows, fakeRunner, makeKeyedAgent, post, resultText, submitApp } from './helpers.ts'
 
@@ -144,5 +146,53 @@ describe('the answer to a new call\'s COMMIT is lost', () => {
     expect(resultText(answer)).toContain('Nothing was stored and nothing ran')
     expect(resultText(answer)).not.toContain('Call id')
     expect(await callRows(db.pool, w.agent.id)).toEqual([])
+  })
+})
+
+describe('the connection is really lost during the COMMIT of a new call', () => {
+  it('the process goes on, and with the database away the agent gets the id and "not certain"; check_call settles it later', async () => {
+    const w = await world()
+    const name = new URL(db.url).pathname.slice(1)
+    const adminUrl = new URL(db.url)
+    adminUrl.pathname = '/postgres'
+    const admin = new pg.Client({ connectionString: adminUrl.toString() })
+    await admin.connect()
+    const uncaught: unknown[] = []
+    const onUncaught = (error: unknown) => uncaught.push(error)
+    process.on('uncaughtException', onUncaught)
+    // Every COMMIT of an insert into calls now waits inside the COMMIT.
+    const gate = await lockAtCommit(db, 'calls')
+    try {
+      const answering = post(appWith(w.deps, db.pool), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+      const pid = await waitForBackend(db.pool, `query = 'COMMIT' AND wait_event = 'advisory'`)
+      // The database goes away: it takes no new connections, and the session
+      // in the middle of the COMMIT ends first, then every other one of this
+      // test's database.
+      await admin.query(`ALTER DATABASE ${name} ALLOW_CONNECTIONS false`)
+      await admin.query('SELECT pg_terminate_backend($1)', [pid])
+      await admin.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()', [name])
+      const answer = await answering
+      const text = resultText(answer)
+      expect(answer.body?.result?.isError).toBe(true)
+      expect(text).toContain('not certain whether the call was stored')
+      expect(text).not.toContain('Nothing was stored')
+      const id = /Call id: ([0-9a-f-]{36})/.exec(text)?.[1]
+      expect(id).toBeDefined()
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      expect(uncaught).toEqual([])
+
+      // The database is back. The session ended before the commit, so the
+      // call is not stored, and check_call says so with certainty.
+      await admin.query(`ALTER DATABASE ${name} ALLOW_CONNECTIONS true`)
+      await gate.release()
+      expect(await callRows(db.pool, w.agent.id)).toEqual([])
+      const check = await post(appWith(w.deps, db.pool), 'alice', w.agent.key, callRequest('check_call', { id }))
+      expect(resultText(check)).toContain('There is no such call')
+    } finally {
+      process.off('uncaughtException', onUncaught)
+      await admin.query(`ALTER DATABASE ${name} ALLOW_CONNECTIONS true`).catch(() => {})
+      await gate.release().catch(() => {})
+      await admin.end()
+    }
   })
 })

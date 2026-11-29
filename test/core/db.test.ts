@@ -1,8 +1,10 @@
 // The transaction helper's signals and limits, against a real Postgres.
 
+import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { commitWasAttempted, queryWithin, tx } from '../../src/db.ts'
+import { commitWasAttempted, createPool, queryWithin, tx } from '../../src/db.ts'
 import { type TestDatabase, createTestDatabase } from '../helpers/db.ts'
+import { lockAtCommit, waitForBackend } from '../helpers/lost-connection.ts'
 
 let db: TestDatabase
 
@@ -53,5 +55,104 @@ describe('queryWithin', () => {
     expect(Date.now() - started).toBeLessThan(2_000)
     const result = await queryWithin<{ n: number }>(db.pool, 1_000, 'SELECT $1::int AS n', [7])
     expect(result.rows[0]?.n).toBe(7)
+  })
+})
+
+/**
+ * Uncaught exceptions while `body` runs, and for `settleMs` after it: a lost
+ * connection's `error` event arrives a moment after the query failed.
+ */
+async function uncaughtDuring(body: () => Promise<void>, settleMs = 300): Promise<unknown[]> {
+  const caught: unknown[] = []
+  const listener = (error: unknown) => caught.push(error)
+  process.on('uncaughtException', listener)
+  try {
+    await body()
+    await new Promise((resolve) => setTimeout(resolve, settleMs))
+  } finally {
+    process.off('uncaughtException', listener)
+  }
+  return caught
+}
+
+describe('tx: the connection is lost while the transaction holds it', () => {
+  // A plain pg pool, not createPool: tx() itself must keep the process alive,
+  // whoever made the pool. (The pool's own listener covers idle clients only.)
+  function plainPool(): pg.Pool {
+    const pool = new pg.Pool({ connectionString: db.url, max: 2 })
+    pool.on('error', () => {})
+    return pool
+  }
+
+  it('during COMMIT: the process goes on, the error is marked, and the pool works after it', async () => {
+    const pool = plainPool()
+    const gate = await lockAtCommit(db, 'tx_lost_commit')
+    try {
+      let error: unknown
+      const uncaught = await uncaughtDuring(async () => {
+        const running = tx(pool, async (client) => {
+          await client.query('INSERT INTO tx_lost_commit (id) VALUES (1)')
+        }).catch((caught: unknown) => caught)
+        // COMMIT waits for the gate's lock. Now the server ends that session.
+        const pid = await waitForBackend(db.pool, `query = 'COMMIT' AND wait_event = 'advisory'`)
+        await db.pool.query('SELECT pg_terminate_backend($1)', [pid])
+        error = await running
+      })
+      expect(uncaught).toEqual([])
+      expect(error).toBeInstanceOf(Error)
+      expect(commitWasAttempted(error)).toBe(true)
+      // The broken client was dropped, not handed out again.
+      expect((await pool.query<{ n: number }>('SELECT 1 AS n')).rows[0]?.n).toBe(1)
+      // Postgres ended the session before the commit, so the row is not there.
+      expect((await db.pool.query('SELECT 1 FROM tx_lost_commit')).rowCount).toBe(0)
+    } finally {
+      await gate.release()
+      await pool.end()
+    }
+  })
+
+  it('before COMMIT: the process goes on, and the error is not marked', async () => {
+    const pool = plainPool()
+    const holder = new pg.Client({ connectionString: db.url })
+    await holder.connect()
+    await holder.query('SELECT pg_advisory_lock(4243)')
+    try {
+      let error: unknown
+      const uncaught = await uncaughtDuring(async () => {
+        const running = tx(pool, async (client) => {
+          await client.query('SELECT pg_advisory_xact_lock(4243)')
+        }).catch((caught: unknown) => caught)
+        const pid = await waitForBackend(db.pool, `query LIKE '%pg_advisory_xact_lock(4243)%' AND wait_event = 'advisory'`)
+        await db.pool.query('SELECT pg_terminate_backend($1)', [pid])
+        error = await running
+      })
+      expect(uncaught).toEqual([])
+      expect(error).toBeInstanceOf(Error)
+      expect(commitWasAttempted(error)).toBe(false)
+      expect((await pool.query<{ n: number }>('SELECT 1 AS n')).rows[0]?.n).toBe(1)
+    } finally {
+      await holder.end()
+      await pool.end()
+    }
+  })
+
+  it("createPool's clients survive a lost connection while a library holds them", async () => {
+    // As Kysely does for Better Auth: a client checked out with no listener of the caller's.
+    const pool = createPool(db.url)
+    try {
+      const uncaught = await uncaughtDuring(async () => {
+        const client = await pool.connect()
+        const pid = (await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]?.pid
+        await db.pool.query('SELECT pg_terminate_backend($1)', [pid])
+        await expect(client.query('SELECT pg_sleep(1)')).rejects.toThrow()
+        // Still checked out when the socket closes, as in a library's transaction.
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        client.release()
+      })
+      expect(uncaught).toEqual([])
+      expect((await pool.query<{ n: number }>('SELECT 1 AS n')).rows[0]?.n).toBe(1)
+    } finally {
+      await pool.end()
+    }
   })
 })
