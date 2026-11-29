@@ -46,6 +46,12 @@ export interface FakeGoogleOptions {
   host?: string
   /** The base URL that clients use, if not http://<host>:<port> (in Docker, the service name). */
   publicUrl?: string
+  /**
+   * The OAuth client's registered redirect URIs. Google accepts exactly
+   * these at the authorize endpoint and shows an error page for any other.
+   * Also settable later, on `fake.redirectUris`.
+   */
+  redirectUris?: string[]
 }
 
 /** A request as the fake received it. `body` is parsed JSON, a parsed form, or the raw text. */
@@ -153,6 +159,8 @@ export interface FakeGoogle {
   mcpUrl: string
   clientId: string
   clientSecret: string
+  /** The registered redirect URIs (see FakeGoogleOptions). */
+  redirectUris: string[]
   accounts: FakeAccount[]
   switches: FakeGoogleSwitches
   /** Every HTTP request, in order. */
@@ -273,6 +281,7 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     mcpUrl: '',
     clientId,
     clientSecret,
+    redirectUris: [...(options.redirectUris ?? [])],
     accounts,
     switches: defaultSwitches(accounts),
     requests: [],
@@ -411,6 +420,10 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     // Google shows an error page, not a redirect, for an unknown client or a missing redirect_uri.
     if (q.client_id !== clientId) return send(res, 400, { error: 'invalid_client', error_description: 'The OAuth client was not found.' })
     if (!q.redirect_uri) return send(res, 400, { error: 'invalid_request', error_description: 'Missing required parameter: redirect_uri' })
+    // Exactly a registered URI, compared as a string, as Google does.
+    if (!fake.redirectUris.includes(q.redirect_uri)) {
+      return send(res, 400, { error: 'redirect_uri_mismatch', error_description: 'The redirect URI in the request does not match the ones authorized.' })
+    }
     const account = accounts.find((item) => item.email === fake.switches.signInAs)
     if (!account) throw new Error('signInAs names no account')
     fake.authorizations.push({
@@ -682,7 +695,7 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     }
     const clientInfo = (meta['io.modelcontextprotocol/clientInfo'] ?? {}) as { name?: unknown }
     const clientName = typeof clientInfo.name === 'string' ? clientInfo.name : 'this app'
-    const capabilities = (meta['io.modelcontextprotocol/clientCapabilities'] ?? {}) as { elicitation?: unknown }
+    const capabilities = (meta['io.modelcontextprotocol/clientCapabilities'] ?? {}) as { elicitation?: { form?: unknown } | null }
     const sub = access.account.sub
     const preApproved = fake.standingApprovals.some((item) => item.sub === sub && item.tool === tool)
     const needsConfirmation = SENDING_TOOLS.has(tool) && fake.switches.confirmationRounds > 0 && !preApproved
@@ -724,7 +737,9 @@ export async function startFakeGoogle(options: FakeGoogleOptions = {}): Promise<
     }
 
     if (needsConfirmation) {
-      if (typeof capabilities.elicitation !== 'object' || capabilities.elicitation === null) {
+      // Google requires form elicitation, declared as `elicitation: { form: {} }`.
+      const form = typeof capabilities.elicitation === 'object' && capabilities.elicitation !== null ? capabilities.elicitation.form : undefined
+      if (typeof form !== 'object' || form === null || Array.isArray(form)) {
         // The spec answers -32021 with HTTP 400. Google's guide shows the body, not the status.
         return send(
           res,

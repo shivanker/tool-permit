@@ -66,6 +66,8 @@ export async function startHarness(overrides: Record<string, string> = {}): Prom
     GOOGLE_CLIENT_SECRET: fake.clientSecret,
     ...overrides,
   })
+  // The redirect URI that the server sends, registered with the fake as with Google.
+  fake.redirectUris.push(`${config.shared.appOrigin}/oauth/callback`)
   await syncProfiles(db.pool, config.shared.profiles)
   const log: string[] = []
   const deps = { config: config.shared, pool: db.pool, log: createLogger((line) => log.push(line)) }

@@ -9,9 +9,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { type FakeGoogle, signIn, startFakeGoogle } from './server.ts'
 
 let fake: FakeGoogle
+const REDIRECT_URI = 'http://localhost:7400/oauth/callback'
 
 beforeAll(async () => {
-  fake = await startFakeGoogle()
+  fake = await startFakeGoogle({ redirectUris: [REDIRECT_URI] })
 })
 afterAll(async () => {
   await fake.stop()
@@ -43,8 +44,6 @@ async function rpc(method: string, params: Record<string, unknown>, token: strin
   const text = await response.text()
   return { status: response.status, headers: response.headers, body: text === '' ? null : (JSON.parse(text) as Record<string, any>) }
 }
-
-const REDIRECT_URI = 'http://localhost:7400/oauth/callback'
 
 /** Signs in through the fake's OAuth endpoints the way a client would, and returns the token answer. */
 async function tokens(options: { offline?: boolean; scope?: string } = {}) {
@@ -223,6 +222,17 @@ describe('the confirmation flow, as in Google\'s guide', () => {
     })
   })
 
+  test('a client that declares elicitation without form support gets -32021 too', async () => {
+    const { body: token } = await tokens()
+    for (const elicitation of [{}, { url: {} }, { form: true }]) {
+      const meta = { ...META, 'io.modelcontextprotocol/clientCapabilities': { elicitation } }
+      const { status, body } = await rpc('tools/call', { name: 'send_message', arguments: ARGS }, token.access_token!, meta)
+      expect(status).toBe(400)
+      expect(body!.error.code).toBe(-32021)
+    }
+    expect(fake.sentMail).toEqual([])
+  })
+
   test('an "always" choice is recorded as a standing approval, and the next call needs no form', async () => {
     const { body: token } = await tokens()
     const first = await rpc('tools/call', { name: 'send_message', arguments: ARGS }, token.access_token!)
@@ -276,6 +286,17 @@ describe('the OAuth server', () => {
     expect(protectedHeader.alg).toBe('RS256')
     expect(payload).toMatchObject({ sub: fake.accounts[0]!.sub, email: 'owner@example.com' })
     expect(typeof payload.exp).toBe('number')
+  })
+
+  test('the authorize endpoint accepts only a registered redirect URI, exactly', async () => {
+    for (const redirectUri of [`${REDIRECT_URI}/`, 'http://localhost:7400/oauth/callback?x=1', 'http://127.0.0.1:7400/oauth/callback', 'https://attacker.example/cb']) {
+      const url = new URL(`${fake.baseUrl}/o/oauth2/v2/auth`)
+      url.search = new URLSearchParams({ client_id: fake.clientId, redirect_uri: redirectUri, response_type: 'code', code_challenge: 'x' }).toString()
+      const response = await fetch(url, { redirect: 'manual' })
+      expect(response.status).toBe(400)
+      expect(((await response.json()) as { error?: string }).error).toBe('redirect_uri_mismatch')
+    }
+    expect(fake.authorizations).toEqual([])
   })
 
   test('the token endpoint checks the client secret, the PKCE verifier, the redirect URI, and uses a code once', async () => {
