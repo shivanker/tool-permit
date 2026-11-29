@@ -3,6 +3,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createLogger } from '../../src/core/log.ts'
 import { buildAuth } from '../../src/decide/auth.ts'
+import { createSetupToken } from '../../src/decide/setup.ts'
 import { Authenticator, Browser, enrol, signIn, signInWithPasskey } from '../helpers/login.ts'
 import { countRows, sessionProfile, useLoginFixture } from './fixture.ts'
 
@@ -166,5 +167,54 @@ describe('the sign-in route before and around Better Auth', () => {
         spy.mockRestore()
       }
     }
+  })
+})
+
+describe('the body limits of the login routes count the bytes that arrive', () => {
+  const host = () => new URL(f.config.shared.appOrigin).host
+
+  it('a body over 64 KiB is refused even when Content-Length says less', async () => {
+    const browser = new Browser(f.app, f.config.shared.appOrigin)
+    const body = JSON.stringify({ response: { id: 'x'.repeat(70 * 1024) } })
+    const answer = await f.app.request(new URL('/api/auth/passkey/verify-authentication', f.config.shared.appOrigin).toString(), {
+      method: 'POST',
+      headers: { host: host(), origin: f.config.shared.appOrigin, 'content-type': 'application/json', 'x-forwarded-for': browser.ip, 'content-length': '20' },
+      body,
+    })
+    expect(answer.status).toBe(413)
+  })
+
+  it('a body over 64 KiB without a Content-Length is refused', async () => {
+    const chunk = new TextEncoder().encode(' '.repeat(16 * 1024))
+    let sent = 0
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent++ < 5) controller.enqueue(chunk)
+        else controller.close()
+      },
+    })
+    const answer = await f.app.request(
+      new Request(new URL('/api/auth/passkey/verify-authentication', f.config.shared.appOrigin).toString(), {
+        method: 'POST',
+        headers: { host: host(), origin: f.config.shared.appOrigin, 'content-type': 'application/json' },
+        body: stream,
+        duplex: 'half',
+      } as RequestInit),
+    )
+    expect(answer.status).toBe(413)
+  })
+
+  it('POST /setup/start: a body over 1 KiB is refused even when Content-Length says less', async () => {
+    const token = await createSetupToken(f.db.pool, 'alice', false)
+    // A good token, padded with whitespace that strict JSON allows.
+    const body = `${JSON.stringify({ token })}${' '.repeat(2048)}`
+    const answer = await f.app.request(new URL('/api/auth/setup/start', f.config.shared.appOrigin).toString(), {
+      method: 'POST',
+      headers: { host: host(), origin: f.config.shared.appOrigin, 'content-type': 'application/json', 'content-length': '64' },
+      body,
+    })
+    expect(answer.status).toBe(401)
+    expect(answer.headers.getSetCookie()).toEqual([])
+    expect((await f.db.pool.query('SELECT 1 FROM setup_tickets')).rowCount).toBe(0)
   })
 })

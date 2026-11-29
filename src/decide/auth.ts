@@ -23,8 +23,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { passkey } from '@better-auth/passkey'
 import { betterAuth } from 'better-auth'
 import { APIError, getSessionFromCtx } from 'better-auth/api'
-import { type Context, Hono } from 'hono'
-import { bodyLimit } from 'hono/body-limit'
+import { type Context, Hono, type MiddlewareHandler } from 'hono'
 import { setCookie } from 'hono/cookie'
 import { Kysely, PostgresDialect, sql, type Transaction } from 'kysely'
 import { errorName } from '../core/log.ts'
@@ -199,6 +198,38 @@ function withoutSetCookie(answer: Response): Response {
   const headers = new Headers(answer.headers)
   headers.delete('set-cookie')
   return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers })
+}
+
+/**
+ * A limit on the size of a request's body, counted on the bytes as they are
+ * read. Hono's bodyLimit believes a Content-Length header and then reads
+ * nothing; this one refuses a declared length over the limit at once, and
+ * otherwise reads the body and counts it, whatever the header said. The body
+ * that was read is handed on.
+ */
+function limitBody(maxSize: number, onError: (c: Context) => Response): MiddlewareHandler {
+  return async (c, next) => {
+    const body = c.req.raw.body
+    if (body === null) return next()
+    const declared = Number(c.req.header('content-length'))
+    if (Number.isFinite(declared) && declared > maxSize) return onError(c)
+    const reader = body.getReader()
+    const chunks: Uint8Array[] = []
+    let size = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > maxSize) {
+        await reader.cancel().catch(() => {})
+        return onError(c)
+      }
+      chunks.push(value)
+    }
+    // The same request with the bytes that were read. (A GET has no body, so it returned above.)
+    c.req.raw = new Request(c.req.raw, { method: c.req.raw.method, body: Buffer.concat(chunks) })
+    return next()
+  }
 }
 
 export function createAuth(deps: Deps): Auth {
@@ -597,7 +628,7 @@ export function buildAuth(deps: Deps) {
   // they arrive, whatever Content-Length says.
   routes.post(
     '/setup/start',
-    bodyLimit({ maxSize: SETUP_START_MAX_BYTES, onError: (c) => c.json(NOT_ALLOWED, 401) }),
+    limitBody(SETUP_START_MAX_BYTES, (c) => c.json(NOT_ALLOWED, 401)),
     async (c) => {
       if (new URL(c.req.url).pathname !== `${AUTH_BASE_PATH}/setup/start`) return c.json({ error: 'not found' }, 404)
       return startSetup(c)
@@ -605,7 +636,7 @@ export function buildAuth(deps: Deps) {
   )
   routes.all(
     '*',
-    bodyLimit({ maxSize: LIBRARY_MAX_BYTES, onError: (c) => c.json({ error: 'the body is too large' }, 413) }),
+    limitBody(LIBRARY_MAX_BYTES, (c) => c.json({ error: 'the body is too large' }, 413)),
     async (c) => {
       // The exact path as the browser sent it, not decoded or normalised:
       // Better Auth gets the same request and so the same path.
