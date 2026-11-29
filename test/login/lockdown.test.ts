@@ -10,6 +10,23 @@ import { countRows, useLoginFixture } from './fixture.ts'
 
 const f = useLoginFixture()
 
+/**
+ * The routes under /api/auth that answer, written out here and not taken
+ * from the code: a route added to the code's list fails this file until the
+ * list here (and docs/design.md) is changed too. `POST /setup/start` is ours;
+ * the others are Better Auth's.
+ */
+const EXPECTED_ROUTES = [
+  'POST /setup/start',
+  'GET /passkey/generate-register-options',
+  'POST /passkey/verify-registration',
+  'GET /passkey/generate-authenticate-options',
+  'POST /passkey/verify-authentication',
+  'GET /passkey/list-user-passkeys',
+  'GET /get-session',
+  'POST /sign-out',
+]
+
 /** Every endpoint Better Auth registered for our configuration, as "METHOD /path" for each method it takes. */
 function registeredEndpoints(): { path: string; methods: string[] }[] {
   const { library } = buildAuth({ config: f.config.shared, pool: f.db.pool, log: createLogger(() => {}) })
@@ -33,18 +50,33 @@ const PLAUSIBLE_BODY = {
 }
 
 describe('lockdown', () => {
-  it('Better Auth registered more endpoints than we allow, and the allow-list names only real ones', () => {
+  it('the allow-list in the code is exactly the expected one', () => {
+    expect([...ALLOWED_ROUTES].sort()).toEqual([...EXPECTED_ROUTES].sort())
+  })
+
+  it('Better Auth registered more endpoints than we allow, and the expected list names only real ones', () => {
     const endpoints = registeredEndpoints()
     const registered = new Set(endpoints.flatMap(({ path, methods }) => methods.map((method) => `${method} ${path}`)))
-    for (const route of ALLOWED_ROUTES) if (route !== 'POST /setup/start') expect(registered).toContain(route)
+    for (const route of EXPECTED_ROUTES) if (route !== 'POST /setup/start') expect(registered).toContain(route)
+    // Ours is not Better Auth's, so nothing of Better Auth's can answer in its place.
+    expect(registered).not.toContain('POST /setup/start')
     // If this fails, Better Auth changed and the list below is worth a look.
-    expect(endpoints.length).toBeGreaterThan(ALLOWED_ROUTES.length)
+    expect(endpoints.length).toBeGreaterThan(EXPECTED_ROUTES.length)
+  })
+
+  it('every expected route answers, with something other than 404', async () => {
+    for (const route of EXPECTED_ROUTES) {
+      const [method, path] = route.split(' ') as [string, string]
+      const browser = new Browser(f.app, f.config.shared.appOrigin)
+      const response = await browser.request(method, `/api/auth${path}`, method === 'POST' ? { body: {} } : {})
+      expect(response.status, route).not.toBe(404)
+    }
   })
 
   it('every endpoint outside the allow-list answers 404, for GET and POST, signed in or not', async () => {
     const { browser: signedIn } = await enrol(f.app, f.db.pool, f.config, 'alice')
     const signedOut = new Browser(f.app, f.config.shared.appOrigin)
-    const allowed = new Set(ALLOWED_ROUTES)
+    const allowed = new Set(EXPECTED_ROUTES)
     const checked: string[] = []
     for (const { path } of registeredEndpoints()) {
       for (const method of ['GET', 'POST']) {

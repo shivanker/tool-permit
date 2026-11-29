@@ -4,7 +4,6 @@
 import { randomBytes } from 'node:crypto'
 import pg from 'pg'
 import { describe, expect, it } from 'vitest'
-import { MAX_PASSKEYS } from '../../src/decide/auth.ts'
 import { createSetupToken, hashSetupToken } from '../../src/decide/setup.ts'
 import { Authenticator, Browser, enrol, registerPasskey, signIn, signInWithPasskey, ticketFor } from '../helpers/login.ts'
 import { countRows, passkeysOf, sessionProfile, unusedTokens, useLoginFixture } from './fixture.ts'
@@ -181,15 +180,43 @@ describe('setup links', () => {
     expect(await countRows(f, 'session')).toBe(1)
   })
 
-  it(`a fifth passkey is refused (at most ${MAX_PASSKEYS})`, async () => {
+  it('a fifth passkey is refused (at most 4)', async () => {
     const { browser } = await enrol(f.app, f.db.pool, f.config, 'alice')
-    for (let n = 2; n <= MAX_PASSKEYS; n++) {
+    for (let n = 2; n <= 4; n++) {
       expect((await registerPasskey(browser, new Authenticator())).status).toBe(200)
     }
-    expect(await passkeysOf(f, 'alice')).toBe(MAX_PASSKEYS)
+    expect(await passkeysOf(f, 'alice')).toBe(4)
     const response = await registerPasskey(browser, new Authenticator())
     expect(response.status).toBe(401)
-    expect(await passkeysOf(f, 'alice')).toBe(MAX_PASSKEYS)
+    expect(await passkeysOf(f, 'alice')).toBe(4)
+  })
+
+  it('a recovery link works when the profile has four passkeys already, and leaves one', async () => {
+    const { browser } = await enrol(f.app, f.db.pool, f.config, 'alice')
+    for (let n = 2; n <= 4; n++) expect((await registerPasskey(browser, new Authenticator())).status).toBe(200)
+    expect(await passkeysOf(f, 'alice')).toBe(4)
+    const recovered = newBrowser()
+    expect((await registerPasskey(recovered, new Authenticator(), { token: await link('alice', true) })).status).toBe(200)
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+    expect(await sessionProfile(f, recovered.cookieHeader())).toBe('alice')
+  })
+
+  it('registration options made in one session cannot be verified in another', async () => {
+    const { browser: first, authenticator } = await enrol(f.app, f.db.pool, f.config, 'alice')
+    const second = await signIn(f.app, f.config, authenticator)
+    const options = await first.request('GET', '/api/auth/passkey/generate-register-options')
+    expect(options.status).toBe(200)
+    const response = new Authenticator().create(f.config.shared.appOrigin, await options.json())
+    // The second browser sends the first one's challenge cookie, with its own session.
+    for (const [name, value] of first.cookies) if (!name.endsWith('.session_token')) second.cookies.set(name, value)
+    const verify = await second.request('POST', '/api/auth/passkey/verify-registration', { body: { response, createSession: true } })
+    expect(verify.status).toBe(401)
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+
+    // The refused try used up the challenge. The control: the same steps
+    // with the options verified in the session that made them work.
+    expect((await registerPasskey(first, new Authenticator())).status).toBe(200)
+    expect(await passkeysOf(f, 'alice')).toBe(2)
   })
 
   it('a session that is no longer fresh cannot add a passkey', async () => {

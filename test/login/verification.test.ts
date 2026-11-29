@@ -37,6 +37,25 @@ describe('registration', () => {
     expect(await unusedTokens(f, 'alice')).toBe(1)
   })
 
+  it('a response for the app origin but another relying-party id is refused', async () => {
+    const token = await createSetupToken(f.db.pool, 'alice', false)
+    const browser = newBrowser()
+    const ticket = await ticketFor(browser, token)
+    const optionsResponse = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: ticket } })
+    const options = (await optionsResponse.json()) as { rp: { id: string; name: string } }
+    // The authenticator signs for permit.example; the emulator accepts the
+    // app origin for it as a related origin, so the origin in the response
+    // is right and only the relying-party id is wrong.
+    options.rp.id = 'permit.example'
+    const origin = f.config.shared.appOrigin
+    const { clientExtensionResults: _, ...response } = new Authenticator().emulator.createJSON(origin, options as never, [origin]) as unknown as Record<string, unknown>
+    const verify = await browser.request('POST', '/api/auth/passkey/verify-registration', { body: { response, createSession: true } })
+    expect(verify.status).toBe(400)
+    expect(await verify.json()).toMatchObject({ code: 'FAILED_TO_VERIFY_REGISTRATION' })
+    expect(await countRows(f, 'passkey')).toBe(0)
+    expect(await unusedTokens(f, 'alice')).toBe(1)
+  })
+
   it('a response with the user-verification flag unset is refused', async () => {
     const token = await createSetupToken(f.db.pool, 'alice', false)
     const authenticator = new Authenticator()

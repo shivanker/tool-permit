@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createLogger } from '../../src/core/log.ts'
-import { SETUP_TOKEN_HOURS, setupLinkCommand } from '../../src/decide/setup.ts'
+import { setupLinkCommand } from '../../src/decide/setup.ts'
 import { Authenticator, Browser, enrol, registerPasskey } from '../helpers/login.ts'
 import { useLoginFixture } from './fixture.ts'
 
@@ -59,7 +59,7 @@ describe('setup-link', () => {
     const row = rows.rows[0]
     expect(row.token_hash).toEqual(createHash('sha256').update(token).digest())
     expect(row).toMatchObject({ profile: 'alice', recover: false, used_at: null })
-    expect(row.lifetime).toBe(SETUP_TOKEN_HOURS * 3600)
+    expect(row.lifetime).toBe(24 * 3600)
     // The token itself is nowhere in the row, in any encoding.
     const hex = Buffer.from(token, 'base64url').toString('hex')
     expect(row.whole_row).not.toContain(token)
