@@ -9,7 +9,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api } from './api'
-import { addPasskey, type AuthResult, registerWithTicket } from './auth'
+import { addPasskey, type AuthResult, registerWithTicket, signOut } from './auth'
 import { clearAddress } from './router'
 
 type Step =
@@ -17,6 +17,7 @@ type Step =
   | { kind: 'no-token' }
   | { kind: 'ready'; message: string | null }
   | { kind: 'link-failed'; detail: string }
+  | { kind: 'signed-in'; message: string | null }
   | { kind: 'backup'; message: string | null }
   | { kind: 'backup-done' }
 
@@ -60,7 +61,12 @@ export function Setup({ onSignedIn }: { onSignedIn: () => void }) {
       ticket = (await api.startSetup(token.current)).ticket
     } catch (e) {
       setBusy(false)
-      if (e instanceof ApiError && e.status === 401) {
+      if (e instanceof ApiError && e.status === 409 && e.code === 'signed_in') {
+        // This browser is signed in. The server will not let a link work
+        // here: the passkey would go to whoever is signed in, not to the
+        // link's profile. The token was not used, so keep it.
+        setStep({ kind: 'signed-in', message: null })
+      } else if (e instanceof ApiError && e.status === 401) {
         // The server refused the token: used, expired or wrong.
         token.current = null
         setStep({ kind: 'link-failed', detail: e.message })
@@ -86,6 +92,16 @@ export function Setup({ onSignedIn }: { onSignedIn: () => void }) {
       token.current = null
       setStep({ kind: 'link-failed', detail: result.message })
     }
+  }
+
+  // Signs out here, so the owner can go on with the link without opening it
+  // again. Only a sign-out the server confirmed counts.
+  async function leaveSession() {
+    setBusy(true)
+    const result = await signOut()
+    setBusy(false)
+    if (result.ok) setStep({ kind: 'ready', message: null })
+    else setStep({ kind: 'signed-in', message: `Sign-out failed: ${result.message} Try again.` })
   }
 
   async function backup() {
@@ -125,6 +141,20 @@ export function Setup({ onSignedIn }: { onSignedIn: () => void }) {
             old, or be incomplete. Make a new one with <code>setup-link</code>.
           </p>
           <p className="note">The server said: {step.detail}</p>
+        </>
+      ) : null}
+      {step.kind === 'signed-in' ? (
+        <>
+          <p className="error">
+            This browser is signed in to tool-permit. A setup link works only when signed out: sign
+            out first, then open the link again.
+          </p>
+          <div className="actions">
+            <button className="btn approve" type="button" disabled={busy} onClick={() => void leaveSession()}>
+              Sign out
+            </button>
+          </div>
+          {step.message ? <p className="error">{step.message}</p> : null}
         </>
       ) : null}
       {step.kind === 'backup' ? (

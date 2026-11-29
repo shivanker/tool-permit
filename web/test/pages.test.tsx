@@ -129,6 +129,35 @@ test('the setup page without a token explains what is missing', async () => {
   expect(button(container, 'Create a passkey')).toBeUndefined()
 })
 
+test('a setup link opened in a signed-in browser says to sign out first, and goes on with the link after a confirmed sign-out', async () => {
+  window.history.replaceState(null, '', `/setup#${TOKEN}`)
+  let answers = 0
+  const log = fakeApi({
+    [START]: () => (++answers === 1 ? { status: 409, body: { error: 'signed in', code: 'signed_in' } } : { body: { ticket: TICKET } }),
+  })
+  auth.registerWithTicket.mockResolvedValue({ ok: true })
+  auth.signOut.mockResolvedValueOnce({ ok: false, message: 'sign-out failed' }).mockResolvedValueOnce({ ok: true })
+  const { container } = render(<Setup onSignedIn={() => {}} />)
+  await flush()
+  await click(button(container, 'Create a passkey'))
+  expect(auth.registerWithTicket).not.toHaveBeenCalled()
+  expect(container.textContent).toMatch(/This browser is signed in/)
+  expect(container.textContent).toMatch(/sign out first, then open the link again/)
+  expect(container.textContent).not.toMatch(/This setup link does not work/)
+
+  // A sign-out the server did not confirm keeps the page where it is.
+  await click(button(container, 'Sign out'))
+  expect(container.textContent).toMatch(/Sign-out failed: sign-out failed/)
+  expect(button(container, 'Create a passkey')).toBeUndefined()
+
+  // A confirmed one goes on with the same link.
+  await click(button(container, 'Sign out'))
+  await click(button(container, 'Create a passkey'))
+  expect(auth.registerWithTicket).toHaveBeenCalledExactlyOnceWith(TICKET)
+  expect(log.filter((r) => r.path === '/api/auth/setup/start')).toHaveLength(2)
+  expect(log.every((r) => JSON.stringify(r.body) === JSON.stringify({ token: TOKEN }))).toBe(true)
+})
+
 // ---- Settings ---------------------------------------------------------------
 
 const push = {
