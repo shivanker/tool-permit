@@ -39,7 +39,11 @@ export async function migrate(pool: Pool): Promise<string[]> {
 /**
  * Makes a row for each profile in the configuration, and updates its display
  * name. A profile that is no longer in the configuration stays: its history
- * points at it.
+ * points at it. But it loses what would let someone act as it: its sessions
+ * and its unused setup links are deleted (src/decide/auth.ts also refuses
+ * them, for the time before this runs). Its passkeys stay. They give nothing
+ * while the profile is not configured, and if the profile is put back, its
+ * owner can sign in with them again rather than need a new setup link.
  *
  * Each profile also gets its login user (Better Auth's `user` table). This is
  * the only way a user is ever made: Better Auth's own hook refuses to create
@@ -64,4 +68,13 @@ export async function syncProfiles(pool: Pool, profiles: Profile[]): Promise<voi
       )
     })
   }
+
+  const names = profiles.map((profile) => profile.name)
+  await tx(pool, async (client) => {
+    await client.query(
+      `DELETE FROM session WHERE "userId" IN (SELECT id FROM "user" WHERE NOT (profile = ANY($1::text[])))`,
+      [names],
+    )
+    await client.query('DELETE FROM setup_tokens WHERE used_at IS NULL AND NOT (profile = ANY($1::text[]))', [names])
+  })
 }

@@ -125,6 +125,13 @@ export function buildAuth(deps: Deps) {
 
   const kysely = new TrackedKysely({ dialect: new PostgresDialect({ pool }) })
 
+  // The profiles in the configuration. A profile that was removed from it
+  // keeps its rows in the database (its history points at them), but it must
+  // give nothing: no session counts, no setup link works, no passkey can be
+  // added. Every check below asks this list, not the tables.
+  const configured: readonly string[] = config.profiles.map((profile) => profile.name)
+  const isConfigured = (profile: unknown): boolean => typeof profile === 'string' && configured.includes(profile)
+
   const auth = betterAuth({
     appName: 'tool-permit',
     baseURL: origin,
@@ -149,6 +156,24 @@ export function buildAuth(deps: Deps) {
       user: {
         // Users are made by `migrate` only, one per profile. No request can make one.
         create: { before: async () => false },
+      },
+      session: {
+        // No session is made for a profile that is not in the configuration.
+        // The old passkeys of a removed profile stay in the database, and
+        // Better Auth would sign them in; this is where that stops. A failed
+        // check is a refusal too.
+        create: {
+          before: async (session) => {
+            let profile: unknown = null
+            try {
+              const found = await pool.query<{ profile: string }>('SELECT profile FROM "user" WHERE id = $1', [session.userId])
+              profile = found.rows[0]?.profile
+            } catch (error) {
+              log.error('session_profile_check_failed', { error: errorName(error) })
+            }
+            if (!isConfigured(profile)) throw refused()
+          },
+        },
       },
     },
 
@@ -248,8 +273,9 @@ export function buildAuth(deps: Deps) {
         `SELECT u.id, u.profile, u.name, t.recover,
                 (SELECT count(*) FROM passkey p WHERE p."userId" = u.id)::int AS passkeys
          FROM setup_tokens t JOIN "user" u ON u.profile = t.profile
-         WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > clock_timestamp()`,
-        [hashSetupToken(token)],
+         WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > clock_timestamp()
+           AND t.profile = ANY($2::text[])`,
+        [hashSetupToken(token), configured],
       )
       const row = found.rows[0]
       if (row === undefined) return null
@@ -272,7 +298,7 @@ export function buildAuth(deps: Deps) {
 
     const owner = await sql<{ profile: string }>`SELECT profile FROM setup_tokens WHERE token_hash = ${hash}`.execute(trx)
     const profile = owner.rows[0]?.profile
-    if (profile === undefined) throw refused()
+    if (profile === undefined || !isConfigured(profile)) throw refused()
 
     // Lock the profile's user row. Every registration for the profile takes
     // this lock first, so two of them never check and write at the same time:
@@ -304,8 +330,8 @@ export function buildAuth(deps: Deps) {
    * The session must be fresh, and the profile may have at most MAX_PASSKEYS.
    */
   async function checkSignedInAdd(trx: Transaction<AnyDB>, userId: string, sessionId: string) {
-    const locked = await sql<{ id: string }>`SELECT id FROM "user" WHERE id = ${userId} FOR UPDATE`.execute(trx)
-    if (locked.rows.length !== 1) throw refused()
+    const locked = await sql<{ profile: string }>`SELECT profile FROM "user" WHERE id = ${userId} FOR UPDATE`.execute(trx)
+    if (locked.rows.length !== 1 || !isConfigured(locked.rows[0]?.profile)) throw refused()
 
     const fresh = await sql`
       SELECT 1 FROM session
@@ -348,7 +374,10 @@ export function buildAuth(deps: Deps) {
         const result = await auth.api.getSession({ headers: request.headers, query: { disableCookieCache: true } })
         if (result === null) return null
         const profile: unknown = result.user.profile
-        if (typeof profile !== 'string' || profile === '') return null
+        // A session of a profile that was removed from the configuration is
+        // no session. `migrate` deletes such sessions, but until it runs (and
+        // if it never does) this check is the one that counts.
+        if (typeof profile !== 'string' || !isConfigured(profile)) return null
         return { profile, sessionId: result.session.id, userId: result.user.id }
       } catch (error) {
         log.error('session_check_failed', { error: errorName(error) })
