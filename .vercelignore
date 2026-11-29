@@ -6,3 +6,6 @@
 /docs
 /test
 /deploy
+/scripts
+/.github
+/.dockerignore
