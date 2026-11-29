@@ -26,6 +26,7 @@ import {
   sweep,
 } from '../../src/core/calls.ts'
 import { toolDefinitionHash } from '../../src/core/hash.ts'
+import { associatedData, seal } from '../../src/core/seal.ts'
 import type { Confirmation, Deps } from '../../src/core/types.ts'
 import { type TestDatabase, createTestDatabase } from '../helpers/db.ts'
 import {
@@ -433,7 +434,6 @@ describe('the binding', () => {
   it('the claim fails with recheck:arguments when the stored arguments no longer match args_hash', async () => {
     await claimFailsWith(async (w, call) => {
       // Arguments that open and pass the schema, but are not what was approved.
-      const { seal, associatedData } = await import('../../src/core/seal.ts')
       const other = JSON.stringify({ ...SEND_ARGS, to: ['attacker@example.com'] })
       await db.pool.query('UPDATE calls SET args_sealed = $2 WHERE id = $1', [
         call.id,
