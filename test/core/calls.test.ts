@@ -652,6 +652,24 @@ describe('Google\'s confirmation', () => {
     expect(await status(call.id)).toBe('needs_confirmation')
   })
 
+  it('a confirmed call whose stored form is gone is not sent as a first request', async () => {
+    const world = await makeWorld(db)
+    const { call, confirmationId } = await confirming(world)
+    await confirmCall(world.deps, 'alice', call.id, confirmationId, 'ALLOW_ONCE')
+    await db.pool.query('UPDATE calls SET confirmation_sealed = NULL WHERE id = $1', [call.id])
+    expect(await claimCall(world.deps, 'alice', call.id)).toEqual({ kind: 'failed', error: 'recheck:confirmation' })
+    expect(await status(call.id)).toBe('failed')
+  })
+
+  it('after a confirmation the call is not "approved, not sent" at once', async () => {
+    const world = await makeWorld(db)
+    const { call, confirmationId } = await confirming(world)
+    // The owner took a minute to answer the form.
+    await db.pool.query(`UPDATE calls SET decided_at = clock_timestamp() - interval '1 minute' WHERE id = $1`, [call.id])
+    const confirmed = await confirmCall(world.deps, 'alice', call.id, confirmationId, 'ALLOW_ONCE')
+    expect(confirmed).toMatchObject({ ok: true, call: { status: 'approved', approvedIdle: false } })
+  })
+
   it('a third form ends the call as unknown', async () => {
     const world = await makeWorld(db)
     const { call, confirmationId } = await confirming(world)
@@ -802,15 +820,15 @@ describe('limits', () => {
     expect((await create(world)).status).toBe('pending')
   })
 
-  it('a running call counts even past expires_at', async () => {
+  it('a running call past expires_at does not count either', async () => {
     const world = await makeWorld(db)
     for (let i = 0; i < 4; i++) await create(world)
     const { call } = await claimed(world)
-    await db.pool.query(`UPDATE calls SET expires_at = clock_timestamp() - interval '1 second' WHERE agent_id = $1 AND id <> $2`, [world.agentId, call.id])
-    await db.pool.query(`UPDATE calls SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [call.id])
-    // Four expired pending calls do not count; the running one does.
-    for (let i = 0; i < 4; i++) await create(world)
+    await db.pool.query(`UPDATE calls SET expires_at = clock_timestamp() - interval '1 second' WHERE agent_id = $1`, [world.agentId])
+    // None of the five counts now: four expired pending calls and one running call past its time.
+    for (let i = 0; i < 5; i++) await create(world)
     await expect(create(world)).rejects.toThrow(/too_many_open_calls/)
+    expect((await getCall(world.deps, 'alice', call.id))?.status).toBe('running')
   })
 
   it('more than 512 KiB of arguments in open calls is refused', async () => {

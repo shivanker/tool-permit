@@ -48,11 +48,11 @@ describe('the request budget', () => {
 
   it('concurrent requests cannot take more than the budget', async () => {
     const agent = await makeAgent(db.pool, 'alice', 'budget-5')
-    const results = await Promise.all(Array.from({ length: 80 }, () => takeRequest(db.pool, 'alice', agent)))
-    // A request or two may be refilled during the run, never more than that.
-    const allowed = results.filter(Boolean).length
-    expect(allowed).toBeGreaterThanOrEqual(BUDGET_CAPACITY)
-    expect(allowed).toBeLessThanOrEqual(BUDGET_CAPACITY + 2)
+    // One request left, and the refill clock set a moment ahead, so nothing
+    // is refilled while the test runs: exactly one of the 40 may pass.
+    await db.pool.query(`UPDATE agents SET tokens = 1, tokens_at = clock_timestamp() + interval '5 seconds' WHERE id = $1`, [agent])
+    const results = await Promise.all(Array.from({ length: 40 }, () => takeRequest(db.pool, 'alice', agent)))
+    expect(results.filter(Boolean).length).toBe(1)
   })
 
   it('refuses an agent of another profile, as if it did not exist', async () => {

@@ -215,9 +215,18 @@ export function isUuid(text: unknown): text is string {
   return typeof text === 'string' && UUID.test(text)
 }
 
-/** Locks one call of the profile for the rest of the transaction. Null if there is none. */
+/**
+ * Locks one call of the profile for the rest of the transaction, and returns
+ * it. Null if there is none.
+ *
+ * Two statements. The first only takes the lock, and may wait for it. The
+ * second reads the call after the wait, so its clock-based columns (is the
+ * result still kept? has the call expired?) are of now, not of before the wait.
+ */
 async function lockCall(client: Client, profile: string, id: string): Promise<Call | null> {
-  const result = await client.query<CallRow>(`SELECT ${CALL_COLUMNS} FROM calls WHERE id = $1 AND profile = $2 FOR UPDATE`, [id, profile])
+  const locked = await client.query('SELECT 1 FROM calls WHERE id = $1 AND profile = $2 FOR UPDATE', [id, profile])
+  if (locked.rowCount !== 1) return null
+  const result = await client.query<CallRow>(`SELECT ${CALL_COLUMNS} FROM calls WHERE id = $1 AND profile = $2`, [id, profile])
   const row = result.rows[0]
   return row === undefined ? null : toCall(row)
 }
@@ -333,13 +342,13 @@ export async function createCall(deps: Deps, input: NewCall): Promise<CreateCall
     })
 
     if (action !== 'deny') {
-      // A `running` call counts whatever its expires_at: it is not going to
-      // expire, it is going to finish. The others count until expires_at,
-      // even if no sweep has moved them to `expired` yet.
+      // Open calls that have not passed expires_at, even if no sweep has
+      // moved the others to `expired` yet. The same rule for all four open
+      // states: a `running` call is past expires_at for two minutes at most.
       const usage = await client.query<{ calls: number; bytes: string }>(
         `SELECT count(*)::int AS calls, COALESCE(sum(args_bytes), 0)::bigint AS bytes FROM calls
           WHERE profile = $1 AND agent_id = $2
-            AND (status = 'running' OR (status IN ('pending', 'approved', 'needs_confirmation') AND expires_at > clock_timestamp()))`,
+            AND status IN ${OPEN_SQL} AND expires_at > clock_timestamp()`,
         [input.profile, input.agentId],
       )
       const { calls, bytes } = usage.rows[0] as { calls: number; bytes: string }
@@ -607,7 +616,9 @@ export async function confirmCall(
     // The type allows only ALLOW_ONCE; this guards callers that cast.
     if (choice !== 'ALLOW_ONCE' || !isUuid(confirmationId)) return { ok: false, reason: 'confirmation_mismatch', call: current }
     const updated = await client.query<CallRow>(
-      `UPDATE calls SET status = 'approved', confirmation_id = NULL
+      // decided_at moves to now: it is the time of the owner's latest
+      // decision, and "approved, not sent" is measured from it.
+      `UPDATE calls SET status = 'approved', confirmation_id = NULL, decided_at = clock_timestamp()
         WHERE id = $1 AND profile = $2 AND status = 'needs_confirmation'
           AND confirmation_id = $3 AND expires_at > clock_timestamp()
         RETURNING ${CALL_COLUMNS}`,
@@ -647,7 +658,7 @@ export type RecheckCode =
   | 'arguments'
   /** The binding hash from current data is not the call's, or not the one the owner approved. */
   | 'binding'
-  /** The stored form of a confirmed call does not open. */
+  /** The stored form of a confirmed call is missing or does not open. */
   | 'confirmation'
 
 /** What a runner needs to send a claimed call, once. */
@@ -822,6 +833,10 @@ async function recheck(
   // An `approved` call with a stored form is one the owner confirmed: only
   // confirmCall moves `needs_confirmation` back to `approved`.
   let confirmation: ClaimedRun['confirmation'] = null
+  // `rounds` counts the forms independently of the stored form. A call that
+  // has had a form and lost it must not go out as if it were a first request.
+  if (call.rounds > 0 && call.sealed.confirmation === null) return { ok: false, code: 'confirmation' }
+  if (call.rounds === 0 && call.sealed.confirmation !== null) return { ok: false, code: 'confirmation' }
   if (call.sealed.confirmation !== null) {
     try {
       const form = openCallConfirmation(deps.config.historyKey, call)
