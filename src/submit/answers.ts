@@ -142,7 +142,7 @@ export function failedAfterCall(id: string): ToolResult {
 export function receipt(call: Call, exposedName: string): ToolResult {
   if (call.status === 'pending') {
     return textResult(
-      `The owner has not decided on this call yet. It has NOT run: nothing was sent. It is stored and waits for the owner's approval. ` +
+      `As of now, the owner has not decided on this call. It has NOT run: nothing was sent. It is stored and waits for the owner's approval. ` +
         `Call id: ${call.id}. ` +
         `Do not call ${exposedName} again for this request: that would create a second request. ` +
         `${checkCallLine(call.id)} If you have other work, do it first and call ${CHECK_CALL} later.`,

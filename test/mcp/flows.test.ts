@@ -162,6 +162,8 @@ describe('ask: the request holds while the owner decides', () => {
     expect(answer.body?.result?.isError).not.toBe(true)
     const text = resultText(answer)
     expect(text).toContain('It has NOT run')
+    // The state at the moment of the answer, not a promise about later.
+    expect(text).toMatch(/^As of now, the owner has not decided/)
     expect(text).toContain(`Do not call ${w.tool} again`)
     expect(text).toContain('check_call')
     const id = receiptId(answer)
