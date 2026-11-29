@@ -151,7 +151,9 @@ A tool server's tool that is not in the catalogue does not exist for agents. The
 
 ### Transitions
 
-Each is one `UPDATE ... WHERE id = $1 AND profile = $2 AND status = <from> AND <guard>`. If it changes no row, the transition did not happen and the caller treats that as a refusal.
+Each is a transaction of two statements: `SELECT ... FOR UPDATE` on the call's row, then `UPDATE ... WHERE id = $1 AND profile = $2 AND status = <from> AND <guard>`. If the update changes no row, the transition did not happen and the caller treats that as a refusal. The lock comes first because an `UPDATE` that had to wait for a row lock does not read the clock again: its guard would use the time from before the wait, and an approval that waited past the expiry would pass. After the explicit lock, the `UPDATE` starts after the wait.
+
+Every transaction also sets two limits of the database itself (`src/db.ts`): a session that sits idle in a transaction for 15 s is ended, and a statement that waits 15 s for a lock fails. So a server that is frozen or killed in the middle of a transaction cannot hold a call's row or a profile's row for long.
 
 | From | To | Who | Guard and effect |
 |---|---|---|---|
@@ -159,14 +161,14 @@ Each is one `UPDATE ... WHERE id = $1 AND profile = $2 AND status = <from> AND <
 | (new) | `approved` | submit, rule is allow | The same limits and expiry. `decided_by = rule`. Submit then calls `run`. |
 | (new) | `denied` | submit, rule is deny | `decided_by = rule`. No arguments are stored. |
 | `pending` | `approved` | decide | Not expired, and `binding_hash` equals the hash from the screen. Sets `approved_hash`. Decide then calls `run`. |
-| `pending` | `denied` | decide | Stores the reason. |
+| `pending` | `denied` | decide | Not expired. Stores the reason (at most 500 characters). |
 | `needs_confirmation` | `denied` | decide | `confirmation_id` equals the one from the screen. Google is not called. |
 | `approved` | `running` | execute (the claim) | Not expired, and every recheck below, in the same transaction. Sets a fresh `run_token`, `lease_until` 120 s ahead, and clears `dispatched_at`. |
-| `approved` | `failed` | execute | A recheck failed. `error = recheck:<which>`. |
+| `approved` | `failed` | execute | A recheck failed. `error = recheck:<which>`. (An `approved` call past its time goes to `expired` instead.) |
 | `running` | `running` | execute (the dispatch mark) | `run_token` matches and the lease has not passed. Sets `dispatched_at`. Done immediately before each request to the tool server; if it changes no row, nothing is sent. |
 | `running` | `succeeded`, `failed`, `unknown` | execute | `run_token` matches and the lease has not passed. Stores the sealed result or the error. |
-| `running` | `needs_confirmation` | execute | `run_token` matches, the lease has not passed, and `rounds < 3`. Stores the sealed form and `requestState` and a fresh random `confirmation_id`; `rounds + 1`. At 3 rounds it goes to `unknown`. |
-| `needs_confirmation` | `approved` | decide | Not expired, `confirmation_id` equals the one from the screen, and the answer is `ALLOW_ONCE`. Clears `confirmation_id`, so one answer is used once. Decide then calls `run`, which retries with the stored `requestState`. |
+| `running` | `needs_confirmation` | execute | `run_token` matches, the lease has not passed, Stores the sealed form and `requestState` and a fresh random `confirmation_id`; `rounds + 1`. The third form ends the call as `unknown` (`too_many_confirmations`): the owner answers at most two. |
+| `needs_confirmation` | `approved` | decide | Not expired, `confirmation_id` equals the one from the screen, and the answer is `ALLOW_ONCE`. Clears `confirmation_id`, so one answer is used once, and sets `decided_at` again. Decide then calls `run`, which retries with the stored `requestState`. |
 | `pending`, `approved`, `needs_confirmation` | `expired` | anyone (sweep) | `expires_at` has passed. |
 | `running` | `failed` | anyone (sweep) | The lease has passed and `dispatched_at` is null: nothing was sent. `error = runner_stopped`. |
 | `running` | `unknown` | anyone (sweep) | The lease has passed and `dispatched_at` is set. |
@@ -177,8 +179,6 @@ Each is one `UPDATE ... WHERE id = $1 AND profile = $2 AND status = <from> AND <
 
 ### The rechecks at the claim
 
-Before the claim, `execute` fetches the tool server's tool list (Google answers it without a token) and updates the cached hashes; a changed definition is recorded in `tool_changes`. So the check of the tool definition is against what the tool server said a moment ago. tool-permit cannot make Google run that exact revision; the guarantee is about the last definition it saw.
-
 The claim is one transaction. It first locks the profile row `FOR SHARE` and the call row `FOR UPDATE`. Every change to an agent, a grant, a rule or a connection updates the profile row (`policy_version`), so such a change either finishes before the claim reads, or waits until the claim has committed. The claim then checks, against current data:
 
 1. `status = approved` and it has not expired.
@@ -188,21 +188,30 @@ The claim is one transaction. It first locks the profile row `FOR SHARE` and the
 5. The connection exists, is `connected`, and its `url` and `account_sub` equal the snapshots on the call.
 6. The tool is in the catalogue, and the connection's hash for it equals `tool_hash`.
 7. The arguments open with the history key, pass the catalogue schema again, and hash to `args_hash`. The binding hash computed from current data equals `binding_hash`, and for an owner's approval also `approved_hash`.
+8. A call that has had a confirmation form still has it stored.
 
 Any failure moves the call to `failed` and nothing is sent. The claim returns the connection's `generation`; the token used for the request must be of that generation.
+
+A cached tool hash counts only if it is the hash of the cached definition stored next to it. The arguments that are stored and hashed are the canonical JSON of the value that passed the catalogue schema, not the agent's raw text.
+
+**After the claim and before the request**, `execute` fetches the tool server's tool list (Google answers it without a token), records a changed definition in `tool_changes`, and compares the tool's hash with the call's once more. If the list cannot be fetched or the hash differs, the call ends as `failed` and nothing is sent. So the definition is checked against what the tool server said a moment before the request. tool-permit cannot make Google run that exact revision; the guarantee is about the last definition it saw.
 
 A change that commits after the claim does not stop a request that is already on its way: the claim is the cut-off.
 
 ### What counts as failed, and what as unknown
 
-After the claim and the dispatch mark, `execute` sends one `tools/call` request. The SDK's own retries and reconnects are off. The only second request is after an HTTP `401`, which means Google did not accept the first; it gets its own dispatch mark. The whole run has a deadline of 90 s, inside the lease.
+After the claim and the dispatch mark, `execute` sends one `tools/call` request, through `client.request` (the SDK's `callTool` helper can list the tools and send a call again by itself). The SDK's retries, reconnects and scope step-up are off. The only second request is after an HTTP `401`, which means Google did not accept the first; it gets its own dispatch mark. The SDK refreshes a token only after such a `401`, so each expiry of the hourly access token costs one refused request.
+
+The whole run has a deadline of 90 s, inside the lease. The dispatch mark is the last thing before a request, and right after it the run checks its own clock: a process that was frozen past the deadline sends nothing, even though its mark is set. A freeze in the instant between that check and the request cannot be ruled out, so `unknown` means "it may have been sent, or may still be".
+
+The outcome is decided per request that carried the call (`src/execute/fetch.ts` records how far each got):
 
 - **`succeeded`:** a result with `resultType: complete` and no `isError`.
 - **`needs_confirmation`:** `resultType: input_required` with exactly the form we understand (see below).
 - **`failed`**, only for these, where nothing can have been sent:
-  - an error before the request was written: no usable token (the refresh failed, so the connection becomes `needs_reauth`), DNS, connection refused, TLS;
+  - nothing was sent: a check before the request failed, the dispatch mark was refused, there is no usable token (the refresh failed, so the connection becomes `needs_reauth`), or the connection was never made (DNS, connection refused, TLS, by a fixed list of error codes);
   - HTTP `401` twice, or `403`;
-  - a JSON-RPC error that refuses the request itself: invalid params (`-32602`), unknown method or tool (`-32601`), a missing capability or a header or version mismatch (`-32020` to `-32022`);
+  - a JSON-RPC error that refuses the request itself, read from the body that the server sent (an error that the SDK made itself does not count): invalid params (`-32602`), unknown method or tool (`-32601`), a missing capability or a header or version mismatch (`-32020` to `-32022`);
   - an error result that carries Google's reason `UserDeniedAction` or `AdminPolicyBlock`.
 - **`unknown`:** everything else. Any other error result (the tool may have sent the mail and then failed), any other `input_required`, any other HTTP status, a timeout (30 s), a connection that broke after the request was written, a response we cannot parse, an exception we did not expect. If the tool server gave an error text, it is kept and shown to the owner and the agent.
 
@@ -329,11 +338,11 @@ Better Auth with `@better-auth/passkey` and nothing else.
 ## Connecting Google
 
 1. The owner creates a connection (`gmail`), then `POST /api/connections/:id/connect`.
-2. `execute` builds an `OAuthClientProvider` for the SDK: the client id and secret come from the config; tokens are read from and saved to `secrets`; the PKCE verifier, the state and the discovery state go to `oauth_flows`. When the SDK hands over the authorization URL, we set `scope` to exactly the catalogue's scopes and add `access_type=offline` and `prompt=consent`.
+2. `execute` builds an `OAuthClientProvider` for the SDK: the client id and secret come from the config; tokens are read from and saved to `secrets`; the PKCE verifier, the state and the discovery state go to `oauth_flows`. When the SDK hands over the authorization URL, we set `scope` to exactly the catalogue's scopes and add `access_type=offline` and `prompt=consent`. The authorization server is fixed in `src/execute/google.ts` (Google's, or the fake in tests); it is not taken from the tool server's metadata, so a tool server cannot send a sign-in elsewhere. No `resource` parameter is sent: Google documents no support for it.
 3. Google sends the browser to `/oauth/callback`; the page posts the query to `/api/oauth/finish`. `execute` deletes the flow row whose `state_hash`, profile and session match and which has not expired, and continues only if that deleted exactly one row. Then the SDK finishes (it checks `iss` and exchanges the code).
 4. **The new tokens are staged, not stored.** During the finish, the provider's `saveTokens` keeps them in memory. `execute` verifies the `id_token` with `jose` against Google's keys (issuer, audience, expiry) and reads `sub` and `email`.
-5. One transaction then publishes the sign-in: the connection's `account_sub` must be empty or equal to this `sub` (it stays pinned through `needs_reauth`, until the connection is deleted); it sets `account_sub`, `account`, `status = connected`, `generation + 1`, bumps `policy_version`, and writes the sealed tokens under the new generation. If the account differs, nothing is stored and the old tokens stay as they were.
-6. `execute` fetches the tool list and stores the hash of each definition.
+5. A sign-in that returns no refresh token is refused. One transaction then publishes the sign-in: the connection's `account_sub` must be empty or equal to this `sub` (it stays pinned through `needs_reauth`, until the connection is deleted); it sets `account_sub`, `account`, `status = connected`, `generation + 1`, bumps `policy_version`, and writes the sealed tokens under the new generation. If the account differs, nothing is stored and the old tokens stay as they were.
+6. `execute` fetches the tool list and stores the hash of each definition. A connection's first list is not recorded in `tool_changes`; later differences are.
 
 **Refresh.** The SDK refreshes the access token. `saveTokens` writes only if the row still has the generation the tokens were read with, so a refresh that finishes after a new sign-in cannot overwrite it. It keeps the old refresh token when the answer has none. A refresh that Google refuses sets `needs_reauth`, also only for the same generation.
 
