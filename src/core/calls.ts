@@ -1009,15 +1009,61 @@ async function expireCall(client: Client, profile: string, id: string): Promise<
   return result.rowCount === 1
 }
 
+/** What a run is about to send with, for the dispatch mark to check against current data. */
+export interface DispatchExpectation {
+  connectionId: string
+  /** The generation the claim read: the run's token belongs to it. */
+  generation: number
+  /** The tool hash the run checked (the call's `tool_hash`). */
+  toolHash: Buffer
+}
+
 /**
  * The dispatch mark: done immediately before each request to the tool
  * server. True if the run still holds the call (`run_token` matches and the
  * lease has not passed); then `dispatched_at` is set. If false, send nothing.
+ *
+ * With `expected`, the mark is also the cut-off for the connection: in the
+ * same transaction, the connection must still exist in the profile, be
+ * `connected`, have that generation, and cache that hash for the call's tool.
+ * A sign-in (new generation), a delete (no row) or a changed tool definition
+ * that committed before the mark is seen by it, and nothing is marked.
  */
-export async function markDispatched(deps: Deps, profile: string, id: string, runToken: string): Promise<boolean> {
+export async function markDispatched(
+  deps: Deps,
+  profile: string,
+  id: string,
+  runToken: string,
+  expected?: DispatchExpectation,
+): Promise<boolean> {
   if (!isUuid(id) || !isUuid(runToken)) return false
+  if (expected !== undefined && !isUuid(expected.connectionId)) return false
   return tx(deps.pool, async (client) => {
-    if ((await lockCall(client, profile, id)) === null) return false
+    if (expected !== undefined) {
+      // The profile's row first, shared, as the claim takes it. Every change
+      // to a connection (a sign-in, needs_reauth, a delete, a stored tool
+      // list) takes this row exclusively first (src/core/policy.ts), so it
+      // has either committed before the reads below or waits until this
+      // transaction ends. The same order as the claim (profile, then call),
+      // so the two cannot deadlock; and never call-then-connection, which
+      // would deadlock with a delete (it locks the profile, the connection,
+      // and then the call rows whose connection_id it sets to null).
+      const profileRow = await client.query('SELECT 1 FROM profiles WHERE name = $1 FOR SHARE', [profile])
+      if (profileRow.rowCount !== 1) return false
+    }
+    const call = await lockCall(client, profile, id)
+    if (call === null) return false
+    if (expected !== undefined) {
+      if (call.connectionId !== expected.connectionId) return false
+      const connection = await client.query<{ status: string; generation: number; tools: unknown }>(
+        'SELECT status, generation, tools FROM connections WHERE id = $1 AND profile = $2 FOR SHARE',
+        [expected.connectionId, profile],
+      )
+      const row = connection.rows[0]
+      if (row === undefined || row.status !== 'connected' || row.generation !== expected.generation) return false
+      const cached = cachedToolHash(row.tools, call.tool)
+      if (cached === null || !cached.equals(expected.toolHash)) return false
+    }
     const result = await client.query(
       `UPDATE calls SET dispatched_at = clock_timestamp()
         WHERE id = $1 AND profile = $2 AND status = 'running' AND run_token = $3 AND lease_until > clock_timestamp()`,

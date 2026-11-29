@@ -777,6 +777,87 @@ describe('the lease and the sweep', () => {
   })
 })
 
+describe('the dispatch mark checks what the run sends with', () => {
+  const sendHash = toolDefinitionHash(SEND_MESSAGE_DEFINITION)
+  const expectation = (world: World, overrides: { generation?: number; toolHash?: Buffer; connectionId?: string } = {}) => ({
+    connectionId: world.connection.id,
+    generation: 1,
+    toolHash: sendHash,
+    ...overrides,
+  })
+  const dispatchedAt = async (id: string) => (await row(id)).dispatched_at
+
+  it('marks when the connection is as the run expects', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    expect(await markDispatched(world.deps, 'alice', call.id, runToken, expectation(world))).toBe(true)
+    expect(await dispatchedAt(call.id)).not.toBeNull()
+  })
+
+  it('refuses when the connection no longer exists, or is another one', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    const other = await makeConnection(db.pool, world.deps, 'alice', `gmail-other-${randomUUID().slice(0, 6)}`)
+    expect(await markDispatched(world.deps, 'alice', call.id, runToken, expectation(world, { connectionId: other.id }))).toBe(false)
+    await policyChange(db.pool, 'alice', 'DELETE FROM connections WHERE id = $1', [world.connection.id])
+    expect(await markDispatched(world.deps, 'alice', call.id, runToken, expectation(world))).toBe(false)
+    expect(await dispatchedAt(call.id)).toBeNull()
+  })
+
+  it('refuses when the connection is not connected', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    await policyChange(db.pool, 'alice', `UPDATE connections SET status = 'needs_reauth' WHERE id = $1`, [world.connection.id])
+    expect(await markDispatched(world.deps, 'alice', call.id, runToken, expectation(world))).toBe(false)
+    expect(await dispatchedAt(call.id)).toBeNull()
+  })
+
+  it('refuses when the generation moved (a new sign-in)', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    await policyChange(db.pool, 'alice', 'UPDATE connections SET generation = generation + 1 WHERE id = $1', [world.connection.id])
+    expect(await markDispatched(world.deps, 'alice', call.id, runToken, expectation(world))).toBe(false)
+    expect(await dispatchedAt(call.id)).toBeNull()
+  })
+
+  it('refuses when the cached hash of the tool is another one', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    const changed = { ...SEND_MESSAGE_DEFINITION, description: 'Sends a message, now differently.' }
+    const tools = [{ name: 'send_message', hash: toolDefinitionHash(changed).toString('hex'), definition: changed }]
+    await policyChange(db.pool, 'alice', 'UPDATE connections SET tools = $2::jsonb WHERE id = $1', [world.connection.id, JSON.stringify(tools)])
+    expect(await markDispatched(world.deps, 'alice', call.id, runToken, expectation(world))).toBe(false)
+    expect(await dispatchedAt(call.id)).toBeNull()
+    // The refusal is the hash's alone: with the cached hash expected, it marks.
+    expect(await markDispatched(world.deps, 'alice', call.id, runToken, expectation(world, { toolHash: toolDefinitionHash(changed) }))).toBe(true)
+  })
+
+  it('a sign-in that holds the profile\'s row when the mark starts is seen by the mark once it commits', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    const changer = await separateClient(db)
+    try {
+      await changer.query('BEGIN')
+      await changer.query(`UPDATE profiles SET policy_version = policy_version + 1 WHERE name = 'alice'`)
+      await changer.query('UPDATE connections SET generation = generation + 1 WHERE id = $1', [world.connection.id])
+      const mark = markDispatched(world.deps, 'alice', call.id, runToken, expectation(world))
+      await waitForLockWaiters(db.pool, 1)
+      await changer.query('COMMIT')
+      expect(await mark).toBe(false)
+      expect(await dispatchedAt(call.id)).toBeNull()
+    } finally {
+      await changer.end()
+    }
+  })
+
+  it('without an expectation the mark checks only the call, as before', async () => {
+    const world = await makeWorld(db)
+    const { call, runToken } = await claimed(world)
+    await policyChange(db.pool, 'alice', 'UPDATE connections SET generation = generation + 1 WHERE id = $1', [world.connection.id])
+    expect(await markDispatched(world.deps, 'alice', call.id, runToken)).toBe(true)
+  })
+})
+
 describe('outcomes', () => {
   it('succeeded keeps the sealed result for 24 hours, and not after', async () => {
     const world = await makeWorld(db)
