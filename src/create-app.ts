@@ -11,6 +11,8 @@ import type { Pool } from './db.ts'
 import { type Auth, createAuth } from './decide/auth.ts'
 import { createDecideRoutes } from './decide/routes.ts'
 import { createExecutor } from './execute/index.ts'
+import { securityHeaders } from './headers.ts'
+import { DEFAULT_PUBLIC_DIR, loadStaticFiles, serveStatic } from './static.ts'
 import { createSubmitRoutes } from './submit/routes.ts'
 
 export interface AppOptions {
@@ -24,6 +26,8 @@ export interface AppOptions {
   auth?: Auth
   /** Sends push messages. Tests pass one with a fake sender. */
   notifier?: Notifier
+  /** The built web app. Defaults to public/ next to src/; tests pass their own. */
+  publicDir?: string
 }
 
 export function createApp(options: AppOptions): Hono {
@@ -34,6 +38,10 @@ export function createApp(options: AppOptions): Hono {
   const auth = options.auth ?? createAuth(deps)
 
   const app = new Hono()
+
+  // First, so that it sets the security headers on every answer, including
+  // the refusals below, 404s and errors.
+  app.use(securityHeaders({ appOrigin: config.shared.appOrigin, mcpOrigin: config.shared.mcpOrigin }))
 
   // An error that nothing handled. The answer says nothing about the cause.
   app.onError((error, c) => {
@@ -54,6 +62,14 @@ export function createApp(options: AppOptions): Hono {
     if (host === mcpHost && forAgents) return next()
     if (host === appHost && !forAgents) return next()
     return c.json({ error: 'not found' }, 404)
+  })
+
+  // The web app, on the app host name only (the check above already keeps
+  // the agents' host name to /mcp/*; the second check says so here too).
+  const staticFiles = serveStatic(loadStaticFiles(options.publicDir ?? DEFAULT_PUBLIC_DIR, log))
+  app.use(async (c, next) => {
+    if (appHost !== mcpHost && c.req.header('host') !== appHost) return next()
+    return staticFiles(c, next)
   })
 
   // submit gets only `run`: agent-facing code cannot reach the connection methods.
