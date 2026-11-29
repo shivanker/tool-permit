@@ -6,11 +6,12 @@ Agreed on 2026-11-29, after a two-round review by three models (Claude Fable, GP
 
 The owner runs coding agents (Claude Code, Codex, others) on an isolated machine with no permission prompts. He wants those agents to use his personal accounts (Gmail, Calendar, later WhatsApp and similar), including sending. Every such action must be reviewable by him, on his phone, before it runs. The agents must never hold the credentials.
 
-tool-permit v2 is "an open-source Arcade for one person": a hosted gateway that holds the credentials, exposes tools to agents over MCP, and holds chosen calls until the owner approves. Its reason to exist next to similar projects: it needs no always-on machine, it shows exactly what will leave a personal account, and it can still run an approved call after the agent has disconnected.
+tool-permit v2 is "an open-source Arcade for one person or one household": a hosted gateway that holds the credentials, exposes tools to agents over MCP, and holds chosen calls until the owner approves. In this document "the owner" is the person a profile belongs to. Its reason to exist next to similar projects: it needs no always-on machine, it shows exactly what will leave a personal account, and it can still run an approved call after the agent has disconnected.
 
 ## Decisions
 
-- Single owner, many agents. No organisations, projects, single sign-on or per-end-user sign-in.
+- A deployment serves a few people who trust each other, such as a household. Each person has a profile with their own agents, connections, rules, approvals and history. No organisations, roles, single sign-on or admin screens.
+- People who do not fully trust each other use separate deployments. A deployment is free on Vercel and Neon, and it is the only real boundary: whoever runs a deployment can read every token in it.
 - The owner's deployment runs on Vercel (Hobby) with Neon Postgres. Others self-host with Docker or follow the same Vercel steps.
 - TypeScript on Node. The web framework is Hono.
 - Security-sensitive code comes from maintained upstream libraries. We write no protocol, OAuth, session or cryptographic-primitive code. Our own code is small glue.
@@ -33,13 +34,16 @@ The first release does one job: an agent asks to send an email from the owner's 
 
 One TypeScript server, one static web app, one Postgres database.
 
-- `/mcp`: the MCP endpoint for agents. Tools only; every other method is refused. Built on the official MCP TypeScript SDK v2 with its Hono adapter. Served on its own host name, so browser cookies never travel with agent traffic.
+- `/mcp/<profile>`: the MCP endpoint for one profile's agents. An agent key belongs to one profile; a request whose key and address disagree is refused. Tools only; every other method is refused. Built on the official MCP TypeScript SDK v2 with its Hono adapter. Served on its own host name, so browser cookies never travel with agent traffic.
 - `/api/*`: JSON API for the web app. `/api/auth/*`: owner login. `/oauth/callback`: return from a provider's sign-in.
 - Web app: the existing Vite React app as static files, with a strict content security policy.
 - The server is three modules with a hard boundary: submit (agents), decide (owner), execute. Only execute reads the vault key.
 
 **Tables**
 
+Every table below except `profiles` carries a profile column, and every query filters by it.
+
+- `profiles`: a short name and a display name. The list comes from a setting at deploy time.
 - `agents`: name, hash of the agent key, disabled flag.
 - `connections`: name, URL, kind of auth, status, cached tool list with a hash per tool definition.
 - `secrets`: per connection, the encrypted refresh token, access token or client secret (AES-256-GCM from Node's `crypto`; key from an environment variable or file; the connection id bound in as associated data).
@@ -62,7 +66,7 @@ One TypeScript server, one static web app, one Postgres database.
 6. Otherwise return a receipt: the call was submitted, has not run, and must not be retried, with an id for the built-in `check_call` tool. `check_call` answers only the agent that made the call.
 7. MCP Tasks replaces the receipt later, once a maintained server-side implementation passes the same tests.
 
-**Approving.** Push, open the web app, passkey session. The card shows the agent, the sending account, To, Cc, Bcc, subject, body, and the age of the request. Look-alike and invisible characters are marked, as in `rust-v1`.
+**Approving.** The push goes to the devices of the profile the call belongs to, and each person sees only their own queue and history. Open the web app, passkey session. The card shows the agent, the sending account, To, Cc, Bcc, subject, body, and the age of the request. Look-alike and invisible characters are marked, as in `rust-v1`.
 
 **Google's own confirmation.** Our approval comes first, because a call to Google may run at once. If Google then answers with its confirmation form, the form (which carries Google's own readable preview) is shown on the same screen and the owner answers it. The gateway never selects Google's "always allow" choices, and never answers the form by itself.
 
@@ -70,7 +74,7 @@ One TypeScript server, one static web app, one Postgres database.
 
 **Running a call.** One transaction claims the row and rechecks: not expired, not cancelled, agent still enabled and granted, rule unchanged, same account and endpoint, same tool-definition hash, same arguments hash. A running row holds a short lease; a crash or an ambiguous answer turns it into `unknown`. Unknown calls are never retried automatically: the owner is told to check Sent, and the agent is told not to retry.
 
-**Connecting Google.** The owner creates his own OAuth client in Google Cloud (marked for use by an AI agent, published as "In production" so sign-ins do not lapse after 7 days, with offline access) and enters its id and secret. The SDK's OAuth client drives the flow; we supply storage and the callback.
+**Connecting Google.** Whoever runs the deployment creates one OAuth client in Google Cloud (marked for use by an AI agent, published as "In production" so sign-ins do not lapse after 7 days, with offline access) and sets its id and secret for the deployment. Each person then signs in to their own Google account through it. The SDK's OAuth client drives the flow; we supply storage and the callback.
 
 ## Security model
 
@@ -88,8 +92,9 @@ One TypeScript server, one static web app, one Postgres database.
 - Google's servers, with the Google token only. A token is bound to its connection's origin and never sent elsewhere, including across redirects.
 - The owner's phone and passkey. The owner login is the most valuable target: whoever passes it can create agent keys and approve calls.
 - The npm dependencies: pinned, install scripts reviewed, advisories tracked.
+- The other people in the same deployment, and whoever runs it. The app keeps profiles apart: it gives nobody a way to act as another profile or to see its tokens. That is separation, not a guarantee. All profiles share one vault key, and a bug could show one person's data to another.
 
-**Owner login.** Better Auth 1.7.16 or later, passkeys only. Everything else is off: no passwords, no email links, no social sign-in, no open sign-up. Fixed origin, user verification required, a backup passkey, enrolment closed after the first setup. Tests check origin and user-verification enforcement on every upgrade.
+**Owner login.** Better Auth 1.7.16 or later, passkeys only. Everything else is off: no passwords, no email links, no social sign-in, no open sign-up. Each profile is enrolled through a one-time setup link, and enrolment for a profile closes once it has its passkeys. Fixed origin, user verification required, a backup passkey. Tests check origin and user-verification enforcement on every upgrade.
 
 **Known gaps**
 
@@ -120,12 +125,12 @@ Every read of personal data asks by default. The owner can set an allow rule for
 
 ## Milestones
 
-- **M0, proof.** On Vercel Hobby and Neon, one send from a throwaway Gmail account through real Claude Code and real Codex. Exercise approve, deny, agent disconnect, late approval, Google's confirmation form, and collecting the result with `check_call`. Measure cold start and polling cost.
-- **M1, safe Gmail sending.** The encrypted vault and token refresh, send by value only, the locked-down passkey login, readable mail cards, push, the claim and recovery logic, expiry, limits, strict parsing, Docker Compose, the Vercel and Google setup guides, and a test for each guarantee carried over from `docs/trust.md`. After M1 the owner connects his real account for sending.
+- **M0, proof.** On Vercel Hobby and Neon, with one profile, one send from a throwaway Gmail account through real Claude Code and real Codex. Exercise approve, deny, agent disconnect, late approval, Google's confirmation form, and collecting the result with `check_call`. Measure cold start and polling cost.
+- **M1, safe Gmail sending.** The encrypted vault and token refresh, send by value only, the locked-down passkey login, readable mail cards, push, the claim and recovery logic, expiry, limits, strict parsing, Docker Compose, the Vercel and Google setup guides, and a test for each guarantee carried over from `docs/trust.md`. Profiles are in the schema from the first migration; M1 adds the setup link for a second profile and tests that calls, pushes and history stay with their profile. After M1 the owners connect their real accounts for sending.
 - **M2, reads and Calendar.** Gmail reads and Calendar tools with purpose-built cards, history encryption and pruning, the new trust document.
 - **M3, expansion.** Any remote MCP server by URL (with a guard against private addresses), the custom-tool template, previews for replies, forwards and drafts, the optional deployment split, MCP Tasks.
 
-**Later:** tools from an OpenAPI file, a passkey confirmation on each approval, result redaction, a 1Password store, a WhatsApp bridge.
+**Later:** tools from an OpenAPI file, a passkey confirmation on each approval, vault keys that the server does not keep (each profile's tokens encrypted under a key derived from that person's passkey and supplied at approval time), result redaction, a 1Password store, a WhatsApp bridge.
 
 ## To verify in M0
 
@@ -137,7 +142,7 @@ Every read of personal data asks by default. The owner can set an allow rule for
 ## What only the owner can do
 
 - Create the Google Cloud project and OAuth client, and provide a throwaway Google account for M0.
-- Enrol his passkey and allow notifications on his phone.
+- Enrol his passkey and allow notifications on his phone. The second person does the same for their profile.
 - Confirm before anything holds his real credentials.
 - Change anything on the host that runs the `rust-v1` deployment. Agents never touch that host.
 
