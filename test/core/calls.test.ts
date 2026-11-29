@@ -166,6 +166,29 @@ describe('creating a call', () => {
     expect(count.rows[0].n).toBe(0)
   })
 
+  it('checks the arguments before it takes the agent\'s lock, so a refusal does not wait for it', async () => {
+    const world = await makeWorld(db)
+    const holder = await separateClient(db)
+    try {
+      await holder.query('BEGIN')
+      await holder.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [world.agentId])
+      const started = Date.now()
+      const result = await createCall(world.deps, {
+        profile: 'alice',
+        agentId: world.agentId,
+        connectionId: world.connection.id,
+        tool: 'send_message',
+        arguments: { ...SEND_ARGS, to: ['not an address'] },
+      })
+      expect(result).toMatchObject({ ok: false, reason: 'invalid_arguments' })
+      // Under the lock it would have waited for lock_timeout (15 s).
+      expect(Date.now() - started).toBeLessThan(2_000)
+    } finally {
+      await holder.query('ROLLBACK')
+      await holder.end()
+    }
+  })
+
   it('refuses a tool that is not in the catalogue or not in the connection\'s tool list', async () => {
     const world = await makeWorld(db)
     const base = { profile: 'alice', agentId: world.agentId, connectionId: world.connection.id, arguments: SEND_ARGS }

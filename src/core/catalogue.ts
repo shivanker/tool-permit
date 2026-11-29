@@ -10,11 +10,24 @@
 import * as z from 'zod'
 import type { SharedConfig } from '../config.ts'
 
-/** A plain address such as user@example.com: no display name, no angle brackets, no spaces. */
+/**
+ * A plain address such as user@example.com: one `@`, a non-empty local part,
+ * and a domain of at least two non-empty labels; no white space and none of
+ * the characters that start a display name, a group, a quoted part or a
+ * second address.
+ *
+ * The check must take time in proportion to the length, because it runs on
+ * the one thread that serves everyone: no two repetitions in the expression
+ * can match the same character (the local part has no `@`, a domain label no
+ * `.`), so a failed match never retries a split. And an address over 254
+ * characters is refused before the expression runs (`abort` stops the checks
+ * after it), so an address is never longer than that when it is matched.
+ */
+const ADDRESS = /^[^\s<>()[\],;:"\\@]+@[^\s<>()[\],;:"\\@.]+(?:\.[^\s<>()[\],;:"\\@.]+)+$/
 const address = z
   .string()
-  .max(254)
-  .regex(/^[^\s<>()[\],;:"\\@]+@[^\s<>()[\],;:"\\@]+\.[^\s<>()[\],;:"\\@]+$/, 'must be a plain address such as user@example.com')
+  .max(254, { abort: true })
+  .regex(ADDRESS, 'must be a plain address such as user@example.com')
 
 const MAX_RECIPIENTS = 100
 const MAX_SUBJECT_CHARS = 998

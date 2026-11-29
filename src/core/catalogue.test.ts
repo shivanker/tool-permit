@@ -57,6 +57,45 @@ describe('send_message', () => {
     expect(send.parse({ ...good, ...change }).ok).toBe(false)
   })
 
+  it.each(['a.b@example.com', 'a+tag@sub.example.co.uk', 'x@a-b.example', `${'a'.repeat(64)}@${'b'.repeat(185)}.com`])(
+    'accepts the plain address %s',
+    (to) => {
+      expect(send.parse({ ...good, to: [to] }).ok).toBe(true)
+    },
+  )
+
+  it.each([
+    ['no dot in the domain', 'a@example'],
+    ['an empty domain label', 'a@example..com'],
+    ['a domain that starts with a dot', 'a@.example.com'],
+    ['a domain that ends with a dot', 'a@example.com.'],
+    ['no local part', '@example.com'],
+    ['two @', 'a@b@example.com'],
+    ['two @ in a row', 'a@@example.com'],
+    ['a quoted local part', '"a b"@example.com'],
+    ['over 254 characters', `${'a'.repeat(64)}@${'b'.repeat(186)}.com`],
+  ])('refuses an address with %s', (_name, to) => {
+    expect(send.parse({ ...good, to: [to] }).ok).toBe(false)
+  })
+
+  // The check runs on the one thread that serves everyone, so its time must
+  // grow with the length, not faster. The cases are those that made the old
+  // expression try every split of the domain: with 100 of them, as many as a
+  // 256 KiB body holds, it took seconds.
+  it.each([
+    ['dots, then an @', (n: number) => `a@${'.'.repeat(n)}@`],
+    ['dots, then a space', (n: number) => `a@b${'.'.repeat(n)} `],
+    ['labels, then a space', (n: number) => `a@${'b.'.repeat(n / 2)} `],
+  ])('refuses long malformed addresses in a few milliseconds: %s', (_name, make) => {
+    const many = Array.from({ length: 100 }, () => make(2_600))
+    const one = make(250 * 1024)
+    for (const to of [many, [one], many.slice(0, 1).map((item) => item.slice(0, 254))]) {
+      const started = performance.now()
+      expect(send.parse({ ...good, to }).ok).toBe(false)
+      expect(performance.now() - started).toBeLessThan(50)
+    }
+  })
+
   it('refuses arguments that are not an object', () => {
     expect(send.parse(null).ok).toBe(false)
     expect(send.parse([good]).ok).toBe(false)

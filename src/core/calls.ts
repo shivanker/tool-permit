@@ -24,7 +24,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { type Client, type Queryable, tx } from '../db.ts'
-import { type ConnectionKind, catalogueKind, catalogueTool } from './catalogue.ts'
+import { type CatalogueTool, type ConnectionKind, catalogueKind, catalogueTool } from './catalogue.ts'
 import { bindingHash, cachedToolHash, canonicalJson, parseHexHash, sha256 } from './hash.ts'
 import { loadRuleAction } from './rules.ts'
 import { associatedData, open, seal } from './seal.ts'
@@ -268,8 +268,23 @@ export type CreateCallResult =
   /** No row was made. `detail` (for `invalid_arguments`) names fields, never values. */
   | { ok: false; reason: CreateRefusal; detail?: string }
 
+type CheckedArguments = { ok: true; text: string } | { ok: false; detail: string }
+
+/** The arguments checked against the tool's schema, as the canonical JSON that is stored and hashed. */
+function checkArguments(tool: CatalogueTool, args: unknown): CheckedArguments {
+  const parsed = tool.parse(args)
+  if (!parsed.ok) return { ok: false, detail: parsed.error }
+  try {
+    return { ok: true, text: canonicalJson(parsed.value) }
+  } catch {
+    // For example a string with a lone surrogate.
+    return { ok: false, detail: 'arguments: not representable as JSON' }
+  }
+}
+
 /**
- * Makes a call, in one transaction. Resolves the rule (ask → `pending`,
+ * Makes a call, in one transaction. The arguments are checked against the
+ * catalogue first, without locks. Then it resolves the rule (ask → `pending`,
  * allow → `approved` decided by rule, deny → `denied` decided by rule with no
  * arguments stored), checks the agent, grant, connection, tool and arguments,
  * and for ask and allow enforces the limits with the agent's row locked: at
@@ -285,6 +300,26 @@ export async function createCall(deps: Deps, input: NewCall): Promise<CreateCall
   if (!isUuid(input.connectionId)) return { ok: false, reason: 'no_such_connection' }
   if (input.id !== undefined && !isUuid(input.id)) throw new Error('createCall: id must be a lowercase uuid')
   const id = input.id ?? randomUUID()
+
+  // The arguments are checked before the transaction takes its locks, so the
+  // check's CPU time never holds the profile's and the agent's rows. It needs
+  // only the connection's kind, read here without a lock; the transaction
+  // reads the connection again and checks that the kind is the same. (If the
+  // connection is not found here, the transaction finds out why.)
+  const kindRow = await deps.pool.query<{ kind: string }>('SELECT kind FROM connections WHERE id = $1 AND profile = $2', [
+    input.connectionId,
+    input.profile,
+  ])
+  const checkedKind = kindRow.rows[0]?.kind
+  let checked: CheckedArguments | null = null
+  if (checkedKind !== undefined) {
+    const kind = catalogueKind(checkedKind, deps.config)
+    const tool = kind === null ? null : catalogueTool(kind, input.tool)
+    if (tool !== null) {
+      checked = checkArguments(tool, input.arguments)
+      if (!checked.ok) return { ok: false, reason: 'invalid_arguments', detail: checked.detail }
+    }
+  }
 
   return tx(deps.pool, async (client) => {
     // The profile's lock (shared): no change to agents, grants, rules or
@@ -331,15 +366,11 @@ export async function createCall(deps: Deps, input: NewCall): Promise<CreateCall
     const toolHash = cachedToolHash(connection.tools, input.tool)
     if (tool === null || toolHash === null) return { ok: false, reason: 'no_such_tool' }
 
-    const parsed = tool.parse(input.arguments)
-    if (!parsed.ok) return { ok: false, reason: 'invalid_arguments', detail: parsed.error }
-    let argsText: string
-    try {
-      argsText = canonicalJson(parsed.value)
-    } catch {
-      // For example a string with a lone surrogate.
-      return { ok: false, reason: 'invalid_arguments', detail: 'arguments: not representable as JSON' }
-    }
+    // Checked above for this kind. Only if the connection appeared or changed
+    // its kind in between are they checked here, under the locks.
+    const args = checked !== null && checkedKind === connection.kind ? checked : checkArguments(tool, input.arguments)
+    if (!args.ok) return { ok: false, reason: 'invalid_arguments', detail: args.detail }
+    const argsText = args.text
     const argsHash = sha256(argsText)
     const argsBytes = Buffer.byteLength(argsText, 'utf8')
 
