@@ -6,10 +6,12 @@
 // agent sees, holds the request while the owner decides, and answers by the
 // call's status (answers.ts).
 
+import { randomUUID } from 'node:crypto'
 import { type Call, createCall, getAgentCall } from '../core/calls.ts'
 import { exposedToolName, splitToolName } from '../core/catalogue.ts'
 import { errorName } from '../core/log.ts'
 import type { Deps, Runner, ToolResult } from '../core/types.ts'
+import { commitWasAttempted } from '../db.ts'
 import {
   CHECK_CALL,
   CHECK_CALL_BAD_ARGUMENTS,
@@ -19,6 +21,7 @@ import {
   NO_SUCH_TOOL,
   answerFor,
   failedAfterCall,
+  notCertainIfStored,
   refusal,
 } from './answers.ts'
 import type { Agent } from './auth.ts'
@@ -86,8 +89,11 @@ export async function callTool(context: CallContext, name: string, args: unknown
   if (name === CHECK_CALL) return checkCall(context, args)
 
   const { deps, runner, agent, deadline, signal } = context
+  // The id is made here, before the transaction, so that an answer can name
+  // the call even when it is not known whether its commit went through.
+  const id = randomUUID()
   let call: Call
-  // Until createCall has returned, it is certain that nothing ran.
+  // Until createCall has sent its COMMIT, it is certain that nothing was stored.
   try {
     const split = splitToolName(name)
     if (split === null) return NO_SUCH_TOOL
@@ -104,6 +110,7 @@ export async function callTool(context: CallContext, name: string, args: unknown
       connectionId,
       tool: split.toolName,
       arguments: args,
+      id,
     })
     if (!created.ok) {
       deps.log.info('call_refused', { agent: agent.name, profile: agent.profile, reason: created.reason })
@@ -111,8 +118,23 @@ export async function callTool(context: CallContext, name: string, args: unknown
     }
     call = created.call
   } catch (error) {
-    deps.log.error('call_create_error', { agent: agent.name, profile: agent.profile, error: errorName(error) })
-    return FAILED_BEFORE_CALL
+    if (!commitWasAttempted(error)) {
+      deps.log.error('call_create_error', { agent: agent.name, profile: agent.profile, error: errorName(error) })
+      return FAILED_BEFORE_CALL
+    }
+    // The COMMIT was sent and its answer lost: Postgres may have stored the
+    // call, and the owner may approve it. Try once to find out; getAgentCall
+    // waits for the commit to finish before it says "not found".
+    deps.log.error('call_commit_unknown', { agent: agent.name, profile: agent.profile, call: id, error: errorName(error) })
+    let found: Call | null
+    try {
+      found = await getAgentCall(deps, agent.profile, agent.id, id)
+    } catch (readError) {
+      deps.log.error('call_commit_unresolved', { agent: agent.name, profile: agent.profile, call: id, error: errorName(readError) })
+      return notCertainIfStored(id)
+    }
+    if (found === null) return FAILED_BEFORE_CALL
+    call = found
   }
 
   const exposedName = exposedToolName(call.connectionName, call.tool)

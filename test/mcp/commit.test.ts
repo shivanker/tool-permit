@@ -1,0 +1,148 @@
+// A lost answer to the COMMIT of a new call. Postgres can commit the insert
+// and lose the connection before the server hears back; then the call may
+// exist and the owner may approve it, so the agent must not be told that
+// nothing was stored. An error before the COMMIT was sent keeps the definite
+// "nothing was stored" answer.
+
+import { randomBytes } from 'node:crypto'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { createLogger } from '../../src/core/log.ts'
+import type { Deps } from '../../src/core/types.ts'
+import type { Pool } from '../../src/db.ts'
+import { testConfig } from '../helpers/config.ts'
+import { type TestDatabase, createTestDatabase } from '../helpers/db.ts'
+import { SEND_ARGS, grant, makeConnection, makeProfiles } from '../core/fixtures.ts'
+import { type KeyedAgent, callRequest, callRows, fakeRunner, makeKeyedAgent, post, resultText, submitApp } from './helpers.ts'
+
+let db: TestDatabase
+
+beforeAll(async () => {
+  db = await createTestDatabase()
+  await makeProfiles(db.pool)
+})
+
+afterAll(async () => {
+  await db.drop()
+})
+
+/**
+ * When a statement's text matches `at`:
+ * - `after_commit`: the statement is sent, then the answer is "lost" (an error);
+ * - `before_send`: the statement is never sent; an error instead.
+ * After that, every query fails if `brokenAfter` is set (the database went away).
+ */
+function lossyPool(at: (sql: string) => boolean, mode: 'after_commit' | 'before_send', brokenAfter: boolean): Pool {
+  const real = db.pool
+  let broken = false
+  // Only the first matching statement is lost.
+  let fired = false
+  const textOf = (sql: unknown) => (typeof sql === 'string' ? sql : String((sql as { text?: unknown }).text))
+  const guard = () => {
+    if (broken) throw new Error('connection terminated')
+  }
+  return {
+    query: (async (sql: unknown, params?: unknown) => {
+      guard()
+      return real.query(sql as string, params as unknown[])
+    }) as Pool['query'],
+    connect: async () => {
+      guard()
+      const client = await real.connect()
+      const query = client.query
+      const release = client.release
+      const original = query.bind(client)
+      // The client goes back to the shared pool: undo the wrapping then.
+      client.release = ((destroy?: boolean | Error) => {
+        client.query = query
+        client.release = release
+        return release.call(client, destroy)
+      }) as typeof client.release
+      client.query = (async (sql: unknown, params?: unknown) => {
+        guard()
+        if (!fired && at(textOf(sql))) {
+          fired = true
+          if (mode === 'after_commit') await original(sql as string, params as unknown[])
+          if (brokenAfter) broken = true
+          throw new Error('connection terminated unexpectedly')
+        }
+        return original(sql as string, params as unknown[])
+      }) as typeof client.query
+      return client
+    },
+  } as unknown as Pool
+}
+
+async function world(): Promise<{ agent: KeyedAgent; tool: string; deps: Deps }> {
+  const deps: Deps = { config: testConfig(db.url, { HOLD_SECONDS: '1' }).shared, pool: db.pool, log: createLogger(() => {}) }
+  const suffix = randomBytes(3).toString('hex')
+  const agent = await makeKeyedAgent(db.pool, 'alice', `agent-${suffix}`)
+  const connection = await makeConnection(db.pool, deps, 'alice', `gmail-${suffix}`)
+  await grant(db.pool, 'alice', agent.id, connection.id)
+  return { agent, tool: `gmail-${suffix}__send_message`, deps }
+}
+
+function appWith(deps: Deps, pool: Pool) {
+  const lossy: Deps = { ...deps, pool }
+  return submitApp(lossy, fakeRunner(lossy))
+}
+
+const isCommit = (sql: string) => sql === 'COMMIT'
+const isInsert = (sql: string) => sql.includes('INSERT INTO calls')
+
+describe('the answer to a new call\'s COMMIT is lost', () => {
+  it('the commit went through and the database stays away: the agent gets the id and "not certain", and check_call later finds the call', async () => {
+    const w = await world()
+    const answer = await post(appWith(w.deps, lossyPool(isCommit, 'after_commit', true)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    const text = resultText(answer)
+    expect(answer.body?.result?.isError).toBe(true)
+    expect(text).toContain('not certain whether the call was stored')
+    expect(text).toContain('Do not send it again')
+    expect(text).not.toContain('Nothing was stored')
+    const id = /Call id: ([0-9a-f-]{36})/.exec(text)?.[1]
+    // The call is stored, under the id the agent was given.
+    const rows = await callRows(db.pool, w.agent.id)
+    expect(rows.map((row) => row.id)).toEqual([id])
+
+    // With the database back, check_call gives the receipt for it.
+    const check = await post(appWith(w.deps, db.pool), 'alice', w.agent.key, callRequest('check_call', { id }))
+    expect(resultText(check)).toContain('It has NOT run')
+  })
+
+  it('the commit did not go through and the database stays away: the same answer, and check_call then says it may be sent again', async () => {
+    const w = await world()
+    const answer = await post(appWith(w.deps, lossyPool(isCommit, 'before_send', true)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    const text = resultText(answer)
+    expect(text).toContain('not certain whether the call was stored')
+    const id = /Call id: ([0-9a-f-]{36})/.exec(text)?.[1]
+    expect(id).toBeDefined()
+    expect(await callRows(db.pool, w.agent.id)).toEqual([])
+
+    const check = await post(appWith(w.deps, db.pool), 'alice', w.agent.key, callRequest('check_call', { id }))
+    expect(check.body?.result?.isError).toBe(true)
+    expect(resultText(check)).toContain('There is no such call')
+    expect(resultText(check)).toContain('you may send that call again')
+  })
+
+  it('the commit went through and the database answers again at once: the endpoint finds the call and holds as usual', async () => {
+    const w = await world()
+    const answer = await post(appWith(w.deps, lossyPool(isCommit, 'after_commit', false)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    expect(answer.body?.result?.isError).not.toBe(true)
+    expect(resultText(answer)).toContain('It has NOT run')
+    expect((await callRows(db.pool, w.agent.id)).length).toBe(1)
+  })
+
+  it('the commit did not go through and the database answers again at once: it is certain that nothing was stored', async () => {
+    const w = await world()
+    const answer = await post(appWith(w.deps, lossyPool(isCommit, 'before_send', false)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    expect(resultText(answer)).toContain('Nothing was stored and nothing ran')
+    expect(await callRows(db.pool, w.agent.id)).toEqual([])
+  })
+
+  it('an error before the COMMIT was sent: "nothing was stored", and no call', async () => {
+    const w = await world()
+    const answer = await post(appWith(w.deps, lossyPool(isInsert, 'before_send', true)), 'alice', w.agent.key, callRequest(w.tool, SEND_ARGS))
+    expect(resultText(answer)).toContain('Nothing was stored and nothing ran')
+    expect(resultText(answer)).not.toContain('Call id')
+    expect(await callRows(db.pool, w.agent.id)).toEqual([])
+  })
+})

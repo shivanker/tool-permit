@@ -26,12 +26,49 @@ export function createPool(databaseUrl: string): Pool {
 
 const TRANSACTION_START = `BEGIN; SET LOCAL idle_in_transaction_session_timeout = '15s'; SET LOCAL lock_timeout = '15s'`
 
+// The errors that were thrown at or after COMMIT was sent. Kept in a WeakSet
+// rather than as a property on the error, so a library's error object is not
+// changed and nothing is kept alive by it.
+const commitAttempted = new WeakSet<object>()
+
+/**
+ * True if `error` came from tx() after COMMIT was sent. Then it is not known
+ * whether the transaction committed: Postgres may have committed it and the
+ * answer been lost on the way (the connection broke, a timeout fired). An
+ * error for which this is false came before COMMIT was sent, so the
+ * transaction certainly did not commit.
+ */
+export function commitWasAttempted(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && commitAttempted.has(error)
+}
+
+export interface TxOptions {
+  /**
+   * A limit for each statement of the transaction, in ms, kept by Postgres
+   * (`SET LOCAL statement_timeout`). It covers the time a statement waits for
+   * a lock too. A session-level setting would not do: through PgBouncer in
+   * transaction mode, `SET` lands on whichever server connection ran it, and
+   * pg's own `statement_timeout` option is a startup parameter, which
+   * PgBouncer refuses. `SET LOCAL` lasts for this transaction only.
+   */
+  statementTimeoutMs?: number
+}
+
 /**
  * Runs `work` in one transaction on one connection. Commits if it returns,
- * rolls back if it throws.
+ * rolls back if it throws. If the COMMIT itself fails, the error is marked
+ * (see commitWasAttempted), because the transaction may have committed.
  */
-export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>): Promise<T> {
+export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>, options: TxOptions = {}): Promise<T> {
+  let start = TRANSACTION_START
+  if (options.statementTimeoutMs !== undefined) {
+    // SET takes no parameters, so the number is checked and written in.
+    const ms = options.statementTimeoutMs
+    if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error('statementTimeoutMs must be a positive integer')
+    start += `; SET LOCAL statement_timeout = ${ms}`
+  }
   const client = await pool.connect()
+  let committing = false
   try {
     // One round trip. The two limits are the database's own: if this process
     // is frozen or killed in the middle of a transaction, Postgres ends the
@@ -39,11 +76,18 @@ export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>): P
     // that waits longer than 15 s for a lock fails, which the caller treats
     // as a refusal. SET LOCAL lasts for this transaction only, so it also
     // works through PgBouncer.
-    await client.query(TRANSACTION_START)
+    await client.query(start)
     const result = await work(client)
+    committing = true
     await client.query('COMMIT')
     return result
-  } catch (error) {
+  } catch (caught) {
+    let error = caught
+    if (committing) {
+      // From here on nobody may say that the transaction did not commit.
+      if (typeof error !== 'object' || error === null) error = new Error(String(error))
+      commitAttempted.add(error as object)
+    }
     try {
       await client.query('ROLLBACK')
     } catch {
@@ -61,3 +105,29 @@ export async function tx<T>(pool: Pool, work: (client: Client) => Promise<T>): P
     }
   }
 }
+
+/**
+ * One statement on the pool with a limit of time kept by this process
+ * (pg's `query_timeout`): after `timeoutMs` the promise rejects and the pool
+ * drops the connection. Postgres does not learn of it, so use this only for
+ * statements that cannot wait for a row lock (a plain SELECT); a statement
+ * that can wait for a lock goes through tx() with `statementTimeoutMs`,
+ * where Postgres itself cancels it.
+ */
+export async function queryWithin<R extends pg.QueryResultRow = pg.QueryResultRow>(
+  db: Queryable,
+  timeoutMs: number,
+  text: string,
+  values: unknown[],
+): Promise<pg.QueryResult<R>> {
+  // query_timeout is read by pg's client for each query, but @types/pg does not name it.
+  const config = { text, values, query_timeout: timeoutMs } as pg.QueryConfig
+  return db.query<R>(config)
+}
+
+/**
+ * How long one statement of the agents' endpoint may take. The hold ends at
+ * its deadline, and a statement that started just before it ends at most this
+ * much later; so does a request whose client has gone.
+ */
+export const REQUEST_STATEMENT_TIMEOUT_MS = 5_000

@@ -243,6 +243,12 @@ export interface NewCall {
   tool: string
   /** The arguments as the agent sent them, already read by strictParse. They are checked against the catalogue again here. */
   arguments: unknown
+  /**
+   * The new call's id, made by the caller before the transaction. If the
+   * commit's answer is lost (see commitWasAttempted in db.ts), the caller can
+   * still name the call that may exist. Made here if left out.
+   */
+  id?: string
 }
 
 export type CreateRefusal =
@@ -277,6 +283,8 @@ export type CreateCallResult =
 export async function createCall(deps: Deps, input: NewCall): Promise<CreateCallResult> {
   if (!isUuid(input.agentId)) return { ok: false, reason: 'no_such_agent' }
   if (!isUuid(input.connectionId)) return { ok: false, reason: 'no_such_connection' }
+  if (input.id !== undefined && !isUuid(input.id)) throw new Error('createCall: id must be a lowercase uuid')
+  const id = input.id ?? randomUUID()
 
   return tx(deps.pool, async (client) => {
     // The profile's lock (shared): no change to agents, grants, rules or
@@ -356,7 +364,6 @@ export async function createCall(deps: Deps, input: NewCall): Promise<CreateCall
       if (Number(bytes) + argsBytes > MAX_OPEN_ARGUMENT_BYTES) return { ok: false, reason: 'too_many_argument_bytes' }
     }
 
-    const id = randomUUID()
     const binding = bindingHash({
       profile: input.profile,
       connectionId: input.connectionId,
@@ -427,12 +434,22 @@ export async function getCall(deps: Deps, profile: string, id: string): Promise<
 export async function getAgentCall(deps: Deps, profile: string, agentId: string, id: string): Promise<Call | null> {
   if (!isUuid(id) || !isUuid(agentId)) return null
   await sweep(deps.pool, profile)
-  const result = await deps.pool.query<CallRow>(
-    `SELECT ${CALL_COLUMNS} FROM calls WHERE id = $1 AND profile = $2 AND agent_id = $3`,
-    [id, profile, agentId],
-  )
+  const select = `SELECT ${CALL_COLUMNS} FROM calls WHERE id = $1 AND profile = $2 AND agent_id = $3`
+  const result = await deps.pool.query<CallRow>(select, [id, profile, agentId])
   const row = result.rows[0]
-  return row === undefined ? null : toCall(row)
+  if (row !== undefined) return toCall(row)
+  // Not found. That must be certain, because "no such call" tells the agent
+  // that it may send the call again. A creation of this agent's that is still
+  // committing (its commit's answer may have been lost) holds the agent's row
+  // `FOR UPDATE` until its commit is complete and visible. So wait for that
+  // lock (KEY SHARE does not conflict with the budget's update of the row),
+  // then read again: the second read sees any call that committed.
+  return tx(deps.pool, async (client) => {
+    await client.query('SELECT 1 FROM agents WHERE id = $1 AND profile = $2 FOR KEY SHARE', [agentId, profile])
+    const again = await client.query<CallRow>(select, [id, profile, agentId])
+    const found = again.rows[0]
+    return found === undefined ? null : toCall(found)
+  })
 }
 
 /**

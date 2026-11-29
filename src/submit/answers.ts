@@ -94,8 +94,15 @@ export const CHECK_CALL_BAD_ARGUMENTS = errorResult(
   `${CHECK_CALL} takes exactly one argument, {"id": "<call id>"}, with the id from a receipt.`,
 )
 
+/**
+ * The store waits for any creation of this agent's that is still committing
+ * before it says this (getAgentCall), so "no such call" is certain, also for
+ * the id of an answer that said it was not certain whether a call was stored.
+ */
 export const NO_SUCH_CALL = errorResult(
-  `There is no such call. Use ${CHECK_CALL} only with an id from a receipt that you got yourself.`,
+  `There is no such call: no call with this id is stored for you, so nothing ran under it. ` +
+    `If an earlier answer said that it was not certain whether a call with this id was stored, it was not stored, and you may send that call again. ` +
+    `Otherwise use ${CHECK_CALL} only with an id from a receipt that you got yourself.`,
 )
 
 /** check_call could not read the call. It says nothing about the call itself. */
@@ -107,6 +114,18 @@ export const CHECK_CALL_UNAVAILABLE = errorResult(
 export const FAILED_BEFORE_CALL = errorResult(
   'tool-permit could not process this request because of an internal error. Nothing was stored and nothing ran. You may try again later.',
 )
+
+/**
+ * The database's answer to the commit of a new call was lost: the call may or
+ * may not be stored. check_call settles it.
+ */
+export function notCertainIfStored(id: string): ToolResult {
+  return errorResult(
+    `tool-permit lost the database's answer while it stored this call, so it is not certain whether the call was stored. ` +
+      `Do not send it again. Call id: ${id}. Call ${CHECK_CALL} with {"id": "${id}"}: ` +
+      'if it answers that there is no such call, the call was not stored and you may send it again; otherwise it gives the outcome.',
+  )
+}
 
 /** An error after a call was created: it may be anywhere in its life, so the agent must not repeat it. */
 export function failedAfterCall(id: string): ToolResult {
