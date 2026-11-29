@@ -719,21 +719,27 @@ export function buildAuth(deps: Deps) {
   async function verifySignIn(request: Request): Promise<Response> {
     const refuse = () => Response.json({ message: 'not allowed' }, { status: 401, headers: { 'Cache-Control': 'no-store' } })
 
+    // A copy of the body, made before Better Auth reads the original. It is
+    // read only for a sign-in that Better Auth accepted: a refused or
+    // rate-limited request costs no parse of ours, and its copy is dropped
+    // unread. (Not cancelled: a cancel of one half of a cloned body waits
+    // for the other half, which Better Auth may have left unread.)
+    const copy = request.clone()
+    const answer = await auth.handler(request)
+    if (answer.status !== 200) return withoutSetCookie(answer)
+
     // The credential the browser signed with: `response.id` of the body.
-    // Read from a copy, so Better Auth still gets the body. Strict JSON: a
-    // repeated key could make us read another id than Better Auth reads.
+    // Strict JSON: a repeated key could make us read another id than Better
+    // Auth reads.
     let credentialId: string | null = null
     try {
-      const parsed = strictParse(await request.clone().text())
+      const parsed = strictParse(await copy.text())
       const response = parsed.ok ? (parsed.value as { response?: { id?: unknown } } | null)?.response : undefined
       const id = typeof response === 'object' && response !== null ? response.id : undefined
       if (typeof id === 'string' && id !== '') credentialId = id
     } catch (error) {
       log.warn('sign_in_body_unreadable', { error: errorName(error) })
     }
-
-    const answer = await auth.handler(request)
-    if (answer.status !== 200) return withoutSetCookie(answer)
 
     let sessionId: string | null = null
     try {
