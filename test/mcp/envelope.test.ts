@@ -113,6 +113,26 @@ describe('guarantee 4: a request that cannot be read never creates a call', () =
     expect(await countCalls(db.pool)).toBe(before)
   })
 
+  it('a declared Content-Length over 256 KiB is refused at once, without reading the body', async () => {
+    // A stream that would never end: if the server read it, the test would time out.
+    const stream = new ReadableStream<Uint8Array>({
+      pull: () => new Promise<void>(() => {}),
+    })
+    const started = Date.now()
+    const response = await app.request(
+      new Request('http://localhost/mcp/alice', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(256 * 1024 + 1), authorization: `Bearer ${agent.key}` },
+        body: stream,
+        duplex: 'half',
+      } as RequestInit),
+    )
+    expect(response.status).toBe(413)
+    expect(Date.now() - started).toBeLessThan(1_000)
+    // Nobody took a reader on it.
+    expect(stream.locked).toBe(false)
+  })
+
   // The installed Zod's record parser, which the SDK runs on `arguments`,
   // leaves out an own "__proto__" key: the catalogue would never see an
   // unknown field there. So such keys are refused at any depth, on both

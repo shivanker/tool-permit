@@ -44,6 +44,7 @@ afterAll(async () => {
 interface World {
   deps: Deps
   lines: string[]
+  background: Promise<unknown>[]
   runner: FakeRunner
   app: Hono
   agent: KeyedAgent
@@ -58,7 +59,7 @@ interface World {
 async function world(
   options: { rule?: 'allow' | 'deny'; hold?: number; behaviour?: FakeBehaviour; notify?: (profile: string, call: Call) => Promise<void> } = {},
 ): Promise<World> {
-  const { deps, lines } = capturedDeps(db, { HOLD_SECONDS: String(options.hold ?? 1) })
+  const { deps, lines, background } = capturedDeps(db, { HOLD_SECONDS: String(options.hold ?? 1) })
   const suffix = randomBytes(3).toString('hex')
   const agent = await makeKeyedAgent(db.pool, 'alice', `agent-${suffix}`)
   const connection = await makeConnection(db.pool, deps, 'alice', `gmail-${suffix}`)
@@ -73,7 +74,7 @@ async function world(
     (async (_profile: string, call: Call) => {
       notified.push(call)
     })
-  return { deps, lines, runner, app: submitApp(deps, runner, notify), agent, tool: `gmail-${suffix}__send_message`, notified }
+  return { deps, lines, background, runner, app: submitApp(deps, runner, notify), agent, tool: `gmail-${suffix}__send_message`, notified }
 }
 
 function send(w: World, args: unknown = SEND_ARGS, options: { signal?: AbortSignal } = {}): Promise<RpcAnswer> {
@@ -194,15 +195,28 @@ describe('ask: the request holds while the owner decides', () => {
     expect(((await getCall(w.deps, 'alice', call.id)) as Call).agentWaiting).toBe(false)
   })
 
-  it('a call that is running when the hold ends gets the in-progress receipt, which does not say it has not run', async () => {
+  it('a call that is running when the hold ends gets the in-progress receipt, which does not say it has not run; the run goes on in the background', async () => {
     const w = await world({ rule: 'allow', behaviour: 'hang', hold: 1 })
+    const started = Date.now()
+    // The runner does not return until release(): the answer must not wait for it.
     const answer = await send(w)
+    expect(Date.now() - started).toBeLessThan(3_000)
     const text = resultText(answer)
     expect(answer.body?.result?.isError).not.toBe(true)
     expect(text).toContain('in progress')
     expect(text).not.toContain('NOT run')
     expect(text).toContain('check_call')
-    expect(((await getCall(w.deps, 'alice', receiptId(answer))) as Call).status).toBe('running')
+    const id = receiptId(answer)
+    expect(((await getCall(w.deps, 'alice', id)) as Call).status).toBe('running')
+
+    // The run was handed to the host, and is still going on.
+    expect(w.background.length).toBe(1)
+    const run = w.background[0] as Promise<unknown>
+    expect(await Promise.race([run.then(() => 'done'), new Promise((resolve) => setTimeout(() => resolve('pending'), 100))])).toBe('pending')
+    w.runner.release()
+    await run
+    expect(((await getCall(w.deps, 'alice', id)) as Call).status).toBe('succeeded')
+    expect((await checkCall(w, id)).body?.result?.content).toEqual([{ type: 'text', text: 'Finished late.' }])
   })
 })
 

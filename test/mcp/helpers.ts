@@ -31,16 +31,29 @@ export async function makeKeyedAgent(pool: Pool, profile: string, name: string):
   return { id: (result.rows[0] as { id: string }).id, name, key }
 }
 
-/** Deps whose log lines are kept in `lines`. */
-export function capturedDeps(db: TestDatabase, overrides: Record<string, string | undefined> = {}): { deps: Deps; lines: string[] } {
+/** Deps whose log lines are kept in `lines`, and the work handed to `deps.background` in `background`. */
+export function capturedDeps(
+  db: TestDatabase,
+  overrides: Record<string, string | undefined> = {},
+): { deps: Deps; lines: string[]; background: Promise<unknown>[] } {
   const lines: string[] = []
-  const deps: Deps = { config: testConfig(db.url, overrides).shared, pool: db.pool, log: createLogger((line) => lines.push(line)) }
-  return { deps, lines }
+  const background: Promise<unknown>[] = []
+  const deps: Deps = {
+    config: testConfig(db.url, overrides).shared,
+    pool: db.pool,
+    log: createLogger((line) => lines.push(line)),
+    background: (work) => {
+      background.push(work)
+    },
+  }
+  return { deps, lines, background }
 }
 
 /**
- * What the fake runner does with a claimed call: finish it with an outcome,
- * leave it `running` (`hang`), or do nothing at all, not even claim (`noop`).
+ * What the fake runner does with a claimed call: finish it with an outcome;
+ * mark it dispatched and then wait, with run() unresolved, until release() is
+ * called, and then finish it as succeeded with the text "Finished late."
+ * (`hang`); or do nothing at all, not even claim (`noop`).
  */
 export type FakeBehaviour = Outcome | 'hang' | 'noop'
 
@@ -48,20 +61,31 @@ export interface FakeRunner extends Runner {
   /** The ids that run() was called with, in order. */
   runs: string[]
   behaviour: FakeBehaviour
+  /** Lets every `hang` run go on and finish. */
+  release(): void
 }
 
 /** A runner that claims, marks dispatched and finishes through the real store, as the executor does. */
 export function fakeRunner(deps: Deps, behaviour: FakeBehaviour = succeeded('sent')): FakeRunner {
+  let release = () => {}
+  const released = new Promise<void>((resolve) => {
+    release = resolve
+  })
   const runner: FakeRunner = {
     runs: [],
     behaviour,
+    release: () => release(),
     async run(profile, callId) {
       runner.runs.push(callId)
       if (runner.behaviour === 'noop') return
       const claim = await claimCall(deps, profile, callId)
       if (claim.kind !== 'claimed') return
       await markDispatched(deps, profile, callId, claim.run.runToken)
-      if (runner.behaviour === 'hang') return
+      if (runner.behaviour === 'hang') {
+        await released
+        await finishCall(deps, profile, callId, claim.run.runToken, succeeded('Finished late.'))
+        return
+      }
       await finishCall(deps, profile, callId, claim.run.runToken, runner.behaviour)
     },
   }
