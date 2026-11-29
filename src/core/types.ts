@@ -69,3 +69,43 @@ export class ConnectError extends Error {
     this.code = code
   }
 }
+
+/** A tool result as MCP defines it: what a tool server returned, and what an agent gets. */
+export interface ToolResult {
+  content: unknown[]
+  structuredContent?: unknown
+  isError?: boolean
+}
+
+/**
+ * The tool server's confirmation form (Google's "Allow once?"), reduced to what
+ * tool-permit understands. A form of any other shape is not a Confirmation:
+ * the call becomes `unknown`.
+ */
+export interface Confirmation {
+  /** The key of the input request, and of the answer. For Google: `approval_choice`. */
+  key: string
+  /** The tool server's own preview of the action. Shown as plain text. */
+  message: string
+  /** The tool server's question, for example "Allow X to use send_message for these recipients?". */
+  question: string
+  /** The tool server's label for the only choice that tool-permit can send, `ALLOW_ONCE`. */
+  allowLabel: string
+  /** Opaque. Sent back unchanged with the answer. Null if the tool server gave none. */
+  requestState: string | null
+}
+
+/**
+ * How one attempt to run a call ended. The execute module classifies; the
+ * call store (src/core/calls.ts) stores. `failed` means that nothing can have
+ * been sent, and the list of such cases is an allow-list (docs/design.md).
+ * `error` is a short code such as `timeout` or `http_502`: never arguments,
+ * results or tokens.
+ */
+export type Outcome =
+  | { kind: 'succeeded'; result: ToolResult }
+  | { kind: 'failed'; error: string; needsReauth?: boolean }
+  /** `result` is the tool server's own error result, if it gave one. */
+  | { kind: 'unknown'; error: string; result?: ToolResult }
+  /** `expiresAt` is set if the tool server said when its challenge ends. */
+  | { kind: 'needs_confirmation'; confirmation: Confirmation; expiresAt?: Date }
