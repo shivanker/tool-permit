@@ -57,8 +57,17 @@ describe('loadConfig', () => {
     ['a lifetime that is not a number', { CALL_LIFETIME_SECONDS: 'soon' }],
     ['a bad profile name', { PROFILES: 'Alice:Alice' }],
     ['the test Google outside localhost', { TEST_GOOGLE_BASE_URL: 'http://127.0.0.1:9' }],
+    ['a proxy flag that is not 1 or 0', { TRUST_PROXY: 'yes' }],
+    ['a migrate flag that is not 1 or 0', { SKIP_MIGRATE: 'on' }],
   ])('refuses %s', (_name, overrides) => {
     expect(() => loadConfig(env(overrides))).toThrow(ConfigError)
+  })
+
+  it('reads the Node entry\'s flags, off by default', () => {
+    expect(loadConfig(env()).shared.trustProxy).toBe(false)
+    expect(loadConfig(env()).shared.skipMigrate).toBe(false)
+    expect(loadConfig(env({ TRUST_PROXY: '1', SKIP_MIGRATE: 'true' })).shared).toMatchObject({ trustProxy: true, skipMigrate: true })
+    expect(loadConfig(env({ TRUST_PROXY: '0', SKIP_MIGRATE: '' })).shared).toMatchObject({ trustProxy: false, skipMigrate: false })
   })
 
   it('never puts a value in the error', () => {

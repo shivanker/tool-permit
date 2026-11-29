@@ -30,6 +30,13 @@ export interface SharedConfig {
   callLifetimeSeconds: number
   holdSeconds: number
   port: number
+  /**
+   * Node entry only. True when a reverse proxy in front sets X-Forwarded-For;
+   * otherwise the Node entry replaces it with the socket's peer address.
+   */
+  trustProxy: boolean
+  /** Node entry only. True to skip the migrations at start. */
+  skipMigrate: boolean
   /** Only in tests: the base URL of test/fake-google. See docs/design.md. */
   testGoogleBaseUrl: string | null
 }
@@ -73,6 +80,14 @@ const integer = (fallback: number, min: number, max: number) =>
     return number
   })
 
+// "1" or "true" is on; unset, empty, "0" or "false" is off; anything else is a mistake.
+const flag = optional.transform((value, context) => {
+  if (value === undefined || value === '0' || value === 'false') return false
+  if (value === '1' || value === 'true') return true
+  context.addIssue({ code: 'custom', message: 'must be 1 or 0' })
+  return z.NEVER
+})
+
 const schema = z.object({
   DATABASE_URL: z.string().min(1),
   DATABASE_URL_UNPOOLED: optional,
@@ -93,6 +108,8 @@ const schema = z.object({
   CALL_LIFETIME_SECONDS: integer(1200, 60, 86_400),
   HOLD_SECONDS: integer(45, 1, 50),
   PORT: integer(8080, 1, 65_535),
+  TRUST_PROXY: flag,
+  SKIP_MIGRATE: flag,
   TEST_GOOGLE_BASE_URL: optional,
 })
 
@@ -201,6 +218,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       callLifetimeSeconds: value.CALL_LIFETIME_SECONDS,
       holdSeconds: value.HOLD_SECONDS,
       port: value.PORT,
+      trustProxy: value.TRUST_PROXY,
+      skipMigrate: value.SKIP_MIGRATE,
       testGoogleBaseUrl: value.TEST_GOOGLE_BASE_URL ?? null,
     },
     execute: {
