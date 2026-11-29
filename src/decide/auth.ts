@@ -194,6 +194,13 @@ function onlyCookie(header: string | null, name: string): string | null {
   return kept.length === 0 ? null : kept.join('; ')
 }
 
+/** The same answer without its Set-Cookie headers. */
+function withoutSetCookie(answer: Response): Response {
+  const headers = new Headers(answer.headers)
+  headers.delete('set-cookie')
+  return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers })
+}
+
 export function createAuth(deps: Deps): Auth {
   return buildAuth(deps).auth
 }
@@ -671,6 +678,12 @@ export function buildAuth(deps: Deps) {
    * is a 401 without Better Auth's headers, so the browser gets no cookie.
    * If even the delete fails, the session stays in the table, but nobody
    * holds its token: it went only into the answer we dropped.
+   *
+   * Better Auth gets every request first, also one whose body we cannot
+   * read: its rate limiter counts a request before anything else, and an
+   * answer of ours before it would not be counted. Only a 200 that passed
+   * the check above keeps its Set-Cookie headers; every other answer of this
+   * route loses them, whoever made it.
    */
   async function verifySignIn(request: Request): Promise<Response> {
     const refuse = () => Response.json({ message: 'not allowed' }, { status: 401, headers: { 'Cache-Control': 'no-store' } })
@@ -687,10 +700,9 @@ export function buildAuth(deps: Deps) {
     } catch (error) {
       log.warn('sign_in_body_unreadable', { error: errorName(error) })
     }
-    if (credentialId === null) return refuse()
 
     const answer = await auth.handler(request)
-    if (answer.status !== 200) return answer
+    if (answer.status !== 200) return withoutSetCookie(answer)
 
     let sessionId: string | null = null
     try {
@@ -707,17 +719,23 @@ export function buildAuth(deps: Deps) {
       return refuse()
     }
 
-    try {
-      const found = await pool.query(
-        `SELECT 1 FROM session s
-         JOIN passkey p ON p."userId" = s."userId"
-         WHERE s.id = $1 AND p."credentialID" = $2`,
-        [sessionId, credentialId],
-      )
-      if (found.rowCount === 1) return answer
-      log.warn('sign_in_refused', { reason: 'credential_gone' })
-    } catch (error) {
-      log.error('sign_in_check_failed', { error: errorName(error) })
+    // A sign-in whose credential id we could not read (Better Auth read the
+    // body differently) cannot be checked, so it is refused.
+    if (credentialId === null) {
+      log.warn('sign_in_refused', { reason: 'no_credential_id' })
+    } else {
+      try {
+        const found = await pool.query(
+          `SELECT 1 FROM session s
+           JOIN passkey p ON p."userId" = s."userId"
+           WHERE s.id = $1 AND p."credentialID" = $2`,
+          [sessionId, credentialId],
+        )
+        if (found.rowCount === 1) return answer
+        log.warn('sign_in_refused', { reason: 'credential_gone' })
+      } catch (error) {
+        log.error('sign_in_check_failed', { error: errorName(error) })
+      }
     }
     try {
       await pool.query('DELETE FROM session WHERE id = $1', [sessionId])
