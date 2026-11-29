@@ -102,6 +102,11 @@ describe('guarantee 22: with the database down, every request is refused', () =>
       expect(answer.body?.result).toBeUndefined()
     }
     expect(runner.runs).toEqual([])
+    // A well-formed key at a profile that is not configured takes the same
+    // path: it is not told apart (401) from a configured one (503).
+    for (const profile of ['carol', 'bob']) {
+      expect((await post(app, profile, allowAgent.key, listRequest())).status).toBe(503)
+    }
     await pool.end()
   })
 
