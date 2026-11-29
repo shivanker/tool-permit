@@ -13,7 +13,7 @@ Checked on 2026-11-29 against the documentation the plan links to.
 - **Google needs a pre-registered OAuth client** (no dynamic registration), with "Use this client for an AI-powered agent" ticked, `access_type=offline` and `prompt=consent`. The narrowest scope that can send is `https://www.googleapis.com/auth/gmail.send`.
 - **MCP TypeScript SDK v2** is stable: `@modelcontextprotocol/server` and `client` 2.4.0, `@modelcontextprotocol/hono` 2.0.2. The server side is a per-request factory (`createMcpHandler`) with no session. The SDK does not check tokens, does not limit body size and does not refuse duplicate JSON keys; it drops fields it does not know. We do those checks before the SDK sees a request.
 - **Better Auth 1.7.29** with `@better-auth/passkey`: a passkey can be registered without a session when `registration.requireSession` is false. Our `resolveUser` and `afterVerification` callbacks decide who may register, which is where the one-time setup link is checked. Release 1.7.16 fixed the advisory about origin and user verification in passkey checks.
-- **Vercel** finds a Hono app at `src/index.ts` (default export) and runs it as one function with Fluid compute: many requests share an instance, the limit is 300 s, and waiting on I/O does not count as CPU time. Files in `public/` are served by the CDN, not by the function. Hobby cron jobs run once a day.
+- **Vercel** finds a Hono app at `src/index.ts` (default export) and runs it as one function with Fluid compute: many requests share an instance, the limit is 300 s, and waiting on I/O does not count as CPU time. Its documentation says files in `public/` are served by the CDN, but with the Hono preset every path reached the function (found by deploying, 2026-11-29), so the server serves the web app itself (see "Hosting"). Hobby cron jobs run once a day, and call the production deployment by its own address, not by a domain.
 - **Neon** recommends `pg` with a pool and `attachDatabasePool` for Fluid compute. The pooled URL is PgBouncer in transaction mode: transactions with `SELECT ... FOR UPDATE` work; session locks and `LISTEN` do not. The free compute sleeps after 5 minutes idle.
 - **Client timeouts:** Claude Code waits 60 s for the first byte of an HTTP tool call; Codex stops a tool call at 60 s by default. A 45 s hold fits both.
 
@@ -21,13 +21,15 @@ Checked on 2026-11-29 against the documentation the plan links to.
 
 ```
 package.json            the server package; exact dependency versions
-vercel.json             build command, static headers, cron
+vercel.json             build command, public/ included in the function, cron
 src/
   index.ts              Vercel entry: export default app
   node.ts               Node entry for Docker: @hono/node-server
   cli.ts                migrate, setup-link, prune
   create-app.ts         builds the Hono app; the only file that wires the three modules together
   config.ts             the only file that reads process.env
+  headers.ts            the security headers, on every answer
+  static.ts             serves public/ (the web app) from memory, on the app host name
   db.ts                 pg pool and a transaction helper
   migrate.ts            runs migrations/*.sql in order
   core/                 shared code and types; holds no vault key
@@ -37,7 +39,7 @@ src/
 migrations/             plain SQL, numbered
 test/                   integration tests, helpers, and fake-google/ (a fake Google for tests)
 web/                    the approval app (Vite, React); built into public/
-deploy/                 Dockerfile and compose.yaml
+deploy/                 Dockerfile, compose.yaml, compose.test.yaml (with the fake Google), .env.example
 scripts/                test-db.sh, e2e.sh
 docs/
 ```
@@ -378,12 +380,25 @@ Read once, in `src/config.ts`, with a Zod schema. If a value is missing or wrong
 | `CALL_LIFETIME_SECONDS` | Default 1200. |
 | `HOLD_SECONDS` | Default 45, at most 50. |
 | `PORT` | Node entry only. Default 8080. |
+| `TRUST_PROXY` | Node entry only. `1` when a reverse proxy in front sets `X-Forwarded-For` to the client's address. Default off: the Node entry removes the client's `X-Forwarded-For`, `Forwarded` and `X-Real-IP` and sets `X-Forwarded-For` to the socket's peer address. |
+| `SKIP_MIGRATE` | Node entry only. `1` skips the migrations at start. Default off. |
 
 ## Hosting
 
-**Vercel.** One project. `src/index.ts` is the function. `vercel.json` sets the build command (build `web/` into `public/`, then run `migrate` with the unpooled URL), the security headers for static files (the same content security policy that `create-app.ts` sends), a rewrite of app routes to `index.html`, and the daily cron. Two production domains point at the project: one is `APP_ORIGIN`, the other `MCP_ORIGIN`.
+The same code serves the same answers on Vercel and in Docker. `docs/deploy.md` is the guide for setting up either.
 
-**Docker.** `deploy/Dockerfile` builds `web/` and runs `node src/node.ts`, which also serves `public/`. `deploy/compose.yaml` adds Postgres. The container runs `migrate` when it starts and `prune` once a day from a timer in `node.ts`.
+**The web app is served by the server**, not by a CDN or a second web server, so that one set of headers covers every answer. `src/static.ts` reads `public/` (the built `web/`) once at start-up into a table in memory, keyed by URL path, with a fixed table of content types; dot files, links and unknown types are left out. On the app host name only, a `GET` or `HEAD` of a path in the table answers that file; any other path shaped like one of the app's pages (plain segments, none starting with a dot, the last without a dot, not under `/api/` or `/mcp/`) answers `index.html`, which shows the page. Everything else goes on to the routes and is a 404. A request never touches the file system, so no path can leave `public/`, and there is no directory listing. Files under `/assets/` (named by Vite after their content) have `Cache-Control: public, max-age=31536000, immutable`; the rest (`index.html`, `sw.js`, the manifest, icons) `no-cache`, with an `ETag` for a 304. If `public/` is missing, the server starts, logs `static_files_missing` once, and the app's paths are 404.
+
+**Security headers** are set by one middleware, `src/headers.ts`, on every answer, after the rest of the app made it (so also on 404s, errors and refusals of the host check):
+
+- App host name: `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, a `Permissions-Policy` that turns off every browser feature the app does not use (passkeys and clipboard writing stay on for its own origin), and `Strict-Transport-Security: max-age=63072000` when `APP_ORIGIN` is https. `Cache-Control: no-store` on every answer under `/api/` and on any answer that set no caching of its own.
+- Agents' host name, and any other: `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`.
+
+**Host names.** The check in `create-app.ts` passes `/mcp/*` on the MCP host name and everything else on the app host name, with one exception: Vercel's cron calls `/api/cron/daily` with `Host` set to the production deployment's own address (`<project>-<id>-<team>.vercel.app`), which changes with each deployment. Vercel names that address in `x-vercel-deployment-url`, and replaces that header if a client sends it. A `GET /api/cron/daily` whose `Host` equals `x-vercel-deployment-url` passes; the route checks `CRON_SECRET` itself, so a forged header elsewhere reaches nothing else.
+
+**Vercel.** One project. `src/index.ts` is the function (Fluid compute). `vercel.json` sets the framework (`hono`), the build command (`npm run build:vercel`: build `web/` into `public/`, then run `migrate` with the unpooled URL), `functions["src/index.ts"].includeFiles: "public/**"` so the built app is in the function's files, the region and the daily cron. Two production domains point at the project: one is `APP_ORIGIN`, the other `MCP_ORIGIN`. `scripts/deploy-vercel.sh` deploys a copy without `.git`, because the Hobby plan refuses a deployment whose Git author is not the Vercel account.
+
+**Docker.** `deploy/Dockerfile` builds one image on `node:24-slim` (pinned by digest) in stages: production dependencies with `npm ci --ignore-scripts --omit=dev`, `web/` built into `public/`, and the runtime, which runs `node src/node.ts` as the `node` user with a health check on `/api/health` (sent with the app's host name). A separate `fake-google` stage holds `test/fake-google/` for the end-to-end test; it is not in the image that runs. No secret or `.env` file is in the build context (`.dockerignore`). `deploy/compose.yaml` adds `postgres:17` (pinned) with a named volume; the app's root file system is read-only, it has no capabilities, its port is published on `127.0.0.1` for a reverse proxy, the configuration comes from `deploy/.env`, and `VAULT_KEY_FILE` and `HISTORY_KEY_FILE` are Docker secrets. `src/node.ts` runs `migrate` and `syncProfiles` at start (unless `SKIP_MIGRATE=1`), the daily job a minute after start and then every 24 hours, sets the client's address as described under `TRUST_PROXY`, and on `SIGTERM` stops accepting connections and lets requests in flight finish (up to 55 s; Compose waits 60).
 
 ## Tests
 
@@ -392,7 +407,7 @@ Read once, in `src/config.ts`, with a Zod schema. If a value is missing or wrong
 - **MCP clients:** the SDK's own client talks to `/mcp/<profile>` over HTTP, in both protocol generations.
 - **Passkeys:** a software authenticator (`nid-webauthn-emulator`) drives Better Auth's routes over HTTP.
 - **Web:** Vitest and jsdom, as now.
-- **Docker:** `scripts/e2e.sh` builds the image, starts Compose with the fake Google, and runs one send from request to result.
+- **Docker:** `scripts/e2e.sh` builds the image, starts `deploy/compose.yaml` with `deploy/compose.test.yaml` (the fake Google shares the app container's network, so the server reaches it on `127.0.0.1`), checks the pages, files and headers of the app host name, the agents' host name, `setup-link` in the container, and that the container runs as a user that is not root on a read-only file system, then removes everything. One send from request to result is to be added once the other pieces have landed.
 
 ### Guarantees and their tests
 
@@ -458,5 +473,5 @@ Exact versions in `package.json`, a committed lock file, `npm ci` everywhere. No
 - Whether Claude Code and Codex follow the receipt and `check_call` pattern.
 - The real shape of Gmail's form for `send_message`, and how long a challenge lives.
 - That the SDK's OAuth client works with Google's pre-registered client, sends our scope, and returns an `id_token`.
-- That Vercel serves `public/` next to the function and two domains reach one deployment.
+- ~~That Vercel serves `public/` next to the function and two domains reach one deployment.~~ Settled: two domains reach one deployment; the function serves `public/` itself (see "Hosting").
 - Cold start, and what a 45 s hold costs on Neon.

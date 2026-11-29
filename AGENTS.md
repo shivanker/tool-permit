@@ -7,8 +7,9 @@ tool-permit v2 is a TypeScript server that holds the owner's credentials, shows 
 ## Repo layout
 
 - `src/`: the server (TypeScript on Node 24, Hono).
-  - `index.ts`: the entry for Vercel. `node.ts`: the entry for Docker. `cli.ts`: `migrate`, `setup-link`, `prune`.
-  - `create-app.ts`: builds the app. The only file that wires the three modules together.
+  - `index.ts`: the entry for Vercel. `node.ts`: the entry for Docker (migrations at start, the daily job, the client's address). `cli.ts`: `migrate`, `setup-link`, `prune`.
+  - `create-app.ts`: builds the app. The only file that wires the three modules together. It also holds the host-name check.
+  - `static.ts`: serves the built web app (`public/`) from memory, on the app host name. `headers.ts`: the security headers, on every answer.
   - `config.ts`: the configuration. The only file that reads `process.env`.
   - `db.ts`, `migrate.ts`: the Postgres pool, a transaction helper, and the migration runner.
   - `core/`: code that the three modules share. It holds no vault key.
@@ -17,10 +18,11 @@ tool-permit v2 is a TypeScript server that holds the owner's credentials, shows 
   - `execute/`: the vault, the sign-in at Google, and the calls to tool servers. The only module that reads the vault key.
 - `migrations/`: plain SQL, numbered. `0001_init.sql` has the tables.
 - `test/`: tests that need Postgres, HTTP or the fake Google; `test/helpers/`; `test/fake-google/`, a fake of Google's OAuth and Gmail MCP servers.
-- `web/`: the approval app (React, TypeScript, Vite). It has its own `package.json`. It is built into `public/`.
-- `deploy/`: the Dockerfile and the Compose file.
-- `scripts/`: `test-db.sh` starts the Postgres that the tests use.
-- `docs/plan-v2.md`: the agreed plan. `docs/design.md`: the design. Keep the design current when a change affects a table, a state, a route, a guarantee or the configuration.
+- `web/`: the approval app (React, TypeScript, Vite). It has its own `package.json`. It is built into `public/` (`npm run build:web`), which the server serves.
+- `deploy/`: the Dockerfile, `compose.yaml` (the app and Postgres), `compose.test.yaml` (adds the fake Google, for `scripts/e2e.sh`), `.env.example`, and `healthcheck.js`.
+- `vercel.json`, `.vercelignore`: the Vercel project. `.dockerignore`: what the image build may see.
+- `scripts/`: `test-db.sh` starts the Postgres that the tests use. `e2e.sh` builds the image and tests the Compose stack. `deploy-vercel.sh` deploys to the linked Vercel project.
+- `docs/plan-v2.md`: the agreed plan. `docs/design.md`: the design. `docs/deploy.md`: the guide for setting up a deployment (Vercel and Neon, Docker, Google, agents). Keep the design current when a change affects a table, a state, a route, a guarantee or the configuration.
 
 ## Setup
 
@@ -46,6 +48,16 @@ npm run lint
 npm run typecheck
 npm test                      # needs the tests' Postgres
 (cd web && npm run lint && npm test && npm run build)
+```
+
+When you change the Dockerfile, the Compose files, `src/node.ts` or what the server serves, also run `scripts/e2e.sh` (needs Docker; CI runs it too). It builds images named `tool-permit:local` and `tool-permit-fake-google:local` and removes its containers at the end.
+
+Other commands:
+
+```sh
+npm run build:web             # build web/ into public/, which the server then serves
+npm start                     # node src/node.ts, with the configuration in the environment
+scripts/deploy-vercel.sh --prod   # deploy to the linked Vercel project (see docs/deploy.md)
 ```
 
 ## Security scope
