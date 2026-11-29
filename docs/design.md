@@ -296,7 +296,7 @@ Errors inside the server give an error result that does not claim the call did n
 
 ## The owner's API: `/api/*`
 
-JSON only. Served on the app host name. The shape of every request and answer is in `src/decide/api-types.ts`. Every route except `/api/health`, `/api/auth/*` and `/api/cron/daily` needs a session; the profile comes from the session and every query filters by it. Requests that change something need `Content-Type: application/json` and an `Origin` header equal to the app origin. This is our own small middleware: Hono's `csrf` middleware checks only form content types, so it would let a JSON request through. An id that belongs to another profile answers 404, the same as an id that does not exist.
+JSON only. Served on the app host name. The shape of every request and answer is in `src/decide/api-types.ts`. Every route except `/api/health`, `/api/auth/*` and `/api/cron/daily` needs a session; the profile comes from the session and every query filters by it. Every request other than `GET` needs `Content-Type: application/json` (also one without a body, such as a `DELETE`) and an `Origin` header equal to the app origin, and its body may be at most 64 KiB and is read strictly: a repeated key or an unknown field is refused. This is our own small middleware: Hono's `csrf` middleware checks only form content types, so it would let a JSON request through. An id that belongs to another profile answers 404, the same as an id that does not exist. An error answer is `{ error, code }`; the codes of each route are listed in `api-types.ts`. A profile may have at most 20 agents, 10 connections and 10 push devices.
 
 | Route | Does |
 |---|---|
