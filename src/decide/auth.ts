@@ -1,8 +1,28 @@
-// Owner login. This file is a placeholder until the login piece lands; it
-// fixes the interface that the rest of the decide module is written against.
+// Owner login: Better Auth with its passkey plugin, and nothing else.
+// See docs/design.md, "Owner login".
+//
+// Better Auth does the WebAuthn checks, the sessions and the cookies. Our code
+// here is three things:
+//
+//   1. its configuration: passkeys only, a fixed origin, user verification
+//      required, strict cookies, rate limits in the database;
+//   2. the check of a one-time setup link (`resolveUser` and
+//      `afterVerification` of the passkey plugin);
+//   3. an allow-list of routes in front of Better Auth's handler, so that the
+//      many endpoints it registers that we do not use answer 404.
+//
+// Users are never made here: `migrate` makes one per profile
+// (src/migrate.ts), and a database hook refuses every other insert.
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { passkey } from '@better-auth/passkey'
+import { betterAuth } from 'better-auth'
+import { APIError, getSessionFromCtx } from 'better-auth/api'
 import { Hono } from 'hono'
+import { Kysely, PostgresDialect, sql, type Transaction } from 'kysely'
+import { errorName } from '../core/log.ts'
 import type { Deps } from '../core/types.ts'
+import { hashSetupToken, parseSetupToken } from './setup.ts'
 
 /** A signed-in owner. Every query of the decide module filters by `profile`. */
 export interface OwnerSession {
@@ -21,10 +41,328 @@ export interface Auth {
   passkeyCount(profile: string): Promise<number>
 }
 
-export function createAuth(_deps: Deps): Auth {
-  return {
-    routes: new Hono(),
-    getSession: async () => null,
-    passkeyCount: async () => 0,
+/** Where the routes are mounted (src/app.ts mounts the decide routes at /api, which mount these at /auth). */
+export const AUTH_BASE_PATH = '/api/auth'
+
+/**
+ * The only requests that reach Better Auth, by method and path under
+ * AUTH_BASE_PATH. Everything else answers 404, whatever Better Auth would do
+ * with it. The list is in docs/design.md; keep the two the same.
+ */
+export const ALLOWED_ROUTES: readonly string[] = [
+  'GET /passkey/generate-register-options',
+  'POST /passkey/verify-registration',
+  'GET /passkey/generate-authenticate-options',
+  'POST /passkey/verify-authentication',
+  'GET /passkey/list-user-passkeys',
+  'GET /get-session',
+  'POST /sign-out',
+]
+
+/** A signed-in owner may add passkeys up to this many in total. */
+export const MAX_PASSKEYS = 4
+
+/**
+ * How old a session may be and still add a passkey. Also Better Auth's own
+ * `freshAge`, which it applies to its sensitive endpoints (none of which we
+ * let through, but the two should agree).
+ */
+export const FRESH_SESSION_SECONDS = 10 * 60
+
+/** Rate limits, per client IP and path, kept in the `rateLimit` table. */
+const RATE_LIMIT = { window: 60, max: 60 }
+const PASSKEY_RATE_LIMIT = { window: 60, max: 10 }
+
+/**
+ * The database transaction that Better Auth has open, if any.
+ *
+ * The passkey plugin stores a new passkey and creates the session in one
+ * transaction, and calls our `afterVerification` inside it. The setup-token
+ * check must run in that same transaction, so that marking the tokens used,
+ * storing the passkey and creating the session commit or roll back together.
+ * Better Auth does not hand the transaction to the callback, so the Kysely
+ * instance we give it records each transaction it opens here (see
+ * `TrackedKysely`), and `afterVerification` runs its SQL on it.
+ */
+// Kysely's typed query builder is not used (we write SQL by hand), so the
+// database type is left open.
+// oxlint-disable-next-line no-explicit-any
+type AnyDB = any
+const openTransaction = new AsyncLocalStorage<Transaction<AnyDB>>()
+
+/** A Kysely instance that records each open transaction in `openTransaction`. */
+class TrackedKysely extends Kysely<AnyDB> {
+  override transaction() {
+    const builder = super.transaction()
+    const execute = builder.execute.bind(builder)
+    builder.execute = (callback) => execute((trx) => openTransaction.run(trx, () => callback(trx)))
+    return builder
   }
+}
+
+/** A refusal that Better Auth passes to the browser as it is. It never says which check failed. */
+function refused(): APIError {
+  return new APIError('UNAUTHORIZED', { message: 'not allowed' })
+}
+
+export function createAuth(deps: Deps): Auth {
+  return buildAuth(deps).auth
+}
+
+/**
+ * createAuth, and also the Better Auth instance behind it. Only tests use
+ * the instance: they list every endpoint it registered and check that each
+ * one outside the allow-list answers 404.
+ */
+export function buildAuth(deps: Deps) {
+  const { config, pool, log } = deps
+  const origin = config.appOrigin
+  const rpID = new URL(origin).hostname
+  // config.ts allows plain http only for localhost, where browsers do not
+  // keep Secure cookies. Everywhere else the cookies are Secure and get the
+  // __Secure- prefix.
+  const secure = new URL(origin).protocol === 'https:'
+
+  const kysely = new TrackedKysely({ dialect: new PostgresDialect({ pool }) })
+
+  const auth = betterAuth({
+    appName: 'tool-permit',
+    baseURL: origin,
+    basePath: AUTH_BASE_PATH,
+    secret: config.authSecret,
+    // Browsers may call us only from the app's own origin. Better Auth checks
+    // the Origin header of requests that carry cookies against this list.
+    trustedOrigins: [origin],
+    database: { db: kysely, type: 'postgres', transaction: true },
+
+    // No passwords, no email links, no social sign-in. Passkeys come from the plugin below.
+    emailAndPassword: { enabled: false },
+    socialProviders: {},
+
+    user: {
+      additionalFields: {
+        // The profile this user belongs to. `input: false`: no request can set it.
+        profile: { type: 'string', required: true, input: false, unique: true },
+      },
+    },
+    databaseHooks: {
+      user: {
+        // Users are made by `migrate` only, one per profile. No request can make one.
+        create: { before: async () => false },
+      },
+    },
+
+    session: {
+      // Every request reads the session from the database, so a sign-out or
+      // a deleted session takes effect at once.
+      cookieCache: { enabled: false },
+      freshAge: FRESH_SESSION_SECONDS,
+    },
+
+    advanced: {
+      useSecureCookies: secure,
+      defaultCookieAttributes: { httpOnly: true, sameSite: 'strict', secure },
+      cookiePrefix: 'tool-permit',
+      // A POST that carries cookies must come with the app's Origin. These are
+      // Better Auth's defaults in production, but it turns the origin check
+      // off when NODE_ENV is "test", so we set them here: the tests then run
+      // with the checks that production has.
+      disableOriginCheck: false,
+      disableCSRFCheck: false,
+      // The rate limits are per client IP. Vercel sets X-Forwarded-For to the
+      // client's address; Better Auth trusts it only when it has one value.
+      ipAddress: { ipAddressHeaders: ['x-forwarded-for'] },
+      // Better Auth checks at start-up that the tables match what it expects;
+      // a mismatch fails every request rather than writing to a wrong table.
+      database: { validateSchema: true },
+    },
+
+    rateLimit: {
+      enabled: true,
+      storage: 'database',
+      ...RATE_LIMIT,
+      customRules: { '/passkey/*': PASSKEY_RATE_LIMIT },
+    },
+
+    telemetry: { enabled: false },
+    // Better Auth's messages go to our log as short lines. Its extra
+    // arguments (error objects, which can hold request data) are dropped.
+    logger: {
+      level: 'warn',
+      log: (level, message) => {
+        const fields = { message: message.slice(0, 200) }
+        if (level === 'error') log.error('auth_library', fields)
+        else log.warn('auth_library', fields)
+      },
+    },
+
+    plugins: [
+      passkey({
+        rpID,
+        rpName: 'tool-permit',
+        // Fixed here, never taken from the request.
+        origin,
+        authenticatorSelection: {
+          residentKey: 'required',
+          requireResidentKey: true,
+          // Also makes the plugin verify the UV flag on registration and sign-in.
+          userVerification: 'required',
+        },
+        registration: {
+          // Registration without a session is allowed, but only through
+          // `resolveUser`, which accepts only a valid setup token.
+          requireSession: false,
+          resolveUser: async ({ context }) => {
+            const user = await findSetupUser(context)
+            if (user === null) throw refused()
+            return user
+          },
+          afterVerification: async ({ ctx, user, context }) => {
+            const trx = openTransaction.getStore()
+            // The plugin opens its transaction only when the request asks for
+            // a session (`createSession: true`). Without one, the checks below
+            // could not commit together with the passkey, so refuse.
+            if (trx === undefined) throw refused()
+            const session = await getSessionFromCtx(ctx)
+            if (session !== null) {
+              await checkSignedInAdd(trx, user.id, session.session.id)
+            } else {
+              await consumeSetupToken(trx, user.id, context)
+            }
+          },
+        },
+      }),
+    ],
+  })
+
+  /**
+   * The user that a setup token may register a passkey for, or null. Called
+   * when the browser asks for registration options without a session. The
+   * real check is repeated in `consumeSetupToken`, under a lock.
+   */
+  async function findSetupUser(context: string | null | undefined) {
+    const token = parseSetupToken(context)
+    if (token === null) return null
+    try {
+      const found = await pool.query<{ id: string; profile: string; name: string; recover: boolean; passkeys: number }>(
+        `SELECT u.id, u.profile, u.name, t.recover,
+                (SELECT count(*) FROM passkey p WHERE p."userId" = u.id)::int AS passkeys
+         FROM setup_tokens t JOIN "user" u ON u.profile = t.profile
+         WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > clock_timestamp()`,
+        [hashSetupToken(token)],
+      )
+      const row = found.rows[0]
+      if (row === undefined) return null
+      if (!row.recover && row.passkeys > 0) return null
+      return { id: row.id, name: row.profile, displayName: row.name }
+    } catch (error) {
+      log.error('setup_token_check_failed', { error: errorName(error) })
+      return null
+    }
+  }
+
+  /**
+   * A registration through a setup link. Runs in the transaction that then
+   * stores the passkey and creates the session; throwing rolls all of it back.
+   */
+  async function consumeSetupToken(trx: Transaction<AnyDB>, userId: string, context: string | null | undefined) {
+    const token = parseSetupToken(context)
+    if (token === null) throw refused()
+    const hash = hashSetupToken(token)
+
+    const owner = await sql<{ profile: string }>`SELECT profile FROM setup_tokens WHERE token_hash = ${hash}`.execute(trx)
+    const profile = owner.rows[0]?.profile
+    if (profile === undefined) throw refused()
+
+    // Lock the profile's user row. Every registration for the profile takes
+    // this lock first, so two of them never check and write at the same time:
+    // the second one waits, then sees what the first committed.
+    const locked = await sql<{ id: string }>`SELECT id FROM "user" WHERE profile = ${profile} FOR UPDATE`.execute(trx)
+    if (locked.rows[0]?.id !== userId) throw refused()
+
+    // The token again, now under the lock: unused and unexpired, by the database clock.
+    const live = await sql<{ recover: boolean }>`
+      SELECT recover FROM setup_tokens
+      WHERE token_hash = ${hash} AND profile = ${profile}
+        AND used_at IS NULL AND expires_at > clock_timestamp()`.execute(trx)
+    const row = live.rows[0]
+    if (row === undefined) throw refused()
+
+    // An ordinary token works only while the profile has no passkey; that is
+    // what makes a second link, made before the first was used, dead once the
+    // first is used. A recovery token works when passkeys exist.
+    if (!row.recover && (await countPasskeys(trx, userId)) > 0) throw refused()
+
+    // Using one token uses them all.
+    await sql`
+      UPDATE setup_tokens SET used_at = clock_timestamp()
+      WHERE profile = ${profile} AND used_at IS NULL`.execute(trx)
+  }
+
+  /**
+   * A signed-in owner adds a passkey (the backup passkey right after setup).
+   * The session must be fresh, and the profile may have at most MAX_PASSKEYS.
+   */
+  async function checkSignedInAdd(trx: Transaction<AnyDB>, userId: string, sessionId: string) {
+    const locked = await sql<{ id: string }>`SELECT id FROM "user" WHERE id = ${userId} FOR UPDATE`.execute(trx)
+    if (locked.rows.length !== 1) throw refused()
+
+    const fresh = await sql`
+      SELECT 1 FROM session
+      WHERE id = ${sessionId} AND "userId" = ${userId}
+        AND "createdAt" > clock_timestamp() - make_interval(secs => ${FRESH_SESSION_SECONDS})`.execute(trx)
+    if (fresh.rows.length !== 1) throw refused()
+
+    if ((await countPasskeys(trx, userId)) >= MAX_PASSKEYS) throw refused()
+
+    // The plugin creates a new session for the browser after this. The old
+    // one is no longer in the browser's cookie, so end it rather than leave
+    // it valid until it expires.
+    await sql`DELETE FROM session WHERE id = ${sessionId}`.execute(trx)
+  }
+
+  async function countPasskeys(trx: Transaction<AnyDB>, userId: string): Promise<number> {
+    const result = await sql<{ n: number }>`SELECT count(*)::int AS n FROM passkey WHERE "userId" = ${userId}`.execute(trx)
+    return result.rows[0]?.n ?? 0
+  }
+
+  const allowed = new Set(ALLOWED_ROUTES)
+  const routes = new Hono()
+  routes.all('*', async (c) => {
+    // The exact path as the browser sent it, not decoded or normalised:
+    // Better Auth gets the same request and so the same path.
+    const path = new URL(c.req.url).pathname
+    const inside = path.startsWith(`${AUTH_BASE_PATH}/`) ? path.slice(AUTH_BASE_PATH.length) : null
+    // c.req.method, not Hono's routing, which would let HEAD through as GET.
+    if (inside === null || !allowed.has(`${c.req.method} ${inside}`)) {
+      return c.json({ error: 'not found' }, 404)
+    }
+    return auth.handler(c.req.raw)
+  })
+
+  const ownerAuth: Auth = {
+    routes,
+
+    async getSession(request) {
+      try {
+        const result = await auth.api.getSession({ headers: request.headers, query: { disableCookieCache: true } })
+        if (result === null) return null
+        const profile: unknown = result.user.profile
+        if (typeof profile !== 'string' || profile === '') return null
+        return { profile, sessionId: result.session.id, userId: result.user.id }
+      } catch (error) {
+        log.error('session_check_failed', { error: errorName(error) })
+        return null
+      }
+    },
+
+    async passkeyCount(profile) {
+      const result = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM passkey p JOIN "user" u ON u.id = p."userId" WHERE u.profile = $1`,
+        [profile],
+      )
+      return result.rows[0]?.n ?? 0
+    },
+  }
+  return { auth: ownerAuth, library: auth }
 }
