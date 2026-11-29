@@ -2,9 +2,10 @@
 // the profile's other tokens". See docs/design.md, "Owner login".
 
 import { randomBytes } from 'node:crypto'
+import pg from 'pg'
 import { describe, expect, it } from 'vitest'
 import { MAX_PASSKEYS } from '../../src/decide/auth.ts'
-import { createSetupToken } from '../../src/decide/setup.ts'
+import { createSetupToken, hashSetupToken } from '../../src/decide/setup.ts'
 import { Authenticator, Browser, enrol, registerPasskey } from '../helpers/login.ts'
 import { countRows, passkeysOf, sessionProfile, unusedTokens, useLoginFixture } from './fixture.ts'
 
@@ -12,6 +13,31 @@ const f = useLoginFixture()
 
 const newBrowser = () => new Browser(f.app, f.config.shared.appOrigin)
 const link = (profile: string, recover = false) => createSetupToken(f.db.pool, profile, recover)
+
+/** The first half of a registration through a link: options and the authenticator's answer. `verify` sends it. */
+async function startRegistration(token: string) {
+  const browser = newBrowser()
+  const options = await browser.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: token } })
+  expect(options.status).toBe(200)
+  const response = new Authenticator().create(f.config.shared.appOrigin, await options.json())
+  return {
+    browser,
+    verify: () => browser.request('POST', '/api/auth/passkey/verify-registration', { body: { response, createSession: true } }),
+  }
+}
+
+/** Waits until `count` other connections to the database wait on a lock. */
+async function waitForLockWaiters(client: pg.Client, count: number): Promise<void> {
+  for (let tries = 0; tries < 200; tries++) {
+    const result = await client.query(
+      `SELECT count(*)::int AS n FROM pg_stat_activity
+       WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`,
+    )
+    if (result.rows[0].n >= count) return
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  throw new Error(`fewer than ${count} connections waited on a lock`)
+}
 
 describe('setup links', () => {
   it('a link enrols a passkey and signs the browser in', async () => {
@@ -38,29 +64,41 @@ describe('setup links', () => {
 
   it('the same link a second time fails even after the registration options were fetched while it was unused', async () => {
     // Both browsers get options while the token is unused; only the first
-    // verification may succeed. This is the check under the lock, in the
-    // transaction, and not the one when the options were made.
+    // verification may succeed. This is the check in the transaction, not
+    // the one when the options were made.
     const token = await link('alice')
-    const first = newBrowser()
-    const second = newBrowser()
-    const firstAuthenticator = new Authenticator()
-    const secondAuthenticator = new Authenticator()
-    const firstOptions = await first.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: token } })
-    const secondOptions = await second.request('GET', '/api/auth/passkey/generate-register-options', { query: { context: token } })
-    expect(firstOptions.status).toBe(200)
-    expect(secondOptions.status).toBe(200)
-    const origin = f.config.shared.appOrigin
-    const firstResponse = firstAuthenticator.create(origin, await firstOptions.json())
-    const secondResponse = secondAuthenticator.create(origin, await secondOptions.json())
-
-    // At the same time, on two connections.
-    const results = await Promise.all([
-      first.request('POST', '/api/auth/passkey/verify-registration', { body: { response: firstResponse, createSession: true } }),
-      second.request('POST', '/api/auth/passkey/verify-registration', { body: { response: secondResponse, createSession: true } }),
-    ])
-    expect(results.map((result) => result.status).sort()).toEqual([200, 401])
-    const refusal = results.find((result) => result.status === 401)!
+    const [first, second] = await Promise.all([startRegistration(token), startRegistration(token)])
+    expect((await first.verify()).status).toBe(200)
+    const refusal = await second.verify()
+    expect(refusal.status).toBe(401)
     expect(await refusal.json()).toMatchObject({ message: 'not allowed' })
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+    expect(await countRows(f, 'session')).toBe(1)
+  })
+
+  it('two registrations with one link at the same moment: exactly one succeeds', async () => {
+    const token = await link('alice')
+    const [first, second] = await Promise.all([startRegistration(token), startRegistration(token)])
+
+    // Make both verifications overlap for certain: hold a lock on the token
+    // rows from outside, which each registration needs when it marks the
+    // tokens used. Release it only when both requests are waiting on a lock.
+    // With the profile lock in place, one waits for the token rows and the
+    // other for the profile; without it, both would read the token as unused
+    // and both would succeed.
+    const blocker = new pg.Client({ connectionString: f.db.url })
+    await blocker.connect()
+    try {
+      await blocker.query('BEGIN')
+      await blocker.query(`SELECT 1 FROM setup_tokens WHERE profile = 'alice' FOR UPDATE`)
+      const results = Promise.all([first.verify(), second.verify()])
+      await waitForLockWaiters(blocker, 2)
+      await blocker.query('COMMIT')
+      const statuses = (await results).map((result) => result.status).sort()
+      expect(statuses).toEqual([200, 401])
+    } finally {
+      await blocker.end()
+    }
     expect(await passkeysOf(f, 'alice')).toBe(1)
     expect(await countRows(f, 'session')).toBe(1)
   })
@@ -108,6 +146,20 @@ describe('setup links', () => {
     const response = await registerPasskey(newBrowser(), new Authenticator(), { token: second })
     expect(response.status).toBe(401)
     expect(await passkeysOf(f, 'alice')).toBe(1)
+  })
+
+  it('an ordinary link whose options were made before the profile had a passkey is refused once it has one', async () => {
+    const early = await link('alice')
+    const pending = await startRegistration(early)
+    await enrol(f.app, f.db.pool, f.config, 'alice')
+    // Enrolling used every link of the profile, so `early` is used already.
+    // Mark it unused again, as if it had been made after the enrolment, to
+    // check the passkey count on its own.
+    await f.db.pool.query('UPDATE setup_tokens SET used_at = NULL WHERE token_hash = $1', [hashSetupToken(early)])
+    const response = await pending.verify()
+    expect(response.status).toBe(401)
+    expect(await passkeysOf(f, 'alice')).toBe(1)
+    expect(await unusedTokens(f, 'alice')).toBe(1)
   })
 
   it('using a link of one profile does not touch the links of another', async () => {
