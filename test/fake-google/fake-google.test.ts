@@ -335,6 +335,9 @@ describe('the OAuth server', () => {
     expect(ok.body.access_token).not.toBe(body.access_token)
     expect(ok.body.refresh_token).toBeUndefined()
     fake.switches.refresh = 'invalid_grant'
-    expect(await refresh()).toEqual({ status: 400, body: { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' } })
+    expect(await refresh()).toEqual({
+      status: 400,
+      body: { error: 'invalid_grant', error_description: expect.stringMatching(/^Token has been expired or revoked\. \[desc-/) },
+    })
   })
 })
