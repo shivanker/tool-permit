@@ -30,6 +30,8 @@ import { callTool } from './upstream.ts'
  * its call.
  */
 export const RUN_DEADLINE_MS = 90_000
+/** A run stops reading an answer this long after it began, so that it can store the outcome before the lease (120 s) ends. */
+const RUN_END_MS = 110_000
 
 export async function runCall(
   ctx: ExecuteContext,
@@ -90,7 +92,7 @@ export async function runCall(
       const { connectionId, generation } = run
       // The claim read the arguments through this kind's parse().
       const request = run.arguments as NormalisedRequest
-      await finish(await callApi(ctx, { profile, connectionId, kind, generation, request, beforeSend }))
+      await finish(await callApi(ctx, { profile, connectionId, kind, generation, request, beforeSend, endsAt: startedAt + RUN_END_MS }))
       return
     }
 

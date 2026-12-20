@@ -61,6 +61,12 @@ export interface ApiCall {
   request: NormalisedRequest
   /** The dispatch mark, awaited immediately before the request. false: nothing is sent. */
   beforeSend: () => Promise<boolean>
+  /**
+   * This process's clock at the end of the run, a little before the claim's
+   * lease ends. The answer is read until then at the latest, so that a
+   * request sent late in the run still has its outcome stored.
+   */
+  endsAt: number
 }
 
 export async function callApi(
@@ -98,7 +104,14 @@ export async function callApi(
     response = await sendOnce(
       url,
       // The body is counted in readBody, which keeps what came before the limit.
-      { method: request.method, headers, body: request.body, maxBytes: Number.POSITIVE_INFINITY, deadlineMs, idleTimeout: false },
+      {
+        method: request.method,
+        headers,
+        body: request.body,
+        maxBytes: Number.POSITIVE_INFINITY,
+        deadlineMs: Math.min(deadlineMs, call.endsAt - Date.now()),
+        idleTimeout: false,
+      },
       progress,
     )
   } catch (error) {

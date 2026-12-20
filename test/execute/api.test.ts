@@ -94,7 +94,7 @@ function call(options: { deadlineMs?: number; shared?: Partial<SharedConfig>; re
   const ctx = createExecuteContext({ ...deps, config: { ...deps.config, ...options.shared } }, h.config.execute)
   const request: NormalisedRequest = { method: 'GET', host: 'api.github.com', path: '/user', query: '', headers: {}, body: null, ...options.request }
   const generation = options.generation ?? 2
-  return callApi(ctx, { profile: 'alice', connectionId: connections[kind], kind: keyKindOf(kind), generation, request, beforeSend: async () => true }, options.deadlineMs)
+  return callApi(ctx, { profile: 'alice', connectionId: connections[kind], kind: keyKindOf(kind), generation, request, beforeSend: async () => true, endsAt: Date.now() + 110_000 }, options.deadlineMs)
 }
 const textOf = (outcome: Outcome): string => {
   if (outcome.kind !== 'succeeded') throw new Error(`not succeeded: ${JSON.stringify(outcome)}`)
