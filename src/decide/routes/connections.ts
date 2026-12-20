@@ -41,6 +41,8 @@ const CONNECT_STATUS: Record<ConnectError['code'], ContentfulStatusCode> = {
   no_such_flow: 400,
   other_account: 409,
   provider_refused: 400,
+  wrong_kind: 409,
+  invalid_key: 400,
   failed: 400,
 }
 

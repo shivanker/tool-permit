@@ -36,7 +36,7 @@ beforeAll(async () => {
   const notYet = async (): Promise<never> => {
     throw new Error('not in this test')
   }
-  const executor: Executor = { run: runner.run, startConnect: notYet, finishConnect: notYet, refreshTools: notYet, forget: notYet }
+  const executor: Executor = { run: runner.run, startConnect: notYet, finishConnect: notYet, setKey: notYet, refreshTools: notYet, forget: notYet }
   const app = createApp({ config, pool: db.pool, log: createLogger(() => {}), executor })
   http = await startHttp(app)
 })

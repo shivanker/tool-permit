@@ -290,6 +290,10 @@ export type ConnectErrorCode =
   | 'other_account'
   /** 400: the OAuth server refused (for example the owner pressed "Cancel"). */
   | 'provider_refused'
+  /** 409: a key for a kind that signs in, or a sign-in for a kind that uses a key. */
+  | 'wrong_kind'
+  /** 400: the key does not have the shape of this kind's keys. */
+  | 'invalid_key'
   /** 400: the sign-in failed for another reason. Start again. */
   | 'failed'
 

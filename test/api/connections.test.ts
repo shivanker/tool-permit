@@ -143,6 +143,8 @@ describe('signing in at the tool server', () => {
       no_such_flow: 400,
       other_account: 409,
       provider_refused: 400,
+      wrong_kind: 409,
+      invalid_key: 400,
       failed: 400,
     }
     for (const [code, status] of Object.entries(expected) as [ConnectError['code'], number][]) {

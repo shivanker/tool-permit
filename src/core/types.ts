@@ -58,18 +58,36 @@ export interface Executor {
   startConnect(profile: string, connectionId: string, sessionId: string): Promise<{ authorizationUrl: string }>
   /** Finishes a sign-in with the query that the OAuth server sent back. Throws ConnectError if it cannot. */
   finishConnect(profile: string, sessionId: string, query: URLSearchParams): Promise<{ connectionId: string }>
+  /**
+   * Stores the key of an API connection and makes it `connected`. `account` is
+   * the owner's label for it. Throws ConnectError if it cannot.
+   */
+  setKey(profile: string, connectionId: string, key: ApiKeyInput, account: string | null): Promise<void>
   /** Fetches the tool server's tool list and records definitions that changed. */
   refreshTools(profile: string, connectionId: string): Promise<void>
-  /** Deletes the connection's stored tokens. */
+  /** Deletes the connection's stored tokens or key. */
   forget(profile: string, connectionId: string): Promise<void>
 }
 
 /** The part of the executor that the submit module gets: agent-facing code can run a call and nothing else. */
 export type Runner = Pick<Executor, 'run'>
 
-/** A sign-in that could not start or finish. `code` is safe to show; it never holds a token. */
+/** A key that the owner stores for an API connection: a token, or for AWS an access key. */
+export type ApiKeyInput = { token: string } | { accessKeyId: string; secretAccessKey: string }
+
+/** A sign-in that could not start or finish, or a key that was not stored. `code` is safe to show; it never holds a token or a key. */
 export class ConnectError extends Error {
-  readonly code: 'not_configured' | 'no_such_connection' | 'no_such_flow' | 'other_account' | 'provider_refused' | 'failed'
+  readonly code:
+    | 'not_configured'
+    | 'no_such_connection'
+    | 'no_such_flow'
+    | 'other_account'
+    | 'provider_refused'
+    /** A key for a kind that signs in, or a sign-in for a kind that uses a key. */
+    | 'wrong_kind'
+    /** The key does not have the shape of this kind's keys. */
+    | 'invalid_key'
+    | 'failed'
 
   constructor(code: ConnectError['code'], message: string) {
     super(message)
@@ -82,6 +100,8 @@ export interface ToolResult {
   content: unknown[]
   structuredContent?: unknown
   isError?: boolean
+  /** Set only on an answer to an agent (src/submit/answers.ts). A tool server's own is never passed on. */
+  _meta?: Record<string, unknown>
 }
 
 /**

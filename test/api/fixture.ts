@@ -16,7 +16,7 @@ import { createApp } from '../../src/create-app.ts'
 import { type Call, type ClaimedRun, claimCall, createCall, finishCall, markDispatched } from '../../src/core/calls.ts'
 import { createLogger } from '../../src/core/log.ts'
 import { type Notifier, type PushSender, type PushTarget, createNotifier } from '../../src/core/notify.ts'
-import { type ConnectError, type Deps, type Executor, type Outcome } from '../../src/core/types.ts'
+import type { ApiKeyInput, ConnectError, Deps, Executor, Outcome } from '../../src/core/types.ts'
 import type { RequestOptions } from 'web-push'
 import { createAuth } from '../../src/decide/auth.ts'
 import { createDecideRoutes } from '../../src/decide/routes.ts'
@@ -45,9 +45,10 @@ export class FakeExecutor implements Executor {
   readonly outcomes: Outcome[] = []
   readonly startConnects: { profile: string; connectionId: string; sessionId: string }[] = []
   readonly finishConnects: { profile: string; sessionId: string; query: string }[] = []
+  readonly setKeys: { profile: string; connectionId: string; key: ApiKeyInput; account: string | null }[] = []
   readonly refreshes: { profile: string; connectionId: string }[] = []
   readonly forgets: { profile: string; connectionId: string }[] = []
-  /** If set, the next connect, finish or refresh throws it (once). */
+  /** If set, the next connect, finish, key or refresh throws it (once). */
   connectError: ConnectError | null = null
 
   constructor(deps: Deps) {
@@ -83,6 +84,11 @@ export class FakeExecutor implements Executor {
     this.finishConnects.push({ profile, sessionId, query: query.toString() })
     this.takeError()
     return { connectionId: query.get('connection') ?? '' }
+  }
+
+  async setKey(profile: string, connectionId: string, key: ApiKeyInput, account: string | null) {
+    this.setKeys.push({ profile, connectionId, key, account })
+    this.takeError()
   }
 
   async refreshTools(profile: string, connectionId: string) {

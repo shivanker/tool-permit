@@ -15,7 +15,7 @@
 
 import type { ExecuteConfig } from '../config.ts'
 import { errorName } from '../core/log.ts'
-import type { Deps, Executor } from '../core/types.ts'
+import { ConnectError, type Deps, type Executor } from '../core/types.ts'
 import type { ExecuteContext } from './context.ts'
 import { googleEndpoints } from './google.ts'
 import { finishConnect, startConnect } from './oauth.ts'
@@ -59,6 +59,10 @@ export function createExecutor(deps: Deps, config: ExecuteConfig): Executor {
         deps.log.warn('execute.tools_not_refreshed', { profile, connection: result.connectionId, error: errorName(error) })
       })
       return result
+    },
+    // A placeholder: src/execute/key.ts replaces it.
+    setKey: async () => {
+      throw new ConnectError('failed', 'storing a key is not built yet')
     },
     refreshTools: async (profile, connectionId) => {
       await refreshTools(ctx, profile, connectionId)

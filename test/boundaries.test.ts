@@ -122,11 +122,11 @@ describe('the module boundary', () => {
     expect(text(join(src, 'core/prune.ts'))).not.toMatch(/\bstatus\s*=\s*'/)
   })
 
-  it('the executor that the other modules get has exactly the five Executor methods, and no way to send a call directly', () => {
+  it('the executor that the other modules get has exactly the six Executor methods, and no way to send a call directly', () => {
     const config = testConfig('postgres://unused@127.0.0.1:1/unused')
     const deps = { config: config.shared, pool: {} as Deps['pool'], log: {} as Deps['log'] }
     const executor = createExecutor(deps, config.execute)
-    expect(Object.keys(executor).sort()).toEqual(['finishConnect', 'forget', 'refreshTools', 'run', 'startConnect'])
+    expect(Object.keys(executor).sort()).toEqual(['finishConnect', 'forget', 'refreshTools', 'run', 'setKey', 'startConnect'])
     expect(Object.getPrototypeOf(executor)).toBe(Object.prototype)
   })
 
