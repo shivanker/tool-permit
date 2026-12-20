@@ -2,11 +2,12 @@
 // (test/boundaries.test.ts checks this).
 //
 // A connection's OAuth tokens are one sealed JSON value, sealed with the vault
-// key. The associated data names the profile, the connection, the kind and the
+// key. So is the key of an API connection, under the kind `api_key`. The
+// associated data names the profile, the connection, the kind and the
 // generation, so a value copied to another connection, or kept from an
 // earlier sign-in, does not open.
 //
-// Generations: each sign-in adds one to `connections.generation` and writes
+// Generations: each sign-in, and each key stored, adds one to `connections.generation` and writes
 // the tokens under the new number. A refresh writes only under the generation
 // its tokens were read with, so a refresh that finishes after a new sign-in
 // cannot overwrite the new tokens. See docs/design.md, "Connecting Google".
@@ -18,9 +19,12 @@
 import type { OAuthDiscoveryState, OAuthTokens } from '@modelcontextprotocol/client'
 import { bumpPolicyVersion } from '../core/policy.ts'
 import { associatedData, open, seal } from '../core/seal.ts'
+import type { ApiKeyInput } from '../core/types.ts'
 import { type Client, type Pool, type Queryable, tx } from '../db.ts'
 
 const KIND = 'oauth_tokens'
+const KEY_KIND = 'api_key'
+type SecretKind = typeof KIND | typeof KEY_KIND
 
 /** What is stored for a connection. */
 export interface StoredTokens {
@@ -29,8 +33,56 @@ export interface StoredTokens {
   discovery: OAuthDiscoveryState | null
 }
 
-function sealTokens(vaultKey: Buffer, profile: string, connectionId: string, generation: number, value: StoredTokens): Buffer {
-  return seal(vaultKey, JSON.stringify(value), associatedData.secret(profile, connectionId, KIND, generation))
+function sealSecret(vaultKey: Buffer, profile: string, connectionId: string, kind: SecretKind, generation: number, value: unknown): Buffer {
+  return seal(vaultKey, JSON.stringify(value), associatedData.secret(profile, connectionId, kind, generation))
+}
+
+/** A connection's secret of one kind, or null if there is none or it does not open. The caller checks its shape. */
+async function readSecret(
+  db: Queryable,
+  vaultKey: Buffer,
+  profile: string,
+  connectionId: string,
+  kind: SecretKind,
+): Promise<{ generation: number; revision: number; value: unknown } | null> {
+  const result = await db.query<{ generation: number; revision: number; sealed: Buffer }>(
+    'SELECT generation, revision, sealed FROM secrets WHERE connection_id = $1 AND profile = $2 AND kind = $3',
+    [connectionId, profile, kind],
+  )
+  const row = result.rows[0]
+  if (row === undefined) return null
+  try {
+    const text = open(vaultKey, row.sealed, associatedData.secret(profile, connectionId, kind, row.generation)).toString('utf8')
+    return { generation: row.generation, revision: row.revision, value: JSON.parse(text) }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Writes a secret under its new generation, in place of the one of any older
+ * generation. Called inside the transaction that moves the connection to that
+ * generation, which holds the connection's row lock.
+ */
+async function publishSecret(
+  client: Client,
+  vaultKey: Buffer,
+  profile: string,
+  connectionId: string,
+  kind: SecretKind,
+  generation: number,
+  value: unknown,
+): Promise<void> {
+  const result = await client.query(
+    `INSERT INTO secrets (connection_id, profile, kind, generation, sealed)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (connection_id, kind) DO UPDATE
+       SET generation = EXCLUDED.generation, sealed = EXCLUDED.sealed, revision = secrets.revision + 1,
+           updated_at = clock_timestamp()
+       WHERE secrets.profile = EXCLUDED.profile AND secrets.generation < EXCLUDED.generation`,
+    [connectionId, profile, kind, generation, sealSecret(vaultKey, profile, connectionId, kind, generation, value)],
+  )
+  if (result.rowCount !== 1) throw new Error('a secret of this or a newer generation is already stored')
 }
 
 /**
@@ -44,29 +96,14 @@ export async function readTokens(
   profile: string,
   connectionId: string,
 ): Promise<{ generation: number; revision: number; value: StoredTokens } | null> {
-  const result = await db.query<{ generation: number; revision: number; sealed: Buffer }>(
-    'SELECT generation, revision, sealed FROM secrets WHERE connection_id = $1 AND profile = $2 AND kind = $3',
-    [connectionId, profile, KIND],
-  )
-  const row = result.rows[0]
-  if (row === undefined) return null
-  let value: StoredTokens
-  try {
-    value = JSON.parse(
-      open(vaultKey, row.sealed, associatedData.secret(profile, connectionId, KIND, row.generation)).toString('utf8'),
-    ) as StoredTokens
-  } catch {
-    return null
-  }
+  const stored = await readSecret(db, vaultKey, profile, connectionId, KIND)
+  if (stored === null) return null
+  const value = stored.value as StoredTokens
   if (typeof value?.tokens?.access_token !== 'string') return null
-  return { generation: row.generation, revision: row.revision, value }
+  return { ...stored, value }
 }
 
-/**
- * Writes the tokens of a new sign-in under its new generation. Called inside
- * the transaction that publishes the sign-in, which holds the connection's
- * row lock. Replaces the tokens of any older generation.
- */
+/** Writes the tokens of a new sign-in under its new generation (see publishSecret). */
 export async function publishTokens(
   client: Client,
   vaultKey: Buffer,
@@ -75,16 +112,31 @@ export async function publishTokens(
   generation: number,
   value: StoredTokens,
 ): Promise<void> {
-  const result = await client.query(
-    `INSERT INTO secrets (connection_id, profile, kind, generation, sealed)
-     VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (connection_id, kind) DO UPDATE
-       SET generation = EXCLUDED.generation, sealed = EXCLUDED.sealed, revision = secrets.revision + 1,
-           updated_at = clock_timestamp()
-       WHERE secrets.profile = EXCLUDED.profile AND secrets.generation < EXCLUDED.generation`,
-    [connectionId, profile, KIND, generation, sealTokens(vaultKey, profile, connectionId, generation, value)],
-  )
-  if (result.rowCount !== 1) throw new Error('the tokens of a newer sign-in are already stored')
+  await publishSecret(client, vaultKey, profile, connectionId, KIND, generation, value)
+}
+
+/** The stored key of an API connection and its generation, or null: as readTokens, what does not open counts as none. */
+export async function readKey(
+  db: Queryable,
+  vaultKey: Buffer,
+  profile: string,
+  connectionId: string,
+): Promise<{ generation: number; value: ApiKeyInput } | null> {
+  const stored = await readSecret(db, vaultKey, profile, connectionId, KEY_KIND)
+  // Only setKey writes this kind, after it checked the shape.
+  return stored === null ? null : { generation: stored.generation, value: stored.value as ApiKeyInput }
+}
+
+/** Writes a new key under its new generation (see publishSecret). */
+export async function publishKey(
+  client: Client,
+  vaultKey: Buffer,
+  profile: string,
+  connectionId: string,
+  generation: number,
+  value: ApiKeyInput,
+): Promise<void> {
+  await publishSecret(client, vaultKey, profile, connectionId, KEY_KIND, generation, value)
 }
 
 /** What became of a refresh that was to be saved. */
@@ -113,7 +165,7 @@ export async function saveRefresh(
   revision: number,
   value: StoredTokens,
 ): Promise<SaveResult> {
-  const sealed = sealTokens(vaultKey, profile, connectionId, generation, value)
+  const sealed = sealSecret(vaultKey, profile, connectionId, KIND, generation, value)
   const connection = await client.query<{ generation: number; status: string }>(
     'SELECT generation, status FROM connections WHERE id = $1 AND profile = $2 FOR SHARE',
     [connectionId, profile],
@@ -197,7 +249,7 @@ export async function tokensCurrent(db: Queryable, profile: string, connectionId
 }
 
 /**
- * Deletes the connection's stored tokens and moves its generation on, in one
+ * Deletes the connection's stored tokens or key and moves its generation on, in one
  * transaction. The new generation is what a run's dispatch mark sees (it
  * cannot read `secrets`): a run that read the old tokens before this commits
  * is refused at its mark, so nothing goes out with tokens the owner removed.
