@@ -132,6 +132,8 @@ export function sampleCall(more: Partial<CallDetail> = {}): CallDetail {
     account: 'sam@example.com',
     tool: 'send_message',
     card: 'mail',
+    request: null,
+    httpStatus: null,
     status: 'pending',
     decidedBy: null,
     decidedAt: null,

@@ -22,8 +22,9 @@ import {
 } from '../../core/calls.ts'
 import { parseHexHash } from '../../core/hash.ts'
 import { errorName } from '../../core/log.ts'
-import type { Deps, Executor } from '../../core/types.ts'
-import type { CallDetail, CallList, CallSummary } from '../api-types.ts'
+import { REQUEST_TOOL } from '../../core/request.ts'
+import type { Deps, Executor, ToolResult } from '../../core/types.ts'
+import type { CallDetail, CallList, CallSummary, RequestArguments } from '../api-types.ts'
 import { type OwnerEnv, notFound, readBody, refuse, sessionOf } from './http.ts'
 
 const listQuery = z.strictObject({
@@ -48,10 +49,10 @@ export function callRoutes(deps: Deps, executor: Executor): Hono<OwnerEnv> {
     if (!query.success) throw refuse(400, 'invalid_body', 'query: view must be open or history')
     let answer: CallList
     if (query.data.view === 'open') {
-      answer = { calls: (await listOpenCalls(deps, profile)).map(toSummary), nextBefore: null }
+      answer = { calls: (await listOpenCalls(deps, profile)).map((call) => toListed(deps, call)), nextBefore: null }
     } else {
       const page = await listHistory(deps, profile, { before: query.data.before ?? null })
-      answer = { calls: page.calls.map(toSummary), nextBefore: page.nextBefore }
+      answer = { calls: page.calls.map((call) => toListed(deps, call)), nextBefore: page.nextBefore }
     }
     return c.json(answer)
   })
@@ -122,15 +123,42 @@ async function detailAfter(deps: Deps, profile: string, id: string): Promise<Cal
   return toDetail(deps, call)
 }
 
-function toSummary(call: Call): CallSummary {
+/**
+ * Opens one sealed column. One that does not open is shown as null and logged
+ * by name; the rest of the card still shows.
+ */
+function opened<T>(deps: Deps, call: Call, column: string, open: (key: Buffer, call: Call) => T | null): T | null {
+  try {
+    return open(deps.config.historyKey, call)
+  } catch (error) {
+    deps.log.error('call_column_unreadable', { profile: call.profile, call: call.id, column, error: errorName(error) })
+    return null
+  }
+}
+
+/** A call in a list. Only a request's arguments and result are opened for it. */
+function toListed(deps: Deps, call: Call): CallSummary {
+  if (call.tool !== REQUEST_TOOL) return toSummary(call, null, null)
+  return toSummary(call, opened(deps, call, 'args_sealed', openCallArguments), opened(deps, call, 'result_sealed', openCallResult))
+}
+
+function toSummary(call: Call, args: Record<string, unknown> | null, result: ToolResult | null): CallSummary {
+  // Only the kinds that use a key have this tool.
+  const isRequest = call.tool === REQUEST_TOOL
+  let request: CallSummary['request'] = null
+  if (isRequest && args !== null) {
+    const { method, host, path } = args as RequestArguments
+    request = { method, host, path }
+  }
   return {
     id: call.id,
     agent: call.agentName,
     connection: call.connectionName,
     account: call.account,
     tool: call.tool,
-    // M1's catalogue has one card: every tool is a mail tool.
-    card: 'mail',
+    card: isRequest ? 'request' : 'mail',
+    request,
+    httpStatus: isRequest && result !== null ? httpStatusOf(result) : null,
     status: call.status,
     decidedBy: call.decidedBy,
     decidedAt: iso(call.decidedAt),
@@ -143,53 +171,40 @@ function toSummary(call: Call): CallSummary {
   }
 }
 
+/** The status in the result of a request: one text block whose first line is `HTTP <status>`. */
+function httpStatusOf(result: ToolResult): number | null {
+  const [block, ...more] = result.content as { type?: unknown; text?: unknown }[]
+  if (more.length > 0 || block?.type !== 'text' || typeof block.text !== 'string') return null
+  const status = /^HTTP ([0-9]{3})(?:\n|$)/.exec(block.text)?.[1]
+  return status === undefined ? null : Number(status)
+}
+
 /**
- * The full card. A sealed column that does not open is shown as null and
- * logged by name; the rest of the card still shows. Such a call cannot run:
- * the claim opens the arguments again and fails the call if they do not open.
+ * The full card. A call whose arguments do not open cannot run: the claim
+ * opens them again and fails the call if they do not open.
  */
 function toDetail(deps: Deps, call: Call): CallDetail {
-  const key = deps.config.historyKey
-  const unreadable = (column: string, error: unknown) => {
-    deps.log.error('call_column_unreadable', { profile: call.profile, call: call.id, column, error: errorName(error) })
-  }
-
-  let args: CallDetail['arguments'] = null
-  try {
-    args = openCallArguments(key, call)
-  } catch (error) {
-    unreadable('args_sealed', error)
-  }
-
-  let result: CallDetail['result'] = null
-  try {
-    result = openCallResult(key, call)
-  } catch (error) {
-    unreadable('result_sealed', error)
-  }
+  const args = opened(deps, call, 'args_sealed', openCallArguments)
+  const result = opened(deps, call, 'result_sealed', openCallResult)
 
   // The form is stored after the owner answered it too (the retry needs it),
   // but it is a form to answer only while the call is `needs_confirmation`.
   let confirmation: CallDetail['confirmation'] = null
   if (call.status === 'needs_confirmation' && call.confirmationId !== null) {
-    try {
-      const form = openCallConfirmation(key, call)
-      if (form !== null) {
-        confirmation = {
-          id: call.confirmationId,
-          message: form.message,
-          question: form.question,
-          allowLabel: form.allowLabel,
-          round: call.rounds,
-        }
+    const form = opened(deps, call, 'confirmation_sealed', openCallConfirmation)
+    if (form !== null) {
+      confirmation = {
+        id: call.confirmationId,
+        message: form.message,
+        question: form.question,
+        allowLabel: form.allowLabel,
+        round: call.rounds,
       }
-    } catch (error) {
-      unreadable('confirmation_sealed', error)
     }
   }
 
   return {
-    ...toSummary(call),
+    ...toSummary(call, args, result),
     bindingHash: call.bindingHash.toString('hex'),
     arguments: args,
     confirmation,

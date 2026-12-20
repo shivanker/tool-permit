@@ -48,7 +48,9 @@ export interface CallSummary {
   connection: string
   account: string | null
   tool: string
-  card: 'mail'
+  card: 'mail' | 'request'
+  request: { method: string; host: string; path: string } | null
+  httpStatus: number | null
   status: CallStatus
   decidedBy: 'owner' | 'rule' | null
   decidedAt: string | null

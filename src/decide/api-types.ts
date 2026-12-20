@@ -9,6 +9,7 @@
 
 import type { CatalogueKind, ConnectionKind } from '../core/catalogue.ts'
 import type { Match } from '../core/patterns.ts'
+import type { NormalisedRequest } from '../core/request.ts'
 import type { CallStatus, RuleAction } from '../core/types.ts'
 
 export interface ApiError {
@@ -41,12 +42,19 @@ export interface CallSummary {
   agent: string
   /** The connection's name. */
   connection: string
-  /** The address of the account that the call acts as. */
+  /** The address of the account that the call acts as, or the owner's label for the key. */
   account: string | null
   /** The tool's name at the tool server, for example `send_message`. */
   tool: string
   /** Which card to show. */
-  card: 'mail'
+  card: 'mail' | 'request'
+  /**
+   * For the `request` card, where the request goes. Null for another card, if
+   * the arguments are no longer kept, or if a rule denied the call.
+   */
+  request: { method: string; host: string; path: string } | null
+  /** For the `request` card, the HTTP status that the service answered with, while the result is kept. */
+  httpStatus: number | null
   status: CallStatus
   decidedBy: 'owner' | 'rule' | null
   decidedAt: string | null
@@ -78,7 +86,7 @@ export interface CallDetail extends CallSummary {
   /** Must be sent back with an approval. */
   bindingHash: string
   /**
-   * The exact arguments. For the `mail` card: `{ to, cc?, bcc?, subject, body }`.
+   * The exact arguments: MailArguments or RequestArguments, by the card.
    * Null if they are no longer kept, or if a rule denied the call.
    */
   arguments: Record<string, unknown> | null
@@ -274,6 +282,13 @@ export interface MailArguments {
   subject: string
   body: string
 }
+
+/**
+ * `CallDetail.arguments` of a call on the `request` card: the request as it
+ * is sent, `{ method, host, path, query, headers, body }`. `query` is escaped
+ * text without the `?`, empty for none; `body` is null for none.
+ */
+export type RequestArguments = NormalisedRequest
 
 /** GET /api/cron/daily (the daily job; needs the cron secret, not a session): what each step changed. */
 export interface DailyJobAnswer {

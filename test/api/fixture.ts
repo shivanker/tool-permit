@@ -22,6 +22,7 @@ import { createAuth } from '../../src/decide/auth.ts'
 import { createDecideRoutes } from '../../src/decide/routes.ts'
 import { syncProfiles } from '../../src/migrate.ts'
 import { testConfig } from '../helpers/config.ts'
+import { makeApiConnection } from '../helpers/api-connection.ts'
 import { type TestDatabase, createTestDatabase } from '../helpers/db.ts'
 import { Browser, type Enrolled, enrol } from '../helpers/login.ts'
 import { SEND_ARGS, grant, makeAgent, makeConnection } from '../core/fixtures.ts'
@@ -226,6 +227,16 @@ export async function makeHeldCall(f: ApiFixture, profile: string, args: unknown
   const connection = await makeConnection(f.db.pool, f.deps, profile, uniqueName('gmail'))
   await grant(f.db.pool, profile, agentId, connection.id)
   const result = await createCall(f.deps, { profile, agentId, connectionId: connection.id, tool: 'send_message', arguments: args })
+  if (!result.ok) throw new Error(`createCall refused: ${result.reason}`)
+  return { call: result.call, agentId, connectionId: connection.id }
+}
+
+/** The same for a connection of the kind `github` and a call of its tool `request`. */
+export async function makeHeldRequest(f: ApiFixture, profile: string, args: unknown): Promise<HeldCall> {
+  const agentId = await makeAgent(f.db.pool, profile, uniqueName('agent'))
+  const connection = await makeApiConnection(f.db.pool, profile, uniqueName('github'), 'github')
+  await grant(f.db.pool, profile, agentId, connection.id)
+  const result = await createCall(f.deps, { profile, agentId, connectionId: connection.id, tool: 'request', arguments: args })
   if (!result.ok) throw new Error(`createCall refused: ${result.reason}`)
   return { call: result.call, agentId, connectionId: connection.id }
 }

@@ -3,13 +3,14 @@
 // states are real. Guarantees 1, 2, 9, 12 and 23 as the owner's API shows them.
 
 import { randomUUID } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
-import { approveCall } from '../../src/core/calls.ts'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { type Call, approveCall, createCall } from '../../src/core/calls.ts'
 import { associatedData, seal } from '../../src/core/seal.ts'
-import type { Confirmation } from '../../src/core/types.ts'
+import type { Confirmation, Outcome } from '../../src/core/types.ts'
 import type { CallDetail, CallList } from '../../src/decide/api-types.ts'
 import { SEND_ARGS, separateClient, waitForLockWaiters } from '../core/fixtures.ts'
-import { RESULT_TEXT, json, makeHeldCall, useApiFixture } from './fixture.ts'
+import { addPatternRule } from '../helpers/api-connection.ts'
+import { RESULT_TEXT, json, makeHeldCall, makeHeldRequest, useApiFixture } from './fixture.ts'
 
 const f = useApiFixture()
 
@@ -37,6 +38,8 @@ describe('the queue and the card', () => {
       account: 'owner@example.com',
       tool: 'send_message',
       card: 'mail',
+      request: null,
+      httpStatus: null,
       status: 'pending',
       decidedBy: null,
       decidedAt: null,
@@ -104,6 +107,91 @@ describe('the queue and the card', () => {
     expect(approved.status).toBe('failed')
     expect(approved.error).toBe('recheck:arguments')
     expect(sentFor(call.id)).toEqual([])
+  })
+})
+
+describe('a call of the tool request', () => {
+  const ISSUE = { method: 'POST', path: '/repos/o/r/issues?notify=a%20private%20query', json: { title: 'a private title' } }
+  const REQUEST = {
+    method: 'POST',
+    host: 'api.github.com',
+    path: '/repos/o/r/issues',
+    query: 'notify=a%20private%20query',
+    headers: { 'content-type': 'application/json' },
+    body: '{"title":"a private title"}',
+  }
+  const WHERE = { method: 'POST', host: 'api.github.com', path: '/repos/o/r/issues' }
+  beforeAll(() => {
+    f.secrets.push('a private title', 'a%20private%20query', '/repos/o/r/issues', 'a private answer')
+  })
+  const listed = async (view: string, id: string) =>
+    (await json<CallList>(await f.alice.browser.request('GET', '/api/calls', { query: { view } }))).calls.find((item) => item.id === id)
+  const answer = (...texts: string[]): Outcome => ({ kind: 'succeeded', result: { content: texts.map((text) => ({ type: 'text', text })) } })
+  const approve = async (call: Call) =>
+    json<CallDetail>(await post(`/api/calls/${call.id}/approve`, { bindingHash: call.bindingHash.toString('hex') }))
+
+  it('the list shows its method, host and path and no more of it, and the card shows the request as it is sent', async () => {
+    const { call } = await makeHeldRequest(f, 'alice', ISSUE)
+    const summary = await listed('open', call.id)
+    expect(summary).toMatchObject({ tool: 'request', card: 'request', account: 'test key', request: WHERE, httpStatus: null })
+    expect(JSON.stringify(summary)).not.toContain('private')
+    expect(await card(call.id)).toEqual({
+      ...summary,
+      bindingHash: call.bindingHash.toString('hex'),
+      arguments: REQUEST,
+      confirmation: null,
+      result: null,
+      resultExpired: false,
+    })
+  })
+
+  it.each([200, 403, 503])('guarantee 37: once it ran, the list and the card show the status %i', async (status) => {
+    const { call } = await makeHeldRequest(f, 'alice', ISSUE)
+    const text = `HTTP ${status}\ncontent-type: text/plain\n\na private answer`
+    f.executor.outcomes.push(answer(text))
+    const detail = await approve(call)
+    expect(detail).toMatchObject({ status: 'succeeded', httpStatus: status, result: { content: [{ type: 'text', text }] } })
+    const summary = await listed('history', call.id)
+    expect(summary).toMatchObject({ status: 'succeeded', request: WHERE, httpStatus: status })
+    expect(JSON.stringify(summary)).not.toContain('private')
+  })
+
+  it('a result of another form has no status: nothing is made up', async () => {
+    for (const outcome of [answer('200'), answer('HTTP 2000\n'), answer(' HTTP 200\n'), answer('HTTP 200\n', 'more'), answer()]) {
+      const { call } = await makeHeldRequest(f, 'alice', ISSUE)
+      f.executor.outcomes.push(outcome)
+      expect(await approve(call)).toMatchObject({ status: 'succeeded', httpStatus: null })
+    }
+  })
+
+  it('once the result and then the arguments are no longer kept, they are null', async () => {
+    const { call } = await makeHeldRequest(f, 'alice', ISSUE)
+    f.executor.outcomes.push(answer('HTTP 200\n\nok'))
+    await approve(call)
+    await f.db.pool.query(`UPDATE calls SET result_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [call.id])
+    expect(await listed('history', call.id)).toMatchObject({ request: WHERE, httpStatus: null })
+    await f.db.pool.query('UPDATE calls SET args_sealed = NULL WHERE id = $1', [call.id])
+    expect(await listed('history', call.id)).toMatchObject({ card: 'request', request: null, httpStatus: null })
+  })
+
+  it('a call that a rule denied shows no request', async () => {
+    const { agentId, connectionId } = await makeHeldRequest(f, 'alice', ISSUE)
+    await addPatternRule(f.db.pool, 'alice', { connectionId, match: { method: 'POST' }, action: 'deny' })
+    const denied = await createCall(f.deps, { profile: 'alice', agentId, connectionId, tool: 'request', arguments: ISSUE })
+    if (!denied.ok) throw new Error(denied.reason)
+    expect(await listed('history', denied.call.id)).toMatchObject({ card: 'request', status: 'denied', decidedBy: 'rule', request: null })
+    expect((await card(denied.call.id)).arguments).toBeNull()
+  })
+
+  it('arguments that do not open are null in the list too, and the other calls still show', async () => {
+    const broken = await makeHeldRequest(f, 'alice', ISSUE)
+    const fine = await makeHeldRequest(f, 'alice', ISSUE)
+    await f.db.pool.query('UPDATE calls SET args_sealed = $2 WHERE id = $1', [
+      broken.call.id,
+      seal(f.config.shared.historyKey, JSON.stringify(REQUEST), associatedData.call(randomUUID(), 'args')),
+    ])
+    expect(await listed('open', broken.call.id)).toMatchObject({ card: 'request', request: null })
+    expect(await listed('open', fine.call.id)).toMatchObject({ request: WHERE })
   })
 })
 
