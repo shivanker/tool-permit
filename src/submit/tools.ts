@@ -41,17 +41,19 @@ export async function listTools(deps: Deps, agent: Agent): Promise<ListedTool[]>
     [agent.profile, agent.id],
   )
   // All the rules that can match this agent, read once and resolved here
-  // with the same function the call store uses.
+  // with the same function the call store uses. A list has no request, so
+  // rules with patterns say nothing about it.
   const ruleRows = await queryWithin<{ agent_id: string | null; connection_id: string | null; tool: string | null; action: RuleAction }>(
     deps.pool,
     REQUEST_STATEMENT_TIMEOUT_MS,
-    'SELECT agent_id, connection_id, tool, action FROM rules WHERE profile = $1 AND (agent_id IS NULL OR agent_id = $2)',
+    'SELECT agent_id, connection_id, tool, action FROM rules WHERE profile = $1 AND (agent_id IS NULL OR agent_id = $2) AND match IS NULL',
     [agent.profile, agent.id],
   )
   const rules: Rule[] = ruleRows.rows.map((row) => ({
     agentId: row.agent_id,
     connectionId: row.connection_id,
     tool: row.tool,
+    match: null,
     action: row.action,
   }))
 

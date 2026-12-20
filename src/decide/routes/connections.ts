@@ -88,11 +88,12 @@ async function loadConnections(deps: Deps, db: Queryable, profile: string, onlyI
     [profile, onlyId],
   )
   // The rules for all agents (agent_id null): what the connection's page shows next to each tool.
+  // A rule with patterns is about some requests, not about the tool.
   const rules = await db.query<{ connection_id: string | null; tool: string | null; action: RuleAction }>(
-    'SELECT connection_id, tool, action FROM rules WHERE profile = $1 AND agent_id IS NULL',
+    'SELECT connection_id, tool, action FROM rules WHERE profile = $1 AND agent_id IS NULL AND match IS NULL',
     [profile],
   )
-  const ruleList = rules.rows.map((row) => ({ agentId: null, connectionId: row.connection_id, tool: row.tool, action: row.action }))
+  const ruleList = rules.rows.map((row) => ({ agentId: null, connectionId: row.connection_id, tool: row.tool, match: null, action: row.action }))
   const changes = await db.query<ToolChangeRow>(
     `SELECT id, connection_id, tool, old_hash IS NULL AS added, new_hash IS NULL AS removed, seen_at FROM tool_changes
       WHERE profile = $1 AND acknowledged_at IS NULL AND ($2::uuid IS NULL OR connection_id = $2)

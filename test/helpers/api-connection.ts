@@ -1,8 +1,12 @@
 // A connection of a kind that uses a stored key, made straight in SQL: as it
-// is once its key was stored, but with no key in `secrets`.
+// is once its key was stored, but with no key in `secrets`. And rules with
+// patterns for it.
 
 import { type KeyConnectionKind, type KeyKind, catalogueKind, keyKindTools } from '../../src/core/catalogue.ts'
-import type { Pool } from '../../src/db.ts'
+import type { Match } from '../../src/core/patterns.ts'
+import { bumpPolicyVersion } from '../../src/core/policy.ts'
+import type { RuleAction } from '../../src/core/types.ts'
+import { type Pool, tx } from '../../src/db.ts'
 
 export interface TestApiConnection {
   id: string
@@ -25,4 +29,20 @@ export async function makeApiConnection(pool: Pool, profile: string, name: strin
     [profile, name, kind, entry.url, accountSub, JSON.stringify(keyKindTools(entry))],
   )
   return { id: result.rows[0]!.id, name, url: entry.url, accountSub }
+}
+
+/** Adds a rule with patterns, as the owner's API would: with the policy version bumped first. Returns its id. */
+export async function addPatternRule(
+  pool: Pool,
+  profile: string,
+  rule: { connectionId: string; agentId?: string | null; match: Match; action: RuleAction; note?: string | null },
+): Promise<string> {
+  return tx(pool, async (client) => {
+    await bumpPolicyVersion(client, profile)
+    const result = await client.query<{ id: string }>(
+      `INSERT INTO rules (profile, agent_id, connection_id, tool, match, action, note) VALUES ($1, $2, $3, 'request', $4, $5, $6) RETURNING id`,
+      [profile, rule.agentId ?? null, rule.connectionId, JSON.stringify(rule.match), rule.action, rule.note ?? null],
+    )
+    return result.rows[0]!.id
+  })
 }

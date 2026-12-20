@@ -24,8 +24,9 @@
 
 import { randomUUID } from 'node:crypto'
 import { type Client, type Queryable, REQUEST_STATEMENT_TIMEOUT_MS, queryWithin, tx } from '../db.ts'
-import { type CatalogueTool, type ConnectionKind, catalogueKind, catalogueTool } from './catalogue.ts'
+import { type CatalogueTool, type ConnectionKind, catalogueKind, catalogueTool, requestOf } from './catalogue.ts'
 import { bindingHash, cachedToolHash, canonicalJson, parseHexHash, sha256 } from './hash.ts'
+import type { NormalisedRequest } from './request.ts'
 import { loadRuleAction } from './rules.ts'
 import { associatedData, open, seal } from './seal.ts'
 import { strictParse } from './strict-json.ts'
@@ -268,14 +269,15 @@ export type CreateCallResult =
   /** No row was made. `detail` (for `invalid_arguments`) names fields, never values. */
   | { ok: false; reason: CreateRefusal; detail?: string }
 
-type CheckedArguments = { ok: true; text: string } | { ok: false; detail: string }
+/** `request` is set for a call of the `request` tool: the rules with patterns are for it. */
+type CheckedArguments = { ok: true; text: string; request: NormalisedRequest | undefined } | { ok: false; detail: string }
 
 /** The arguments checked against the tool's schema, as the canonical JSON that is stored and hashed. */
 function checkArguments(tool: CatalogueTool, args: unknown): CheckedArguments {
   const parsed = tool.parse(args)
   if (!parsed.ok) return { ok: false, detail: parsed.error }
   try {
-    return { ok: true, text: canonicalJson(parsed.value) }
+    return { ok: true, text: canonicalJson(parsed.value), request: requestOf(tool, parsed.value) }
   } catch {
     // For example a string with a lone surrogate.
     return { ok: false, detail: 'arguments: not representable as JSON' }
@@ -378,6 +380,7 @@ export async function createCall(deps: Deps, input: NewCall): Promise<CreateCall
       agentId: input.agentId,
       connectionId: input.connectionId,
       tool: input.tool,
+      request: args.request,
     })
 
     if (action !== 'deny') {
@@ -884,7 +887,11 @@ export async function claimCall(deps: Deps, profile: string, id: string): Promis
   return result
 }
 
-/** The rechecks of the claim, in the design's order. Runs inside the claim's transaction, with its locks held. */
+/**
+ * The rechecks of the claim. The rule comes after the arguments, because a
+ * rule with patterns is resolved with the stored request. Runs inside the claim's
+ * transaction, with its locks held.
+ */
 async function recheck(
   deps: Deps,
   client: Client,
@@ -905,9 +912,6 @@ async function recheck(
     connectionId,
   ])
   if (granted.rowCount !== 1) return { ok: false, code: 'grant' }
-
-  const action = await loadRuleAction(client, call.profile, { agentId: call.agentId, connectionId, tool: call.tool })
-  if (action !== call.ruleAction) return { ok: false, code: 'rule' }
 
   const connectionResult = await client.query<{
     kind: string
@@ -946,6 +950,14 @@ async function recheck(
   } catch {
     return { ok: false, code: 'arguments' }
   }
+
+  const action = await loadRuleAction(client, call.profile, {
+    agentId: call.agentId,
+    connectionId,
+    tool: call.tool,
+    request: requestOf(tool, args),
+  })
+  if (action !== call.ruleAction) return { ok: false, code: 'rule' }
 
   const binding = bindingHash({
     profile: call.profile,
