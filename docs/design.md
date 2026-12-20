@@ -564,17 +564,17 @@ What an agent gives (a strict schema; an unknown field is refused):
 
 `parse()` turns this into **the normalised request**: `{ method, host, path, query, headers, body }`, where `query` is text (empty for none), `headers` has lower-case names, and `body` is text or null. This one value is stored, hashed (so the binding hash covers all of it), shown on the card, matched by rules, and sent. `parse()` accepts its own output and returns it unchanged, because the claim reads the stored arguments through it again.
 
-**Path.** At most 2048 characters. Only characters that a URL path may hold unescaped (letters, digits, `-._~!$&'()*+,;=:@`) and `%XX` escapes; anything else must come escaped. An escape of a letter, a digit, `-`, `.`, `_` or `~` is replaced by the character, and the other escapes get upper-case digits, so one path has one spelling. Refused: an empty segment (`//`), a `.` or `..` segment (after the replacement), `%2F`, `%5C`, an escape below `%20` or `%7F`, a backslash, a `#`. As a last check, Node's `URL` must read `https://<host><path>?<query>` back with the same host, path and query, and no user name; if it reads anything else, the request is refused.
+**Path.** At most 2048 characters. Only characters that a URL path may hold unescaped (letters, digits, `-._~!$&'()*+,;=:@`) and `%XX` escapes; anything else must come escaped. An escape of a letter, a digit, `-`, `.`, `_` or `~` is replaced by the character, and the other escapes get upper-case digits, so an escaped letter cannot hide a path from a pattern. (A character such as `!` or `@` and its escape stay two spellings; no shipped rule depends on one.) Refused: an empty segment (`//`), a `.` or `..` segment (after the replacement), `%2F`, `%5C`, an escape below `%20` or `%7F`, a backslash, a `#`. As a last check, Node's `URL` must read `https://<host><path>?<query>` back with the same host, path and query, and no user name; if it reads anything else, the request is refused.
 
-**Query.** At most 4096 characters, of the path's characters plus `/` and `?`, with the same handling of escapes. The order of the pairs is kept. For `aws`, a name or a value may hold only letters, digits, `-._~` and escapes (so no `+`, whose meaning differs between readers), because the signer builds its own canonical form of the query from the pairs.
+**Query.** At most 4096 characters, of the path's characters plus `/` and `?`, with the same handling of escapes, except that `%2F` and the other escapes refused in a path are allowed here (an AWS ARN needs them). An apostrophe must come escaped, because Node's `URL` would rewrite it. The order of the pairs is kept. For `aws`, a name or a value may hold only letters, digits, `-._~` and escapes (so no `+`, whose meaning differs between readers), because the signer builds its own canonical form of the query from the pairs.
 
 **Headers.** A name outside the kind's list is refused, also `authorization`, `cookie`, `host` and any `x-amz-*` but `x-amz-target`. A value is visible ASCII and spaces, at most 256 characters.
 
 **Body.** At most 64 KiB as UTF-8. What is stored and sent depends on the content type:
 
-- a JSON type (`application/json`, `application/*+json`, `application/x-amz-json-1.0`, `-1.1`): the text must read as strict JSON (no repeated key, as `src/core/strict-json.ts` reads it; an integer outside ±(2^53 − 1) is refused, because it would not survive the reading), and its canonical form (RFC 8785) is what is stored and sent. So a rule's pattern sees one spelling of each body: no `\u` escape of a plain letter, no second `query` key.
+- a JSON type (`application/json`, `application/*+json`, `application/x-amz-json-1.0`, `-1.1`): the text must read as strict JSON (no repeated key, as `src/core/strict-json.ts` reads it; a number beyond ±(2^53 − 1) is refused, because it would not survive the reading), and its canonical form (RFC 8785) is what is stored and sent. So a rule's pattern sees one spelling of each body: no `\u` escape of a plain letter, no second `query` key.
 - `application/x-www-form-urlencoded`: normalised like a query.
-- any other type: sent as given.
+- any other type is refused. Such a body would be stored as given, and a pattern could then be dodged with a spelling that the service still reads (an escaped letter in a form sent as `text/plain`).
 
 ### The key
 
@@ -597,7 +597,7 @@ The owner enters it in the app. `PUT /api/connections/:id/key` with `{ token, ac
   3. Otherwise the answer of step 1; with no rule at all, ask.
 - **Why this order.** A rule with patterns says more than one without, so it wins over an ask or an allow for the whole tool. A deny for the whole tool is the owner taking it away, and no pattern opens it again. Among patterns there is no "more specific", so the strictest wins; "deny all of these except that one" cannot be written, and the owner narrows the deny instead.
 - **`tools/list`** has no request to match, so it hides `request` only when step 1 says deny.
-- **The claim** resolves again with the stored request, and fails the call (`recheck:rule`) if the answer differs from the one at submit.
+- **The claim** resolves again with the stored request, and fails the call (`recheck:rule`) if the answer differs from the one at submit. It needs the request for this, so the claim checks the rule after the arguments, not fourth as the list above has it.
 - **Patterns are compiled by `re2js`** (`src/core/patterns.ts`), when a rule is saved (a pattern it refuses is a 400) and, cached, when a call is checked. Node's own regular expressions are never used on a request with an owner's pattern.
 - **Limits.** 200 rules in a profile, 50 with `match` on one connection.
 - **The table.** One rule per combination holds only for rules without `match` (a partial unique index). `PUT /api/rules` with `match: null` sets the rule of a combination, as before; with a `match` it adds a rule. `PUT /api/rules/:id` changes a rule's action, `match` and `note`.
@@ -606,7 +606,7 @@ The owner enters it in the app. `PUT /api/connections/:id/key` with `{ token, ac
 
 Made with the connection, in the same transaction, for all agents, with the action deny and a note that says what each stops. They are ordinary rows: the owner sees them, and can change or delete them. The lists are in `src/core/catalogue.ts`; they name what is known to create or hand out a credential, and are not complete.
 
-- **`github`:** adding an SSH, GPG or signing key to the account (`POST /user/keys`, `/user/gpg_keys`, `/user/ssh_signing_keys`); a deploy key (`POST /repos/<o>/<r>/keys`); a runner's registration or removal token (`POST .../actions/runners/(registration|remove)-token`, for a repository, an organisation or an enterprise); an installation or scoped token (`POST /app/installations/<id>/access_tokens`, `POST /applications/<id>/token/scoped`).
+- **`github`:** adding an SSH, GPG or signing key to the account (`POST /user/keys`, `/user/gpg_keys`, `/user/ssh_signing_keys`); a deploy key (`POST /repos/<o>/<r>/keys`); a runner's registration or removal token or its just-in-time configuration (`POST .../actions/runners/registration-token`, `remove-token`, `generate-jitconfig`, for a repository, an organisation or an enterprise); an installation or scoped token (`POST /app/installations/<id>/access_tokens`, `POST /applications/<id>/token/scoped`).
 - **`vercel`:** creating a token (`POST /v<n>/user/tokens`); reading environment variables, which hold the projects' secrets (`GET /v<n>/projects/<p>/env...`, `GET /v<n>/env...`).
 - **`cloudflare`:** creating or rolling an API token (`POST .../user/tokens`, `POST .../accounts/<a>/tokens`, `PUT .../tokens/<t>/value`); an Access service token (`POST .../access/service_tokens`, and its `rotate`); a tunnel's token (`GET .../cfd_tunnel/<t>/token`).
 - **`aws`:** on `iam`, the actions `CreateAccessKey`, `CreateLoginProfile`, `UpdateLoginProfile`, `CreateServiceSpecificCredential`, `ResetServiceSpecificCredential` and `UploadSSHPublicKey`; on `sts`, `AssumeRole*`, `GetSessionToken` and `GetFederationToken`; on `ec2`, `CreateKeyPair` and `GetPasswordData` (each as one rule for the query and one for the form body); on `secretsmanager`, `GetSecretValue` and `BatchGetSecretValue` (by `x-amz-target`).
@@ -652,6 +652,7 @@ The card and the history show the status of a `succeeded` call, so a `403` does 
 - **`tools/list`** shows `<connection>__request` for each granted, connected connection of these kinds, with our schema and a description that names the service and its host, says that tool-permit adds the credentials and that no `Authorization` may be sent, that a redirect is not followed, and that the answer is the status, some headers and up to 1 MiB of body. It says that, by the owner's rules, a call runs at once, is refused, or waits for the owner.
 - **`tools/call`** is unchanged: validate before any lock, create under the locks, resolve the rule with the normalised request, then deny, run or hold.
 - **The answers by status** are the same, with one change of words: for `unknown` on these kinds, "Ask the user to check at the service whether it happened."
+- **Every answer that belongs to a call** (of any kind) carries `_meta["tool-permit/call"] = { id, status }`, so a program can tell a receipt from a final answer without reading prose: a status that is not final means a receipt. The answer "it is not certain whether this call was stored" carries the id and the status `uncertain`. An error without this field means that no call was stored.
 
 ### The owner's API and the app
 
@@ -701,7 +702,7 @@ The card and the history show the status of a `succeeded` call, so a `403` does 
 ### Not in M2
 
 - An answer's redirect followed, or its address passed on (GitHub's logs and archives).
-- Bodies that are not text, uploads, bodies over 64 KiB.
+- Bodies that are neither JSON nor a form (so no XML: S3 and Route 53 writes), uploads, bodies over 64 KiB.
 - WebSockets and any connection on which the client sends more after the request.
 - AWS hosts with more labels than service and region; other partitions.
 - An order among rules with patterns ("all but this one").
