@@ -2,11 +2,13 @@
 
 import { randomBytes, randomUUID } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { catalogueKind } from '../../src/core/catalogue.ts'
+import { catalogueKind, shippedRules } from '../../src/core/catalogue.ts'
 import { ConnectError } from '../../src/core/types.ts'
 import type { Connection, ConnectionList, Rule, RuleList } from '../../src/decide/api-types.ts'
 import { MAX_CONNECTIONS } from '../../src/decide/routes/connections.ts'
+import { MAX_RULES } from '../../src/decide/routes/rules.ts'
 import { grant, makeAgent, makeConnection } from '../core/fixtures.ts'
+import { keyKindOf, makeApiConnection } from '../helpers/api-connection.ts'
 import { json, makeHeldCall, policyVersion, sessionIdOf, snapshot, uniqueName, useApiFixture } from './fixture.ts'
 
 const f = useApiFixture()
@@ -32,6 +34,7 @@ describe('creating a connection', () => {
       id: expect.any(String),
       name,
       kind: 'gmail',
+      auth: 'oauth',
       url: catalogueUrl(),
       status: 'new',
       account: null,
@@ -66,6 +69,55 @@ describe('creating a connection', () => {
     const response = await f.bob.browser.request('POST', '/api/connections', { body: { kind: 'gmail', name: uniqueName('g') } })
     expect(response.status).toBe(409)
     expect((await json(response)).code).toBe('too_many_connections')
+  })
+})
+
+describe('guarantee 39: a new connection of a kind with a key has the rules that ship with it', () => {
+  const rulesOf = async (connectionId: string) =>
+    (await json<RuleList>(await alice().request('GET', '/api/rules'))).rules.filter((rule) => rule.connectionId === connectionId)
+
+  it.each(['github', 'vercel', 'cloudflare', 'aws'] as const)('%s: for all agents, with deny and a note, and the owner can change and delete them', async (kind) => {
+    const name = uniqueName(kind)
+    const before = await policyVersion(f, 'alice')
+    const response = await alice().request('POST', '/api/connections', { body: { kind, name } })
+    expect(response.status).toBe(200)
+    const created = await json<Connection>(response)
+    expect(created).toMatchObject({ name, kind, auth: 'key', url: keyKindOf(kind).url, status: 'new', account: null, tools: [] })
+    expect(await policyVersion(f, 'alice')).toBe(before + 1)
+
+    const shipped = shippedRules(kind)
+    expect(shipped.length).toBeGreaterThan(0)
+    const rules = await rulesOf(created.id)
+    expect(rules).toEqual(shipped.map((rule) => ({ id: expect.any(String), agentId: null, connectionId: created.id, ...rule })))
+
+    // They are ordinary rows.
+    const [first, second] = rules as [Rule, Rule]
+    const body = { action: 'ask', match: { path: '/changed' }, note: 'Mine now.' }
+    expect(await json(await alice().request('PUT', `/api/rules/${first.id}`, { body }))).toEqual({ ...first, ...body })
+    expect((await alice().request('DELETE', `/api/rules/${second.id}`, { body: {} })).status).toBe(200)
+    expect(await rulesOf(created.id)).toEqual([{ ...first, ...body }, ...rules.slice(2)])
+    await alice().request('DELETE', `/api/connections/${created.id}`, { body: {} })
+    expect(await rulesOf(created.id)).toEqual([])
+  })
+
+  it('a gmail connection has none', async () => {
+    const created = await json<Connection>(await alice().request('POST', '/api/connections', { body: { kind: 'gmail', name: uniqueName('gmail') } }))
+    expect(await rulesOf(created.id)).toEqual([])
+  })
+
+  it('without room for them there is no connection either', async () => {
+    const full = await makeApiConnection(f.db.pool, 'alice', uniqueName('github'), 'github')
+    await f.db.pool.query(
+      `INSERT INTO rules (profile, connection_id, tool, match, action)
+       SELECT 'alice', $1, 'request', '{"method":"GET"}', 'deny' FROM generate_series(1, $2 - (SELECT count(*)::int FROM rules WHERE profile = 'alice'))`,
+      [full.id, MAX_RULES],
+    )
+    const before = await snapshot(f)
+    const response = await alice().request('POST', '/api/connections', { body: { kind: 'github', name: uniqueName('github') } })
+    expect(response.status).toBe(409)
+    expect((await json(response)).code).toBe('too_many_rules')
+    expect(await snapshot(f)).toEqual(before)
+    await alice().request('DELETE', `/api/connections/${full.id}`, { body: {} })
   })
 })
 

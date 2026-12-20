@@ -7,6 +7,7 @@
 // 409 means the thing was not in a state that allows the request (already
 // decided, expired, changed): the app should load it again.
 
+import type { CatalogueKind, ConnectionKind } from '../core/catalogue.ts'
 import type { Match } from '../core/patterns.ts'
 import type { CallStatus, RuleAction } from '../core/types.ts'
 
@@ -143,20 +144,22 @@ export interface ToolChange {
 export interface Connection {
   id: string
   name: string
-  kind: 'gmail'
-  /** The tool server's address. */
+  kind: ConnectionKind
+  /** `oauth`: the owner signs in at the tool server. `key`: the owner stores a key of the service. */
+  auth: CatalogueKind['auth']
+  /** The address of the tool server, or of the service's API. */
   url: string
   status: 'new' | 'connected' | 'needs_reauth'
-  /** The address of the signed-in account. */
+  /** The address of the signed-in account, or the owner's label for the key. */
   account: string | null
   tools: ConnectionTool[]
   /** Changes of tool definitions that the owner has not acknowledged. */
   toolChanges: ToolChange[]
   createdAt: string
 }
-/** POST /api/connections */
+/** POST /api/connections. A connection of a kind that uses a key starts with the rules that ship with the kind. */
 export interface CreateConnectionBody {
-  kind: 'gmail'
+  kind: ConnectionKind
   name: string
 }
 /** POST /api/connections/:id/connect → the browser goes to this address. */
@@ -334,8 +337,8 @@ export interface RouteErrorCodes {
   /** 400: an id is not a connection of this profile. */
   'PUT /api/agents/:id/grants': 'unknown_connection'
   'GET /api/connections': never
-  /** `unknown_kind` 400; the others 409. */
-  'POST /api/connections': 'unknown_kind' | 'duplicate_name' | 'too_many_connections'
+  /** `unknown_kind` 400; the others 409. `too_many_rules`: there is no room for the rules that ship with the kind. */
+  'POST /api/connections': 'unknown_kind' | 'duplicate_name' | 'too_many_connections' | 'too_many_rules'
   'POST /api/connections/:id/connect': ConnectErrorCode
   'POST /api/oauth/finish': ConnectErrorCode
   'POST /api/connections/:id/refresh-tools': ConnectErrorCode

@@ -1,5 +1,6 @@
-// Connections: an account at a tool server (in M1, a Gmail account). See
-// docs/design.md, "Connecting Google".
+// Connections: an account at a tool server (Gmail), or a service's API used
+// with a key that the owner stores. See docs/design.md, "Connecting Google"
+// and "API connections (M2)".
 //
 // This file owns a connection's name, kind and url, and its tool changes.
 // The sign-in columns (`status`, `account*`, `generation`, `tools`) and the
@@ -13,7 +14,7 @@ import { Hono } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import * as z from 'zod'
 import { isUuid } from '../../core/calls.ts'
-import { catalogueKind, exposedToolName } from '../../core/catalogue.ts'
+import { catalogueKind, exposedToolName, shippedRules } from '../../core/catalogue.ts'
 import { cachedToolHash } from '../../core/hash.ts'
 import { bumpPolicyVersion } from '../../core/policy.ts'
 import { resolveRule } from '../../core/rules.ts'
@@ -22,6 +23,7 @@ import { type Queryable, tx } from '../../db.ts'
 import type { Connection, ConnectionList, ConnectStarted, OAuthFinished, ToolChange } from '../api-types.ts'
 import { NAME_PATTERN } from './agents.ts'
 import { OK, type OwnerEnv, isUniqueViolation, notFound, readBody, refuse, sessionOf } from './http.ts'
+import { checkRuleLimits } from './rules.ts'
 
 /** A profile has at most this many connections. */
 export const MAX_CONNECTIONS = 10
@@ -103,8 +105,10 @@ async function loadConnections(deps: Deps, db: Queryable, profile: string, onlyI
 
   return connections.rows.map((row) => {
     const kind = catalogueKind(row.kind, deps.config)
+    // The table allows only catalogue kinds.
+    if (kind === null) throw new Error('a connection of an unknown kind')
     // Only catalogue tools that the tool server listed exist for agents.
-    const tools = (kind?.tools ?? [])
+    const tools = kind.tools
       .filter((tool) => cachedToolHash(row.tools, tool.name) !== null)
       .map((tool) => ({
         name: tool.name,
@@ -123,8 +127,8 @@ async function loadConnections(deps: Deps, db: Queryable, profile: string, onlyI
     return {
       id: row.id,
       name: row.name,
-      // The table allows only catalogue kinds.
-      kind: row.kind as Connection['kind'],
+      kind: kind.kind,
+      auth: kind.auth,
       url: row.url,
       status: row.status,
       account: row.account,
@@ -180,7 +184,20 @@ export function connectionRoutes(deps: Deps, executor: Executor): Hono<OwnerEnv>
           `INSERT INTO connections (profile, name, kind, url) VALUES ($1, $2, $3, $4) RETURNING id`,
           [profile, body.name, kind.kind, kind.url],
         )
-        return (inserted.rows[0] as { id: string }).id
+        const connectionId = (inserted.rows[0] as { id: string }).id
+        // One statement each, so the list keeps the catalogue's order.
+        for (const rule of shippedRules(kind.kind)) {
+          await client.query('INSERT INTO rules (profile, connection_id, tool, match, action, note) VALUES ($1, $2, $3, $4, $5, $6)', [
+            profile,
+            connectionId,
+            rule.tool,
+            JSON.stringify(rule.match),
+            rule.action,
+            rule.note,
+          ])
+        }
+        await checkRuleLimits(client, profile, connectionId)
+        return connectionId
       })
     } catch (error) {
       if (isUniqueViolation(error)) throw refuse(409, 'duplicate_name', 'there is a connection with this name already')

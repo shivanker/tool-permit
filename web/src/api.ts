@@ -104,10 +104,13 @@ export interface ToolChange {
   seenAt: string
 }
 
+export type ConnectionKind = 'gmail' | 'github' | 'vercel' | 'cloudflare' | 'aws'
+
 export interface Connection {
   id: string
   name: string
-  kind: 'gmail'
+  kind: ConnectionKind
+  auth: 'oauth' | 'key'
   url: string
   status: 'new' | 'connected' | 'needs_reauth'
   account: string | null
