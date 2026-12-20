@@ -185,8 +185,8 @@ export async function startConnect(
   const connection = await loadConnection(ctx.pool, profile, connectionId)
   const kind = connection === null ? null : catalogueKind(connection.kind, ctx.shared)
   if (connection === null || kind === null) throw new ConnectError('no_such_connection', 'no such connection')
-  // The row must point at the catalogue's URL, so a sign-in never goes to another server.
   if (kind.auth !== 'oauth') throw new ConnectError('wrong_kind', 'this kind does not sign in')
+  // The row must point at the catalogue's URL, so a sign-in never goes to another server.
   if (connection.url !== kind.url) throw new ConnectError('failed', 'the connection does not point at its tool server')
 
   const state: ProviderState = { mode: 'start', refreshRefused: false, clientRefused: false }
