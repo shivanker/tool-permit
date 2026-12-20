@@ -25,6 +25,8 @@
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/hono": "2.0.2",
     "@modelcontextprotocol/server": "2.4.0",
+    "@smithy/hash-node": "4.5.2",
+    "@smithy/signature-v4": "5.7.6",
     "@vercel/functions": "3.11.3",
     "better-auth": "1.7.27",
     "canonicalize": "5.1.0",
