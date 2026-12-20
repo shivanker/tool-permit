@@ -312,10 +312,22 @@ Open the printed link on your phone within 24 hours, register a passkey, then a 
 - **Back up the database:** `docker compose exec -T db pg_dump -U tool_permit tool_permit > backup.sql`. Keep `secrets/` backed up separately: a dump without the keys cannot open the Google tokens or the call bodies.
 - **Stop:** `docker compose down`. The data stays in the `pgdata` volume. (`down -v` deletes it.)
 
+## API connections: GitHub, Vercel, Cloudflare, AWS
+
+A connection of one of these kinds holds an API key and gives agents one tool, `<connection>__request`, which sends one request to the service with the key. No Google setup is needed for them.
+
+1. **Make the key at the service, scoped as [keys.md](keys.md) says.** Read that guide first: what the key may do is the limit that holds. Never use a key that can reach the tool-permit deployment itself (a Vercel token whose scope includes this project, a DNS key for its host names).
+2. In the app, open **Connections**, add a connection of the kind (for example `github`), and enter the key. For AWS, enter the access key id and the secret. The label you give is shown on each card. The key is not shown again; to change it, enter a new one, and calls approved under the old key will fail.
+3. Look at the connection's rules. Each kind comes with rules that deny the calls known to create a credential or read stored secrets. With no other rule, every request waits for your approval.
+4. Add rules for what may run without you. A rule has an action and patterns for the method, host, path, query, headers and body, and a pattern must match the whole value. For example: allow, method `GET`, path `/repos/me/site/(issues|pulls)(/[0-9]+)?`. An allow rule is given to everyone who can steer the agent.
+5. Give the connection to an agent on **Agents**.
+
+What these connections cannot do yet: follow a redirect (so no downloads of logs or archives from GitHub), send a body that is not JSON or a form (so no S3 or Route 53 writes), or reach AWS hosts other than `<service>.<region>.amazonaws.com` and the global `iam`, `sts`, `route53`, `cloudfront` and `organizations`.
+
 ## Connecting agents
 
 1. In the app, open **Agents**, add one (for example `laptop-claude`), and copy its key (`tpk_...`). It is shown once.
-2. Give it a Gmail connection on the same page, after connecting Gmail under **Connections**.
+2. Give it a connection on the same page, after making one under **Connections** (Gmail, or an API connection).
 3. Register the server with the agent, as below. The address is `<MCP_ORIGIN>/mcp/<profile>`, for example `https://agents.permit.example.com/mcp/alice`.
 
 Name it something other than `tool-permit` (for example `permit`), so it does not clash with an older tool-permit server that may already be registered under that name.
