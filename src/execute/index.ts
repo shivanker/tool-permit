@@ -11,7 +11,9 @@
 //   key.ts       setKey: the stored key of an API connection
 //   tools.ts     refreshTools: the tool list and its hashes
 //   upstream.ts  callTool: one call to the tool server
-//   run.ts       a call's run: claim, check the tool, callTool, finish
+//   api.ts       callApi: one request of an API connection, with its stored key
+//   sign.ts      AWS's signature
+//   run.ts       a call's run: claim, check the tool, callTool or callApi, finish
 //   outcome.ts   failed, unknown, succeeded or needs_confirmation
 
 import type { ExecuteConfig } from '../config.ts'

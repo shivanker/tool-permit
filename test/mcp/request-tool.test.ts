@@ -150,10 +150,10 @@ describe('guarantee 35: a rule with patterns decides at submit', () => {
     expect(callMeta(answer)).toEqual({ id: row.id, status: 'pending' })
   })
 
-  it('allow: an approved call, which the executor does not run yet', async () => {
+  it('allow: an approved call, which fails without a stored key', async () => {
     const { w, answer, row } = await decided('allow')
-    expect(await getCall(w.deps, 'alice', row.id)).toMatchObject({ status: 'failed', error: 'kind_not_supported', decidedBy: 'rule', dispatchedAt: null })
-    expect(resultText(answer)).toContain('kind_not_supported')
+    expect(await getCall(w.deps, 'alice', row.id)).toMatchObject({ status: 'failed', error: 'no_key', decidedBy: 'rule', dispatchedAt: null })
+    expect(resultText(answer)).toContain('no_key')
     expect(callMeta(answer)).toEqual({ id: row.id, status: 'failed' })
   })
 })

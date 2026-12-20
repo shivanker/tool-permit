@@ -3,6 +3,10 @@
 //   claim -> fetch the tool list -> check the tool's definition again
 //         -> callTool, with the dispatch mark before each request -> finish
 //
+// For a kind that uses a stored key there is no tool server and no list:
+//
+//   claim -> callApi, with the dispatch mark before its one request -> finish
+//
 // The order matters. The claim moves the call to `running` once, with a
 // lease, so two runs of one call cannot both go on. Everything between the
 // claim and the first request can still end the call as `failed`, because
@@ -13,7 +17,9 @@ import { claimCall, finishCall, getCall, markDispatched } from '../core/calls.ts
 import { catalogueKind } from '../core/catalogue.ts'
 import { cachedToolHash } from '../core/hash.ts'
 import { errorName } from '../core/log.ts'
+import type { NormalisedRequest } from '../core/request.ts'
 import type { Deps, Outcome } from '../core/types.ts'
+import { callApi } from './api.ts'
 import type { ExecuteContext } from './context.ts'
 import { refreshTools, type ToolsRefresh } from './tools.ts'
 import { callTool } from './upstream.ts'
@@ -60,10 +66,31 @@ export async function runCall(
     }
   }
 
+  const beforeSend = async (): Promise<boolean> => {
+    // The dispatch mark: the database says whether this run still holds
+    // the call, and whether the connection is still the one the claim
+    // checked: the same generation (no new sign-in, no forget), still
+    // connected, still there, and still caching the definition the owner
+    // approved. A change that commits after the checks above but before
+    // this mark is seen here, and nothing is sent.
+    const expected = { connectionId: run.connectionId, generation: run.generation, toolHash: before.toolHash }
+    if (!(await markDispatched(deps, profile, callId, run.runToken, expected))) return false
+    dispatched = true
+    // The mark is committed. If this process was frozen until now, the
+    // lease may have passed and the owner may already see `unknown`:
+    // send nothing. A freeze in the instant between this check and the
+    // request cannot be ruled out here; `unknown` therefore means "it
+    // may have been sent, or may still be".
+    return Date.now() - startedAt < deadlineMs
+  }
+
   try {
-    // A placeholder: src/execute/api.ts replaces it. No tool server has these kinds' tool.
-    if (catalogueKind(run.connectionKind, ctx.shared)?.auth !== 'oauth') {
-      await finish({ kind: 'failed', error: 'kind_not_supported' })
+    const kind = catalogueKind(run.connectionKind, ctx.shared)
+    if (kind?.auth === 'key') {
+      const { connectionId, generation } = run
+      // The claim read the arguments through this kind's parse().
+      const request = run.arguments as NormalisedRequest
+      await finish(await callApi(ctx, { profile, connectionId, kind, generation, request, beforeSend }))
       return
     }
 
@@ -94,23 +121,7 @@ export async function runCall(
       ...(run.confirmation === null
         ? {}
         : { confirmation: { key: run.confirmation.form.key, requestState: run.confirmation.form.requestState } }),
-      beforeSend: async () => {
-        // The dispatch mark: the database says whether this run still holds
-        // the call, and whether the connection is still the one the claim
-        // checked: the same generation (no new sign-in, no forget), still
-        // connected, still there, and still caching the definition the owner
-        // approved. A change that commits after the checks above but before
-        // this mark is seen here, and nothing is sent.
-        const expected = { connectionId: run.connectionId, generation: run.generation, toolHash: before.toolHash }
-        if (!(await markDispatched(deps, profile, callId, run.runToken, expected))) return false
-        dispatched = true
-        // The mark is committed. If this process was frozen until now, the
-        // lease may have passed and the owner may already see `unknown`:
-        // send nothing. A freeze in the instant between this check and the
-        // request cannot be ruled out here; `unknown` therefore means "it
-        // may have been sent, or may still be".
-        return Date.now() - startedAt < deadlineMs
-      },
+      beforeSend,
     })
     await finish(outcome)
   } catch (error) {
