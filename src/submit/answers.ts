@@ -15,6 +15,7 @@
 
 import { type Call, openCallResult } from '../core/calls.ts'
 import type { CreateRefusal } from '../core/calls.ts'
+import { REQUEST_TOOL } from '../core/request.ts'
 import type { ToolResult } from '../core/types.ts'
 
 /** The name of the built-in tool. */
@@ -30,6 +31,17 @@ function textResult(text: string): ToolResult {
   return { content: [{ type: 'text', text }] }
 }
 
+/**
+ * Marks an answer as one that belongs to a call, for a program that does not
+ * read prose: the call's id, and its status as last read. A status that is not
+ * final means a receipt.
+ */
+export const CALL_META = 'tool-permit/call'
+
+function aboutCall(call: Call, answer: ToolResult): ToolResult {
+  return { ...answer, _meta: { [CALL_META]: { id: call.id, status: call.status } } }
+}
+
 function checkCallLine(id: string): string {
   return `To get the outcome, call ${CHECK_CALL} with {"id": "${id}"}.`
 }
@@ -37,10 +49,12 @@ function checkCallLine(id: string): string {
 // ---------------------------------------------------------------------------
 // tools/list
 
-/** Added to the description of every tool that the owner can hold. */
-export function holdSentence(holdSeconds: number): string {
+/** Added to the description of every tool. `card` is the tool's: a `request` is often decided by a rule, a mail seldom. */
+export function holdSentence(holdSeconds: number, card: 'mail' | 'request'): string {
   return (
-    `Each call waits for the owner's approval, for up to ${holdSeconds} seconds. ` +
+    (card === 'request'
+      ? `By the owner's rules, a call runs at once, is refused, or waits for the owner's approval, for up to ${holdSeconds} seconds. `
+      : `Each call waits for the owner's approval, for up to ${holdSeconds} seconds. `) +
     `If the owner has not decided by then, the call returns a receipt with a call id instead of a result: ` +
     `then do not call this tool again for the same request, but call ${CHECK_CALL} with that id to get the outcome.`
   )
@@ -137,11 +151,14 @@ export function notCertainIfStored(id: string): ToolResult {
   )
 }
 
-/** An error after a call was created: it may be anywhere in its life, so the agent must not repeat it. */
-export function failedAfterCall(id: string): ToolResult {
-  return errorResult(
-    `tool-permit had an internal error while it handled this call, so its state is not known here. It may or may not run. ` +
-      `Do not call the tool again for this request. Call id: ${id}. ${checkCallLine(id)}`,
+/** An error after a call was created: it may be anywhere in its life, so the agent must not repeat it. `call` is as last read. */
+export function failedAfterCall(call: Call): ToolResult {
+  return aboutCall(
+    call,
+    errorResult(
+      `tool-permit had an internal error while it handled this call, so its state is not known here. It may or may not run. ` +
+        `Do not call the tool again for this request. Call id: ${call.id}. ${checkCallLine(call.id)}`,
+    ),
   )
 }
 
@@ -149,7 +166,7 @@ export function failedAfterCall(id: string): ToolResult {
 // Answers by status
 
 /** The receipt for a call that is not final. A normal result, not an error. */
-export function receipt(call: Call, exposedName: string): ToolResult {
+function receipt(call: Call, exposedName: string): ToolResult {
   if (call.status === 'pending') {
     return textResult(
       `At the last check, the owner had not decided on this call, so it had NOT run: nothing was sent. ` +
@@ -195,6 +212,10 @@ function passOn(result: ToolResult): ToolResult {
  * `exposedName` is the tool's name as the agent knows it, for the receipt.
  */
 export function answerFor(call: Call, historyKey: Buffer, exposedName: string): ToolResult {
+  return aboutCall(call, answerByStatus(call, historyKey, exposedName))
+}
+
+function answerByStatus(call: Call, historyKey: Buffer, exposedName: string): ToolResult {
   switch (call.status) {
     case 'succeeded': {
       const result = openCallResult(historyKey, call)
@@ -228,7 +249,7 @@ export function answerFor(call: Call, historyKey: Buffer, exposedName: string): 
       return errorResult(
         `This call may or may not have been sent: tool-permit cannot tell whether it ran. ` +
           `${text !== null ? `The tool server said: "${text}". ` : ''}` +
-          'Do not retry. Ask the user to check the Sent folder.',
+          `Do not retry. ${call.tool === REQUEST_TOOL ? 'Ask the user to check at the service whether it happened.' : 'Ask the user to check the Sent folder.'}`,
       )
     }
     case 'pending':

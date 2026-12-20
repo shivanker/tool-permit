@@ -93,6 +93,8 @@ describe('a real MCP client', () => {
     expect(result.content).toEqual([{ type: 'text', text: 'Message sent.' }])
     expect(result.structuredContent).toEqual({ id: 'msg-1' })
     expect(runs.length).toBe(before + 1)
+    // What a program reads instead of the prose.
+    expect(result._meta?.['tool-permit/call']).toEqual({ id: runs.at(-1), status: 'succeeded' })
 
     // Nothing of the 2025 handshake was sent, and every request named the revision.
     expect(seen.some((entry) => entry.rpc === 'initialize')).toBe(false)
@@ -113,6 +115,7 @@ describe('a real MCP client', () => {
     const result = await client.callTool({ name: 'gmail__send_message', arguments: SEND_ARGS })
     expect(result.isError).not.toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Message sent.' }])
+    expect(result._meta?.['tool-permit/call']).toEqual({ id: runs.at(-1), status: 'succeeded' })
     await client.close()
   })
 })

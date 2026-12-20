@@ -106,7 +106,7 @@ export interface RpcAnswer {
   status: number
   body: {
     id?: unknown
-    result?: { content?: Array<{ type: string; text?: string }>; structuredContent?: unknown; isError?: boolean; tools?: Array<Record<string, unknown>> }
+    result?: { content?: Array<{ type: string; text?: string }>; structuredContent?: unknown; isError?: boolean; _meta?: Record<string, unknown>; tools?: Array<Record<string, unknown>> }
     error?: { code: number; message: string }
   } | null
   text: string
@@ -155,6 +155,11 @@ export function listRequest() {
 /** The text of a tool result's first block. */
 export function resultText(answer: RpcAnswer): string {
   return answer.body?.result?.content?.[0]?.text ?? ''
+}
+
+/** What an answer says about its call, for a program: `{ id, status }`. Undefined if it belongs to no call. */
+export function callMeta(answer: RpcAnswer): unknown {
+  return answer.body?.result?._meta?.['tool-permit/call']
 }
 
 /** The call id that a receipt names. */

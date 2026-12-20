@@ -66,7 +66,7 @@ export async function listTools(deps: Deps, agent: Agent): Promise<ListedTool[]>
       if (resolveRule(rules, { agentId: agent.id, connectionId: connection.id, tool: tool.name }) === 'deny') continue
       listed.push({
         name: exposedToolName(connection.name, tool.name),
-        description: `${tool.description} ${holdSentence(deps.config.holdSeconds)}`,
+        description: `${tool.description} ${holdSentence(deps.config.holdSeconds, tool.card)}`,
         inputSchema: tool.inputSchema,
       })
     }

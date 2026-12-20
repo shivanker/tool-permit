@@ -182,7 +182,7 @@ export async function callTool(context: CallContext, name: string, args: unknown
     }
   } catch (error) {
     deps.log.error('call_hold_error', { agent: agent.name, profile: agent.profile, call: call.id, error: errorName(error) })
-    return failedAfterCall(call.id)
+    return failedAfterCall(call)
   }
 }
 
@@ -218,6 +218,6 @@ async function checkCall(context: CallContext, args: unknown): Promise<ToolResul
     return await holdAndAnswer(context, call, exposedToolName(call.connectionName, call.tool))
   } catch (error) {
     deps.log.error('check_call_error', { agent: agent.name, profile: agent.profile, call: call.id, error: errorName(error) })
-    return failedAfterCall(call.id)
+    return failedAfterCall(call)
   }
 }
