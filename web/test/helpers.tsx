@@ -157,3 +157,26 @@ export function sampleCall(more: Partial<CallDetail> = {}): CallDetail {
     ...more,
   }
 }
+
+/** A call of the tool `request`. `request` changes parts of what it sends. */
+export function sampleRequest(more: Partial<CallDetail> = {}, request: Record<string, unknown> = {}): CallDetail {
+  const sent = {
+    method: 'POST',
+    host: 'api.github.com',
+    path: '/repos/o/r/issues',
+    query: '',
+    headers: { 'content-type': 'application/json' },
+    body: '{"title":"Broken build"}',
+    ...request,
+  }
+  return sampleCall({
+    agent: 'group-bot',
+    connection: 'github',
+    account: 'bot, o/r only',
+    tool: 'request',
+    card: 'request',
+    request: { method: sent.method, host: sent.host, path: sent.path },
+    arguments: sent,
+    ...more,
+  })
+}

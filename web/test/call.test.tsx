@@ -2,8 +2,9 @@
 // a fake `fetch`. Run with `npm test`.
 import { describe, expect, test } from 'vitest'
 import type { CallDetail, CallStatus } from '../src/api.ts'
+import { CallRows } from '../src/CallList.tsx'
 import { CallView } from '../src/CallView.tsx'
-import { button, buttons, click, fakeApi, flush, render, sampleCall, signedIn, type } from './helpers.tsx'
+import { button, buttons, click, fakeApi, flush, render, sampleCall, sampleRequest, signedIn, type } from './helpers.tsx'
 
 const path = (call: CallDetail) => `/api/calls/${call.id}`
 
@@ -138,6 +139,147 @@ describe('guarantee 20: the mail card', () => {
     const call = sampleCall({ card: 'calendar' as 'mail' })
     const { container } = await showCard(call)
     expect(container.textContent).toMatch(/do not have the shape/)
+  })
+})
+
+describe('guarantees 20 and 33: the request card', () => {
+  test('shows the agent, the connection, its label, and every part of the request', async () => {
+    const call = sampleRequest({}, {
+      method: 'PATCH',
+      query: 'state=open&labels=bug%2Cp1&page=2',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: '{"labels":["a","b"],"title":"Broken build"}',
+    })
+    const { container } = await showCard(call)
+    expect(lines(container)).toEqual([
+      ['Agent', 'group-bot'],
+      ['Connection', 'github'],
+      ['Account', 'bot, o/r only'],
+      ['Method', 'PATCH'],
+      ['Host', 'api.github.com'],
+      ['Path', '/repos/o/r/issues'],
+      ['Query', 'state=openlabels=bug,p1sent as labels=bug%2Cp1page=2'],
+      ['Headers', 'accept: application/jsoncontent-type: application/json'],
+      ['Body', '{\n  "labels": [\n    "a",\n    "b"\n  ],\n  "title": "Broken build"\n}'],
+    ])
+    // One pair, and one header, on a line; the sent text only where it differs.
+    expect([...container.querySelectorAll('.addr')].map((line) => line.firstChild?.textContent)).toEqual([
+      'state=open',
+      'labels=bug,p1',
+      'page=2',
+      'accept: application/json',
+      'content-type: application/json',
+    ])
+    expect(container.querySelectorAll('.addr .hint')).toHaveLength(1)
+    expect(container.querySelector('details, .marks')).toBeNull()
+    expect(buttons(container)).toEqual(['Approve', 'Deny…'])
+  })
+
+  test('says what is not there, in a style agent text cannot take', async () => {
+    const { container } = await showCard(sampleRequest({ account: null }, { method: 'GET', headers: {}, body: null }))
+    const text = Object.fromEntries(lines(container))
+    expect(text).toMatchObject({ Account: 'no label', Query: 'none', Headers: 'none', Body: 'none' })
+    expect(container.querySelectorAll('.arg .none')).toHaveLength(4)
+  })
+
+  test('a form body, and a body that only looks like JSON, are shown as they are sent', async () => {
+    for (const body of ['Action=ListUsers&Path=%2Fteam%2F', '1e3']) {
+      const { container } = await showCard(sampleRequest({}, { headers: { 'content-type': 'application/x-www-form-urlencoded' }, body }))
+      expect(container.querySelector('.body')?.textContent).toBe(body)
+    }
+  })
+
+  test('text that looks like HTML or a link stays text, in the request and in the answer', async () => {
+    const html = '<img src=x onerror="alert(1)"><a href="https://evil.example">link</a> [md](https://evil.example)'
+    const call = sampleRequest(
+      { status: 'succeeded', httpStatus: 200, result: { content: [{ type: 'text', text: `HTTP 200\n\n${html}` }] } },
+      { query: `q=${encodeURIComponent(html)}`, body: JSON.stringify({ html }) },
+    )
+    const { container } = await showCard(call)
+    expect(container.querySelector('img, script, a')).toBeNull()
+    expect(Object.fromEntries(lines(container)).Query).toContain(`q=${html}`)
+    expect(container.querySelector('.body')?.textContent).toBe(JSON.stringify({ html }, null, 2))
+    expect(container.querySelector('.answer')?.textContent).toBe(`HTTP 200\n\n${html}`)
+  })
+
+  test('marks look-alike and invisible characters, also behind an escape, and a line break that would look like another pair', async () => {
+    const call = sampleRequest(
+      {},
+      { query: `to=${encodeURIComponent('p\u0430ypal.com')}&q=${encodeURIComponent('x\ndelete=no')}`, body: JSON.stringify({ name: 'a\u200bb' }) },
+    )
+    const { container } = await showCard(call)
+    const pairs = [...container.querySelectorAll('.addr')].map((line) => line.firstChild?.textContent)
+    expect(pairs.slice(0, 2)).toEqual(['to=p⟦U+0430⟧ypal.com', 'q=x⟦U+000A⟧delete=no'])
+    expect(container.querySelector('.body')?.textContent).toContain('a⟦U+200B⟧b')
+    expect(container.querySelector('.marks')).not.toBeNull()
+  })
+
+  test('explains the marks when the only one is a line break in the query', async () => {
+    const { container } = await showCard(sampleRequest({}, { query: 'q=x%0Ay' }))
+    expect(container.querySelector('.marks')).not.toBeNull()
+  })
+
+  test('an escape that is not UTF-8 is shown as it is sent', async () => {
+    const { container } = await showCard(sampleRequest({}, { query: 'q=%FF' }))
+    expect(Object.fromEntries(lines(container)).Query).toBe('q=%FF')
+  })
+
+  test('a request with a part this app does not know is shown raw, with a warning', async () => {
+    for (const request of [{ trailer: 'x' }, { headers: { accept: 5 } }, { headers: ['x'] }, { body: undefined }]) {
+      const { container } = await showCard(sampleRequest({}, request))
+      expect(container.textContent).toMatch(/do not have the shape this app expects/)
+    }
+  })
+
+  test.each([
+    [204, 'ok', 'b-green'],
+    [302, '', 'b-amber'],
+    [403, 'bad', 'b-red'],
+    [500, 'bad', 'b-red'],
+  ])('guarantee 37: an answer of %i is shown first, and only a 2xx looks like a success', async (httpStatus, look, color) => {
+    const text = `HTTP ${httpStatus}\ncontent-type: text/plain\n\nthe answer`
+    const { container } = await showCard(sampleRequest({ status: 'succeeded', httpStatus, result: { content: [{ type: 'text', text }] } }))
+    const outcome = container.querySelector('.outcome')!
+    expect(outcome.firstElementChild?.textContent).toBe(`HTTP ${httpStatus}`)
+    expect(outcome.classList.contains('ok')).toBe(look === 'ok')
+    expect(outcome.classList.contains('bad')).toBe(look === 'bad')
+    expect(outcome.querySelector('.answer')?.textContent).toBe(text)
+    const badge = container.querySelector('.head .badge')!
+    expect([badge.textContent, badge.classList.contains(color)]).toEqual([`HTTP ${httpStatus}`, true])
+  })
+
+  test('an answer that is no longer kept claims no success', async () => {
+    const { container } = await showCard(sampleRequest({ status: 'succeeded', resultExpired: true }))
+    expect(container.querySelector('.outcome')?.textContent).toMatch(/Sent\..*The answer is no longer kept/)
+    expect(container.querySelector('.ok, .b-green')).toBeNull()
+  })
+
+  test('an uncertain request sends the owner to the service, not to a Sent folder', async () => {
+    const { container } = await showCard(sampleRequest({ status: 'unknown', error: 'timeout' }))
+    const alert = container.querySelector('[role="alert"].warn')
+    expect(alert?.textContent).toMatch(/may have been sent.*timeout.*Check at the service whether it happened/)
+    expect(container.textContent).not.toContain('Sent folder')
+  })
+
+  test('the lists show method, host and path, and the status once there is one', () => {
+    const { container } = render(
+      <CallRows
+        now={Date.now()}
+        calls={[
+          sampleRequest({ id: 'r1' }),
+          sampleRequest({ id: 'r2', status: 'succeeded', httpStatus: 403 }),
+          sampleRequest({ id: 'r3', status: 'denied', decidedBy: 'rule', request: null }),
+          sampleCall({ id: 'm1' }),
+        ]}
+      />,
+    )
+    const rows = [...container.querySelectorAll('li')].map((row) => [row.querySelector('a')?.textContent, row.querySelector('.badge')?.textContent])
+    expect(rows).toEqual([
+      ['github · POST api.github.com/repos/o/r/issues', 'waiting'],
+      ['github · POST api.github.com/repos/o/r/issues', 'HTTP 403'],
+      ['github · request', 'denied'],
+      ['gmail · send_message', 'waiting'],
+    ])
   })
 })
 

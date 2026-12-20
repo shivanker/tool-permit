@@ -14,9 +14,10 @@ export function CallRows({ calls, now }: { calls: CallSummary[]; now: number }) 
         <li key={call.id}>
           <div className="row">
             <a className="tool" {...linkTo(`/calls/${call.id}`)}>
-              {reveal(call.connection)} · {reveal(call.tool)}
+              {reveal(call.connection)} ·{' '}
+              {reveal(call.request === null ? call.tool : `${call.request.method} ${call.request.host}${call.request.path}`)}
             </a>
-            <StatusBadge status={call.status} />
+            <StatusBadge call={call} />
           </div>
           <div className="row note">
             <span>{reveal(call.agent)}</span>

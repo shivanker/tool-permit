@@ -7,8 +7,8 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { ApiError, api, type CallDetail, isFinal } from './api'
-import { ConfirmationForm, MailCard, Outcome, RawArguments, StatusBadge } from './CallParts'
-import { ago, dateTime, parseMail, reveal, until } from './format'
+import { ConfirmationForm, MailCard, Outcome, RawArguments, RequestCard, StatusBadge } from './CallParts'
+import { ago, dateTime, parseHttpRequest, parseMail, reveal, until } from './format'
 import { useFailure, usePolling } from './session'
 
 const REFRESH_MS = 4_000
@@ -66,6 +66,7 @@ export function CallView({ id, now, onChange }: { id: string; now: number; onCha
   if (!call) return <p className="note">Loading…</p>
 
   const mail = call.card === 'mail' ? parseMail(call.arguments) : null
+  const request = call.card === 'request' ? parseHttpRequest(call.arguments) : null
   const open = !isFinal(call.status)
   return (
     <article className={`card ${open ? 'card-pending' : ''}`} data-call={call.id}>
@@ -75,7 +76,7 @@ export function CallView({ id, now, onChange }: { id: string; now: number; onCha
         <code className="tool">
           {reveal(call.connection)} · {reveal(call.tool)}
         </code>
-        <StatusBadge status={call.status} />
+        <StatusBadge call={call} />
       </header>
       <p className="times note">
         <span title={dateTime(call.createdAt)}>Asked {ago(call.createdAt, now)}</span>
@@ -91,6 +92,8 @@ export function CallView({ id, now, onChange }: { id: string; now: number; onCha
         <p className="note">The arguments of this call are no longer kept.</p>
       ) : mail !== null ? (
         <MailCard call={call} mail={mail} />
+      ) : request !== null ? (
+        <RequestCard call={call} request={request} />
       ) : (
         <RawArguments call={call} />
       )}
@@ -201,7 +204,8 @@ function SendNow({ call, busy, decide }: { call: CallDetail; busy: boolean; deci
   return (
     <>
       <p className="notice">
-        <b>Approved, not sent.</b> The approval is recorded, but the email has not gone out.
+        <b>Approved, not sent.</b> The approval is recorded, but the {call.card === 'mail' ? 'email' : 'request'} has not
+        gone out.
       </p>
       {agentWaiting ? null : <NoAgentWaiting />}
       <div className="actions">

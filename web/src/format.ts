@@ -70,6 +70,11 @@ function shownChar(char: string, lookalikes: boolean): string {
   return lookalikes && LOOKALIKE.test(char) ? marker(char) : char
 }
 
+/** `reveal` for a value that the card shows as one line of several: a line break in it must not look like the next line. */
+export function revealLine(text: string): string {
+  return reveal(text).replaceAll('\n', marker('\n'))
+}
+
 /** Whether `reveal` showed a character of this text as its code point. */
 export function hasCodePoint(text: string): boolean {
   return /⟦U\+[0-9A-F]{4,6}⟧/.test(text)
@@ -149,6 +154,53 @@ export function parseMail(args: unknown): Mail | null {
   if (bcc !== undefined && !isStringList(bcc)) return null
   if (typeof subject !== 'string' || typeof body !== 'string') return null
   return { to, cc: cc ?? [], bcc: bcc ?? [], subject, body }
+}
+
+/** The arguments of a `request` card: the request as it is sent. */
+export interface HttpRequest {
+  method: string
+  host: string
+  path: string
+  /** Escaped, without the `?`. Empty for none. */
+  query: string
+  headers: Record<string, string>
+  body: string | null
+}
+
+const REQUEST_KEYS = ['method', 'host', 'path', 'query', 'headers', 'body']
+
+/** The arguments as a request, or null if they have any other shape, for the same reason as in parseMail. */
+export function parseHttpRequest(args: unknown): HttpRequest | null {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return null
+  const keys = Object.keys(args)
+  if (keys.length !== REQUEST_KEYS.length || !REQUEST_KEYS.every((key) => keys.includes(key))) return null
+  const { method, host, path, query, headers, body } = args as Record<string, unknown>
+  if (![method, host, path, query].every((value) => typeof value === 'string')) return null
+  if (typeof headers !== 'object' || headers === null || !isStringList(Object.values(headers)) || Array.isArray(headers)) return null
+  if (body !== null && typeof body !== 'string') return null
+  return args as HttpRequest
+}
+
+/** The pairs of a query, each as it is sent and unescaped for reading. One that cannot be unescaped reads as it is sent. */
+export function queryPairs(query: string): { sent: string; read: string }[] {
+  if (query === '') return []
+  return query.split('&').map((sent) => {
+    try {
+      return { sent, read: decodeURIComponent(sent) }
+    } catch {
+      return { sent, read: sent }
+    }
+  })
+}
+
+/** A JSON body indented for reading, or null if the body is not JSON. The server sends only bodies that read back the same. */
+export function indentedJson({ headers, body }: HttpRequest): string | null {
+  if (body === null || !/^application\/(json|[^;]+\+json|x-amz-json-1\.[01])\s*(;|$)/i.test(headers['content-type'] ?? '')) return null
+  try {
+    return JSON.stringify(JSON.parse(body), null, 2)
+  } catch {
+    return null
+  }
 }
 
 /**

@@ -561,6 +561,22 @@ input {
   background: color-mix(in oklab, var(--red) 14%, transparent);
 }
 
+.http-status {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+/* A service's answer can be long: it scrolls in its own box. */
+.answer {
+  max-height: 60vh;
+  overflow: auto;
+}
+
+/* A request's path can be long and has no spaces. */
+.history .tool {
+  overflow-wrap: anywhere;
+}
+
 /* ---- Agents and connections ---- */
 
 .inline-form {
