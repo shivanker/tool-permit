@@ -15,6 +15,7 @@
 import * as z from 'zod'
 import type { SharedConfig } from '../config.ts'
 import { type CachedTool, toolDefinitionHash } from './hash.ts'
+import type { Match } from './patterns.ts'
 import { type NormalisedRequest, REQUEST_TOOL, type RequestShape, isHostOf, parseRequest, requestSchema } from './request.ts'
 
 /**
@@ -227,6 +228,84 @@ export function keyKindTools(kind: KeyKind): CachedTool[] {
 /** The request in the arguments that `tool.parse` returned, or undefined if the tool is not `request`. */
 export function requestOf(tool: CatalogueTool, value: Record<string, unknown>): NormalisedRequest | undefined {
   return tool.card === 'request' ? (value as NormalisedRequest) : undefined
+}
+
+/** A rule that a new connection of a key kind starts with, for all agents. The owner can change or delete it. */
+export interface ShippedRule {
+  tool: string
+  match: Match
+  action: 'deny'
+  /** For the owner: what the rule stops. At most 200 characters. */
+  note: string
+}
+
+const deny = (note: string, match: Match): ShippedRule => ({ tool: REQUEST_TOOL, match, action: 'deny', note })
+
+/** A path in any case, with or without a slash at its end, in case the service reads those as the same. */
+const anyCase = (path: string): string => `(?i)${path}/?`
+
+/**
+ * AWS services that choose the operation by `Action` take it from the query
+ * or from the form body, at any place among the pairs: one rule for each.
+ */
+function denyActions(service: string, actions: string, note: string): ShippedRule[] {
+  const host = `${service}\\.(.+\\.)?amazonaws\\.com`
+  const pattern = `(?i)(.*&)?Action=(${actions})(&.*)?`
+  return [deny(note, { host, query: pattern }), deny(note, { host, body: pattern })]
+}
+
+/** What is known to create or hand out a credential. Not complete: the limit that holds is the scope of the stored key. */
+const SHIPPED_RULES: Record<KeyConnectionKind, readonly ShippedRule[]> = {
+  github: [
+    deny('Adds an SSH, GPG or signing key to the account.', { method: 'POST', path: anyCase('/user/(keys|gpg_keys|ssh_signing_keys)') }),
+    // A repository also answers under its number.
+    deny('Adds a deploy key to a repository.', { method: 'POST', path: anyCase('/(repos/[^/]+/[^/]+|repositories/[^/]+)/keys') }),
+    deny('Creates a token that registers or removes a runner.', {
+      method: 'POST',
+      path: anyCase('/.+/actions/runners/(registration|remove)-token'),
+    }),
+    deny('Creates an installation token or a scoped token of an app.', {
+      method: 'POST',
+      path: anyCase('/(app/installations/[^/]+/access_tokens|applications/[^/]+/token/scoped)'),
+    }),
+  ],
+  vercel: [
+    deny('Creates a Vercel token.', { method: 'POST', path: anyCase('(/v[0-9]+)?/user/tokens') }),
+    deny('Reads environment variables, which hold the projects\' secrets.', {
+      method: 'GET',
+      path: anyCase('(/v[0-9]+)?(/projects/[^/]+)?/env(/.*)?'),
+    }),
+  ],
+  cloudflare: [
+    deny('Creates an API token.', { method: 'POST', path: anyCase('/client/v4/(user|accounts/[^/]+)/tokens') }),
+    deny('Rolls an API token, which gives its new value.', {
+      method: 'PUT',
+      path: anyCase('/client/v4/(user|accounts/[^/]+)/tokens/[^/]+/value'),
+    }),
+    deny('Creates an Access service token, or rotates its secret.', {
+      method: 'POST',
+      path: anyCase('/client/v4/(accounts|zones)/[^/]+/access/service_tokens(/[^/]+/rotate)?'),
+    }),
+    deny('Reads the token that runs a tunnel.', { method: 'GET', path: anyCase('/client/v4/accounts/[^/]+/cfd_tunnel/[^/]+/token') }),
+  ],
+  aws: [
+    ...denyActions(
+      'iam',
+      'CreateAccessKey|CreateLoginProfile|UpdateLoginProfile|CreateServiceSpecificCredential|ResetServiceSpecificCredential|UploadSSHPublicKey',
+      'Creates an access key, a password or another credential of a user.',
+    ),
+    ...denyActions('sts', 'AssumeRole[^&]*|GetSessionToken|GetFederationToken', 'Gives temporary credentials.'),
+    ...denyActions('ec2', 'CreateKeyPair|GetPasswordData', 'Gives the private key or the password of an instance.'),
+    deny('Gives the values stored in Secrets Manager.', {
+      host: 'secretsmanager\\..+\\.amazonaws\\.com',
+      headers: '(?i)(.*\\n)?x-amz-target: secretsmanager\\.(Batch)?GetSecretValue\\n.*',
+    }),
+  ],
+}
+
+/** The rules to make with a new connection of this kind, with `agent_id` null. None for a kind that signs in. */
+export function shippedRules(kind: ConnectionKind): readonly ShippedRule[] {
+  return kind === 'gmail' ? [] : SHIPPED_RULES[kind]
 }
 
 export function catalogueTool(kind: CatalogueKind, name: string): CatalogueTool | null {

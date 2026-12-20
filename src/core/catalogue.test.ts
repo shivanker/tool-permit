@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { type KeyKind, type OAuthKind, apiOrigin, catalogueKind, catalogueTool, exposedToolName, keyKindTools, splitToolName } from './catalogue.ts'
+import { type KeyKind, type OAuthKind, apiOrigin, catalogueKind, catalogueTool, exposedToolName, keyKindTools, shippedRules, splitToolName } from './catalogue.ts'
 import { cachedToolHash } from './hash.ts'
+import { checkMatch, matchesRequest } from './patterns.ts'
+import type { NormalisedRequest } from './request.ts'
 
 const gmail = catalogueKind('gmail', { testGoogleBaseUrl: null }) as OAuthKind
 const keyKind = (kind: string) => catalogueKind(kind, { testGoogleBaseUrl: null }) as KeyKind
@@ -165,6 +167,110 @@ describe('the kinds that use a stored key', () => {
       expect(apiOrigin(keyKind('github'), 'api.vercel.com', config)).toBeNull()
       expect(apiOrigin(keyKind('aws'), 'amazonaws.com', config)).toBeNull()
     }
+  })
+})
+
+describe('guarantee 39: the rules that ship with a kind deny what they name', () => {
+  /** The numbers of the shipped rules that match a request, after it went through parse(). */
+  function matching(kind: KeyKind['kind'], args: Record<string, unknown>): number[] {
+    const parsed = keyKind(kind).tools[0]!.parse(args)
+    if (!parsed.ok) throw new Error(parsed.error)
+    return shippedRules(kind).flatMap((rule, index) => (matchesRequest(rule.match, parsed.value as NormalisedRequest) ? [index] : []))
+  }
+  const form = (host: string, body: string) => ({ method: 'POST', host, path: '/', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body })
+  const query = (host: string, text: string) => ({ method: 'GET', host, path: '/', query: text })
+  const target = (name: string, headers = {}) => ({
+    method: 'POST',
+    host: 'secretsmanager.eu-west-1.amazonaws.com',
+    path: '/',
+    headers: { 'content-type': 'application/x-amz-json-1.1', 'x-amz-target': name, ...headers },
+    body: '{"SecretId":"x"}',
+  })
+  const send = (method: string) => (path: string) => ({ method, path })
+  const post = send('POST')
+  const get = send('GET')
+
+  it('every rule is a deny with patterns that compile and a note that fits, and Gmail has none', () => {
+    expect(shippedRules('gmail')).toEqual([])
+    for (const kind of ['github', 'vercel', 'cloudflare', 'aws'] as const) {
+      expect(shippedRules(kind).length).toBeGreaterThan(0)
+      for (const rule of shippedRules(kind)) {
+        expect(rule).toMatchObject({ tool: 'request', action: 'deny' })
+        expect(checkMatch(rule.match)).toEqual({ ok: true, match: rule.match })
+        expect(rule.note.length).toBeLessThanOrEqual(200)
+      }
+    }
+  })
+
+  // Each entry: the number of the rule, and requests that this rule and no other matches.
+  it.each([
+    ['github', 0, [post('/user/keys'), post('/user/gpg_keys'), post('/user/ssh_signing_keys'), post('/user/%6beys'), post('/USER/keys/'), post('/user/keys?x=1')]],
+    ['github', 1, [post('/repos/o/r/keys'), post('/repositories/42/keys')]],
+    [
+      'github',
+      2,
+      [
+        post('/repos/o/r/actions/runners/registration-token'),
+        post('/orgs/o/actions/runners/remove-token'),
+        post('/enterprises/e/actions/runners/registration-token'),
+      ],
+    ],
+    ['github', 3, [post('/app/installations/1/access_tokens'), post('/applications/Iv1.x/token/scoped')]],
+    ['vercel', 0, [post('/v3/user/tokens'), post('/v12/user/tokens?teamId=t'), post('/user/tokens')]],
+    ['vercel', 1, [get('/v9/projects/p/env'), get('/v10/projects/p/env?decrypt=true'), get('/v1/projects/p/env/id'), get('/v1/env'), get('/v3/env/pull/p/production')]],
+    ['cloudflare', 0, [post('/client/v4/user/tokens'), post('/client/v4/accounts/a/tokens')]],
+    ['cloudflare', 1, [send('PUT')('/client/v4/user/tokens/t/value'), send('PUT')('/client/v4/accounts/a/tokens/t/value')]],
+    ['cloudflare', 2, [post('/client/v4/accounts/a/access/service_tokens'), post('/client/v4/zones/z/access/service_tokens'), post('/client/v4/accounts/a/access/service_tokens/t/rotate')]],
+    ['cloudflare', 3, [get('/client/v4/accounts/a/cfd_tunnel/t/token')]],
+    [
+      'aws',
+      0,
+      [
+        query('iam.amazonaws.com', 'Action=CreateAccessKey&Version=2010-05-08'),
+        query('iam.amazonaws.com', 'Version=2010-05-08&Action=CreateLoginProfile'),
+        query('iam.us-east-1.amazonaws.com', 'Action=UpdateLoginProfile'),
+        // The action in a query of a POST, and one hidden behind another.
+        { ...query('iam.amazonaws.com', 'Action=ListUsers&Action=UploadSSHPublicKey'), method: 'POST' },
+        query('iam.amazonaws.com', '%41ction=Create%41ccessKey'),
+      ],
+    ],
+    [
+      'aws',
+      1,
+      [
+        form('iam.amazonaws.com', 'Action=CreateAccessKey&UserName=u&Version=2010-05-08'),
+        form('iam.amazonaws.com', 'UserName=u&Action=CreateServiceSpecificCredential'),
+        form('iam.amazonaws.com', '%41ction=Reset%53erviceSpecificCredential'),
+      ],
+    ],
+    ['aws', 2, [query('sts.amazonaws.com', 'Action=AssumeRole&RoleArn=x'), query('sts.eu-west-1.amazonaws.com', 'Action=GetSessionToken')]],
+    ['aws', 3, [form('sts.eu-west-1.amazonaws.com', 'Action=AssumeRoleWithWebIdentity&RoleArn=x'), form('sts.amazonaws.com', 'Action=GetFederationToken')]],
+    ['aws', 4, [query('ec2.us-east-1.amazonaws.com', 'Action=CreateKeyPair&KeyName=k')]],
+    ['aws', 5, [form('ec2.us-east-1.amazonaws.com', 'Action=GetPasswordData&InstanceId=i')]],
+    ['aws', 6, [target('secretsmanager.GetSecretValue'), target('secretsmanager.BatchGetSecretValue', { accept: 'a' })]],
+  ] as const)('%s, rule %i', (kind, index, requests) => {
+    for (const args of requests) expect({ args, rules: matching(kind, args) }).toEqual({ args, rules: [index] })
+  })
+
+  it.each([
+    ['github', [get('/repos/o/r/issues'), get('/user/keys'), get('/repos/o/r/keys'), post('/repos/o/r/issues'), post('/repos/o/keys/issues'), get('/repos/o/r/actions/runners')]],
+    ['vercel', [get('/v9/projects'), get('/v9/projects/env'), get('/v6/deployments'), get('/v1/projects/p/environments'), post('/v10/projects/p/env'), get('/v5/user/tokens')]],
+    ['cloudflare', [get('/client/v4/zones'), get('/client/v4/user/tokens'), get('/client/v4/user/tokens/verify'), post('/client/v4/zones/z/dns_records'), get('/client/v4/accounts/a/cfd_tunnel')]],
+    [
+      'aws',
+      [
+        query('iam.amazonaws.com', 'Action=ListAccessKeys&Version=2010-05-08'),
+        form('iam.amazonaws.com', 'Action=ListUsers&UserName=CreateAccessKey'),
+        query('sts.amazonaws.com', 'Action=GetCallerIdentity'),
+        query('ec2.us-east-1.amazonaws.com', 'Action=DescribeInstances'),
+        // Another service may have an action of the same name.
+        query('rds.us-east-1.amazonaws.com', 'Action=CreateKeyPair'),
+        target('secretsmanager.ListSecrets'),
+        target('secretsmanager.DescribeSecret', { accept: 'secretsmanager.GetSecretValue' }),
+      ],
+    ],
+  ] as const)('%s: ordinary requests match none', (kind, requests) => {
+    for (const args of requests) expect({ args, rules: matching(kind, args) }).toEqual({ args, rules: [] })
   })
 })
 
