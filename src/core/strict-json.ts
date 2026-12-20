@@ -28,6 +28,13 @@ export interface StrictParseOptions {
    * left to the caller.
    */
   exactIntegerAt?: readonly (readonly string[])[]
+  /**
+   * True to refuse, anywhere in the text, a number beyond ±(2^53 - 1), by its
+   * source text, with `inexact_integer`. JSON.parse would round such an
+   * integer to another one. A number that large is refused however it is
+   * written (`1e20` too), because its canonical form is written as an integer.
+   */
+  safeNumbers?: boolean
 }
 
 /** The text of an integer that a double holds exactly. `-0` is not one: it would come back as 0. */
@@ -39,7 +46,7 @@ function isExactIntegerText(text: string): boolean {
  * Parses `text` as exactly one JSON value. Refuses a key that repeats within
  * one object (keys are compared after decoding escapes, so "a" and "a"
  * are the same key), comments, trailing commas, empty text, two values, and
- * anything JSON.parse refuses. See StrictParseOptions for `exactIntegerAt`.
+ * anything JSON.parse refuses. StrictParseOptions can refuse more.
  * Never throws.
  */
 export function strictParse(text: string, options: StrictParseOptions = {}): StrictParseResult {
@@ -89,7 +96,9 @@ export function strictParse(text: string, options: StrictParseOptions = {}): Str
       if (depth <= pathDepth) path[depth - 1] = property
     },
     onLiteralValue: (value, offset, length) => {
-      if (typeof value !== 'number' || depth === 0 || depth > pathDepth) return
+      if (typeof value !== 'number') return
+      if (options.safeNumbers === true && Math.abs(Number(text.slice(offset, offset + length))) > Number.MAX_SAFE_INTEGER) inexact = true
+      if (depth === 0 || depth > pathDepth) return
       const here = exactAt.some((wanted) => wanted.length === depth && wanted.every((key, index) => path[index] === key))
       if (here && !isExactIntegerText(text.slice(offset, offset + length))) inexact = true
     },

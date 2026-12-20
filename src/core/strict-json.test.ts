@@ -105,4 +105,27 @@ describe('strictParse', () => {
       expect(strictParse(`{"a":${deep},"id":2.5}`, at)).toEqual({ ok: false, error: 'inexact_integer' })
     })
   })
+
+  describe('safeNumbers: no number that JSON.parse could turn into another integer', () => {
+    const safe = { safeNumbers: true }
+
+    it.each(['0', '-0', '1.5', '1e3', '9007199254740991', '-9007199254740991', '1e-400', '{"a":[1,{"b":2.25}]}'])('accepts %s', (text) => {
+      expect(strictParse(text, safe)).toEqual({ ok: true, value: JSON.parse(text) })
+    })
+
+    it.each(['9007199254740992', '9007199254740993', '-9007199254740992', '123456789012345678901234567890', '9007199254740993.0', '1e20', '1e400'])(
+      'refuses %s, at the top and at any depth',
+      (number) => {
+        for (const text of [number, `[${number}]`, `{"a":{"b":[0,{"c":${number}}]}}`]) {
+          expect(strictParse(text, safe)).toEqual({ ok: false, error: 'inexact_integer' })
+        }
+      },
+    )
+
+    it('leaves numbers in strings alone, works with exactIntegerAt, and is off by default', () => {
+      expect(strictParse('{"a":"9007199254740993"}', safe).ok).toBe(true)
+      expect(strictParse('{"id":1.5}', { ...safe, exactIntegerAt: [['id']] })).toEqual({ ok: false, error: 'inexact_integer' })
+      expect(strictParse('[9007199254740993]').ok).toBe(true)
+    })
+  })
 })
