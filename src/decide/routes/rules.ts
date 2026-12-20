@@ -72,10 +72,10 @@ export function ruleRoutes(deps: Deps): Hono<OwnerEnv> {
           if (kind === null || catalogueTool(kind, body.tool) === null) throw refuse(400, 'unknown_tool', 'not a tool of this connection')
         }
       }
-      // One rule per combination (a unique constraint with NULLS NOT DISTINCT).
+      // One rule without patterns per combination (a partial unique index with NULLS NOT DISTINCT).
       const saved = await client.query<RuleRow>(
         `INSERT INTO rules (profile, agent_id, connection_id, tool, action) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (profile, agent_id, connection_id, tool) DO UPDATE SET action = EXCLUDED.action
+         ON CONFLICT (profile, agent_id, connection_id, tool) WHERE match IS NULL DO UPDATE SET action = EXCLUDED.action
          RETURNING id, agent_id, connection_id, tool, action`,
         [profile, body.agentId, body.connectionId, body.tool, body.action],
       )

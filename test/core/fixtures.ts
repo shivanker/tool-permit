@@ -76,7 +76,7 @@ export async function setRule(
     await bumpPolicyVersion(client, profile)
     await client.query(
       `INSERT INTO rules (profile, agent_id, connection_id, tool, action) VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (profile, agent_id, connection_id, tool) DO UPDATE SET action = EXCLUDED.action`,
+       ON CONFLICT (profile, agent_id, connection_id, tool) WHERE match IS NULL DO UPDATE SET action = EXCLUDED.action`,
       [profile, rule.agentId ?? null, rule.connectionId ?? null, rule.tool ?? null, rule.action],
     )
   })
