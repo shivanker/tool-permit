@@ -158,7 +158,7 @@ Every read of personal data asks by default. The owner can set an allow rule for
 - **M3, reads and Calendar.** Gmail reads and Calendar tools with purpose-built cards, history encryption and pruning.
 - **M4, expansion.** Any remote MCP server by URL (with a guard against private addresses), which also brings Namecheap and the vendors' own servers; the custom-tool template; previews for replies, forwards and drafts; the optional deployment split; MCP Tasks.
 
-M0 and M1 are built and tested against a fake Google (2026-11-29). Their checks against a real Google account are open, and wait until the Gmail send is needed. Until 2026-12-20, M3 and M4 were named M2 and M3.
+M0 and M1 are built and tested against a fake Google (2026-11-29). Their checks against a real Google account are open, and wait until the Gmail send is needed. Until 2026-12-20, M3 and M4 were named M2 and M3. M2 is built and deployed to the test deployment (2026-12-20); its proof with real keys and group-agent is open.
 
 **Later:** tools from an OpenAPI file, a passkey confirmation on each approval, vault keys that the server does not keep (each profile's tokens encrypted under a key derived from that person's passkey and supplied at approval time), result redaction, a 1Password store, a WhatsApp bridge.
 
