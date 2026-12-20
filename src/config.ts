@@ -39,6 +39,8 @@ export interface SharedConfig {
   skipMigrate: boolean
   /** Only in tests: the base URL of test/fake-google. See docs/design.md. */
   testGoogleBaseUrl: string | null
+  /** Only in tests: where the requests of API connections go, with the real host name in the Host header. */
+  testApiBaseUrl: string | null
 }
 
 export interface ExecuteConfig {
@@ -111,6 +113,7 @@ const schema = z.object({
   TRUST_PROXY: flag,
   SKIP_MIGRATE: flag,
   TEST_GOOGLE_BASE_URL: optional,
+  TEST_API_BASE_URL: optional,
 })
 
 /** Reads PROFILES: `name:Display Name,name:Display Name`. */
@@ -182,8 +185,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (!local && new URL(value.MCP_ORIGIN).hostname === new URL(value.APP_ORIGIN).hostname) {
     throw new ConfigError('MCP_ORIGIN: must be another host name than APP_ORIGIN, so that cookies never go to the agents\' endpoint')
   }
-  if (value.TEST_GOOGLE_BASE_URL !== undefined && !local) {
-    throw new ConfigError('TEST_GOOGLE_BASE_URL: allowed only when APP_ORIGIN is http://localhost or http://127.0.0.1')
+  for (const name of ['TEST_GOOGLE_BASE_URL', 'TEST_API_BASE_URL'] as const) {
+    if (value[name] !== undefined && !local) {
+      throw new ConfigError(`${name}: allowed only when APP_ORIGIN is http://localhost or http://127.0.0.1`)
+    }
   }
 
   const pair = <T>(names: string[], values: (string | undefined)[], make: (present: string[]) => T): T | null => {
@@ -221,6 +226,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       trustProxy: value.TRUST_PROXY,
       skipMigrate: value.SKIP_MIGRATE,
       testGoogleBaseUrl: value.TEST_GOOGLE_BASE_URL ?? null,
+      testApiBaseUrl: value.TEST_API_BASE_URL ?? null,
     },
     execute: {
       vaultKey: readKey('VAULT_KEY', value.VAULT_KEY, value.VAULT_KEY_FILE),

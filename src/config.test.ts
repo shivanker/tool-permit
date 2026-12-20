@@ -57,6 +57,7 @@ describe('loadConfig', () => {
     ['a lifetime that is not a number', { CALL_LIFETIME_SECONDS: 'soon' }],
     ['a bad profile name', { PROFILES: 'Alice:Alice' }],
     ['the test Google outside localhost', { TEST_GOOGLE_BASE_URL: 'http://127.0.0.1:9' }],
+    ['the test API outside localhost', { TEST_API_BASE_URL: 'http://127.0.0.1:9' }],
     ['a proxy flag that is not 1 or 0', { TRUST_PROXY: 'yes' }],
     ['a migrate flag that is not 1 or 0', { SKIP_MIGRATE: 'on' }],
   ])('refuses %s', (_name, overrides) => {
@@ -80,11 +81,11 @@ describe('loadConfig', () => {
     }
   })
 
-  it('allows one host and the test Google on localhost', () => {
-    const config = loadConfig(
-      env({ APP_ORIGIN: 'http://localhost:7400', MCP_ORIGIN: 'http://localhost:7400', TEST_GOOGLE_BASE_URL: 'http://127.0.0.1:9' }),
-    )
-    expect(config.shared.testGoogleBaseUrl).toBe('http://127.0.0.1:9')
+  it('allows one host, the test Google and the test API on localhost', () => {
+    const local = { APP_ORIGIN: 'http://localhost:7400', MCP_ORIGIN: 'http://localhost:7400' }
+    const config = loadConfig(env({ ...local, TEST_GOOGLE_BASE_URL: 'http://127.0.0.1:9', TEST_API_BASE_URL: 'http://127.0.0.1:8' }))
+    expect(config.shared).toMatchObject({ testGoogleBaseUrl: 'http://127.0.0.1:9', testApiBaseUrl: 'http://127.0.0.1:8' })
+    expect(loadConfig(env(local)).shared).toMatchObject({ testGoogleBaseUrl: null, testApiBaseUrl: null })
   })
 })
 
