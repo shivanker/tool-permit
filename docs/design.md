@@ -2,7 +2,7 @@
 
 This turns [plan-v2.md](plan-v2.md) into something to build from. The plan's decisions are settled; this document adds the detail. Where the two disagree, the plan wins and this document has a bug.
 
-Scope: milestones M0 and M1 (one job: an agent asks to send an email from the owner's Gmail, and the owner approves it on a phone). The last section, "Next: API connections", sets the scope of M2; its design is not written yet.
+Scope: milestones M0 and M1 (one job: an agent asks to send an email from the owner's Gmail, and the owner approves it on a phone). The last section, "API connections", is the design of M2 (API keys for group-agent); it is being built.
 
 ## Facts the design rests on
 
@@ -503,9 +503,9 @@ Exact versions in `package.json`, a committed lock file, `npm ci` everywhere. No
 - ~~That Vercel serves `public/` next to the function and two domains reach one deployment.~~ Settled: two domains reach one deployment; the function serves `public/` itself (see "Hosting").
 - Cold start, and what a 45 s hold costs on Neon.
 
-## Next: API connections (M2)
+## API connections (M2)
 
-The scope was agreed on 2026-12-20; see "Second release" in the plan. Nothing in this section is built, and the design in detail (the tables, the tool's schema, the card) is still to be written. This section says what that design must hold to.
+The scope was agreed on 2026-12-20; see "Second release" in the plan. This section is the design. Where it says nothing, the sections above hold: agent keys and `/mcp/<profile>`, strict parsing, the call's states and the claim, the hold with its receipt and `check_call`, the sealed vault, the client that sends a request once, the limits, push and the login.
 
 ### Who the agent is
 
@@ -518,49 +518,198 @@ Until now an agent was a coding agent on the owner's machine, working for the ow
 ### What is promised about credentials
 
 - **The stored key reaches the service's own hosts and nothing else:** not the agent, not a log, not another host, not across a redirect. This is guarantee 16, with a key in place of a token.
-- **An agent can still come to hold a credential of its own, if a call creates one:** a new token, an access key, a deploy key, an SSH key added to an account, a signed URL. tool-permit does not promise that this cannot happen. Each service ships with rules that deny the calls known to do it, and the owner can change them. The limit that holds is the scope of the stored key, which the owner sets where the key is made.
+- **An agent can still come to hold a credential of its own, if a call creates one:** a new token, an access key, a deploy key, an SSH key added to an account, a signed URL. tool-permit does not promise that this cannot happen. Each service ships with rules that deny the calls known to do it, and the owner can change them. The limit that holds is the scope of the stored key, which the owner sets where the key is made (`docs/keys.md`).
 - **Some keys can take tool-permit over:** one that can deploy to the tool-permit deployment, read its database address or change the DNS of its host names. So can a login on an agent's machine that can deploy to it. tool-permit cannot see this. The guide to scoping keys says so, and the owner keeps such keys and logins away from agents.
 
-### What a call is
+### Facts this part rests on
 
-One HTTP request, complete before anything is sent.
+Checked on 2026-12-20.
 
-- **The agent gives** a method, a path, a query, headers from a short list, and a body. The connection's service fixes the scheme, the hosts and the port, and tool-permit adds the key. An `Authorization`, `Cookie`, `Host` or proxy header from the agent is refused.
-- **The request is checked, stored and bound as arguments are today.** The binding hash covers the method, the host, the path, the query, the headers and the body, so an approval is for that request and no other.
-- **After the request is written, tool-permit only reads.** It sends no second request, follows no redirect, fetches no next page, and accepts no upgrade to another protocol and no `Expect: 100-continue`. Whatever the answer says, a further request is a new call, with its own rule and its own approval.
-- **The answer may be long or streamed.** It is read up to a limit in time and in size. An answer that was cut is given to the agent as cut, with what arrived. The limits are there for the host and the database, not for safety: a long answer changes nothing about what was approved.
-- **The status line comes before the body,** so an answer that is cut does not by itself make the outcome uncertain, as a cut JSON-RPC answer does today.
+- **`re2js` 2.11.0** (released 2026-12-11) is a JavaScript port of RE2: no backtracking, no look-around, no back-references, time linear in the input. No dependencies, no install script. `RE2JS.compile(pattern, RE2JS.DOTALL).matcher(text).matches()` matches the whole text. Measured here: a 64 KiB text against an ordinary pattern takes about 8 ms; `(a+)+$` on 64 KiB takes 12 ms.
+- **`@smithy/signature-v4` 5.7.6 with `@smithy/hash-node` 4.5.2** is AWS's own SigV4 signer (it brings `@smithy/core`, `@smithy/types` and `tslib`; none has an install script). It reproduces the signature of AWS's published test `get-vanilla-query-order-key-case`.
+- **Vercel:** a token is sent as `Authorization: Bearer`. `POST /v3/user/tokens` returns a new token. A token is scoped to the account, a team or a project; there is no read-only scope.
+- **GitHub:** a fine-grained token is sent as `Authorization: Bearer`; the API wants a `User-Agent`. Logs and archives are answered with a redirect to a signed URL.
+- **Cloudflare:** an API token is sent as `Authorization: Bearer` to `https://api.cloudflare.com/client/v4/`.
+- **AWS:** each request is signed with the access key (SigV4) for one service and one region, which the host name gives. Some services choose the operation by `Action` in the query or the form body, some by the `X-Amz-Target` header, some by method and path.
 
-### Rules
+### Kinds
 
-- **A rule may carry patterns** for the method, the path and the body: regular expressions. With them the owner approves or refuses a class of requests ahead of time. With no rule that matches, the answer is ask.
-- **A pattern is matched against the request as tool-permit will send it** (the path after it was checked and normalised), never against the agent's text, and it must match the whole value.
-- **Matching must take time linear in the input.** A request is the agent's text, and a pattern that backtracks can be made to run for a long time on the one thread that serves everyone (the address check in the catalogue has the same concern). Node's own regular expressions backtrack.
-- **The rules that ship with a service are ordinary rules,** added when the connection is made. The owner sees them, and can change or delete them.
+`src/core/catalogue.ts` gets four kinds. Each has one tool, `request`, and the card `request`.
 
-### What changes in what is built
+| Kind | Hosts | Credential | Headers an agent may set |
+|---|---|---|---|
+| `github` | `api.github.com` | `Authorization: Bearer <token>` | `accept`, `content-type`, `x-github-api-version` |
+| `vercel` | `api.vercel.com` | `Authorization: Bearer <token>` | `accept`, `content-type` |
+| `cloudflare` | `api.cloudflare.com` | `Authorization: Bearer <token>` | `accept`, `content-type` |
+| `aws` | `<service>.<region>.amazonaws.com`, and `<service>.amazonaws.com` for the services of a fixed list (`iam`, `sts`, `route53`, `cloudfront`, `organizations`), which sign for `us-east-1` | SigV4 with an access key id and its secret | `accept`, `content-type`, `x-amz-target` |
 
-| Part | Today | For API connections |
+- **AWS hosts.** `<service>` is one label of `a-z`, `0-9` and `-`. `<region>` matches `(us|eu|ap|sa|ca|me|af|il|mx)-[a-z]+-[0-9]`. A host with more labels (a bucket's own host name, an API Gateway address, an instance's address) is refused, so a signature goes only to a service's own endpoint. The signing name is the service label, except for a short table of services whose names differ (`email` signs as `ses`). S3 is reached by path (`s3.<region>.amazonaws.com/<bucket>/<key>`), and its paths are signed without the second escaping.
+- **`connections.url`** is the kind's origin (`https://api.github.com`); for `aws` it is `https://amazonaws.com`, a label only. The host a call goes to is in its arguments.
+- **No tool server defines the tool,** so there is no tool list to fetch. When a key is stored, `connections.tools` is set to our own definition of `request` with its hash, and everything that reads the cached hash works as it does today. `refreshTools` on these kinds writes the same again.
+- **tool-permit sets** `authorization`, `user-agent: tool-permit`, `accept-encoding: identity`, `content-length`, and for AWS `x-amz-date` and `x-amz-content-sha256`. Node sets `Host` from the URL.
+
+### The `request` tool
+
+What an agent gives (a strict schema; an unknown field is refused):
+
+| Field | |
+|---|---|
+| `method` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH` or `DELETE`. |
+| `host` | Needed for `aws`. For the other kinds it may be left out, and if given it must be the kind's host. |
+| `path` | Starts with `/`. May carry the query after a `?`, if `query` is not given. |
+| `query` | The query string without the `?`. |
+| `headers` | An object of names from the kind's list. |
+| `body` | Text. Not with `GET` or `HEAD`. Needs a `content-type`. |
+| `json` | Any JSON value, in place of `body`. `content-type` becomes `application/json` unless one is given. |
+
+`parse()` turns this into **the normalised request**: `{ method, host, path, query, headers, body }`, where `query` is text (empty for none), `headers` has lower-case names, and `body` is text or null. This one value is stored, hashed (so the binding hash covers all of it), shown on the card, matched by rules, and sent. `parse()` accepts its own output and returns it unchanged, because the claim reads the stored arguments through it again.
+
+**Path.** At most 2048 characters. Only characters that a URL path may hold unescaped (letters, digits, `-._~!$&'()*+,;=:@`) and `%XX` escapes; anything else must come escaped. An escape of a letter, a digit, `-`, `.`, `_` or `~` is replaced by the character, and the other escapes get upper-case digits, so one path has one spelling. Refused: an empty segment (`//`), a `.` or `..` segment (after the replacement), `%2F`, `%5C`, an escape below `%20` or `%7F`, a backslash, a `#`. As a last check, Node's `URL` must read `https://<host><path>?<query>` back with the same host, path and query, and no user name; if it reads anything else, the request is refused.
+
+**Query.** At most 4096 characters, of the path's characters plus `/` and `?`, with the same handling of escapes. The order of the pairs is kept. For `aws`, a name or a value may hold only letters, digits, `-._~` and escapes (so no `+`, whose meaning differs between readers), because the signer builds its own canonical form of the query from the pairs.
+
+**Headers.** A name outside the kind's list is refused, also `authorization`, `cookie`, `host` and any `x-amz-*` but `x-amz-target`. A value is visible ASCII and spaces, at most 256 characters.
+
+**Body.** At most 64 KiB as UTF-8. What is stored and sent depends on the content type:
+
+- a JSON type (`application/json`, `application/*+json`, `application/x-amz-json-1.0`, `-1.1`): the text must read as strict JSON (no repeated key, as `src/core/strict-json.ts` reads it; an integer outside ±(2^53 − 1) is refused, because it would not survive the reading), and its canonical form (RFC 8785) is what is stored and sent. So a rule's pattern sees one spelling of each body: no `\u` escape of a plain letter, no second `query` key.
+- `application/x-www-form-urlencoded`: normalised like a query.
+- any other type: sent as given.
+
+### The key
+
+The owner enters it in the app. `PUT /api/connections/:id/key` with `{ token, account? }`, or for `aws` `{ accessKeyId, secretAccessKey, account? }`; `account` is a label of at most 64 characters for the card, which the owner chooses. `decide` hands it to `Executor.setKey(profile, connectionId, key, account)` and keeps nothing.
+
+- **Shape.** A token is 1 to 1024 visible ASCII characters without a space. An access key id is 16 to 128 of `A-Z` and `0-9`; a secret is 16 to 128 of `A-Za-z0-9/+=`. tool-permit does not try the key at the service: the first call shows whether it works.
+- **Stored** in `secrets` with the kind `api_key`, sealed like the tokens (the associated data names the profile, the connection, the kind and the generation).
+- **One transaction** (`src/execute/key.ts`): the profile's lock, the connection's row, `generation + 1`, `status = connected`, `account_sub = key:<generation>`, `account` = the label, `tools` = our definition, and the sealed key under the new generation. For these kinds `account_sub` therefore changes with each key: a call made under one key fails its recheck (`account`) once another key is stored. `forget` and deleting the connection work as for tokens.
+- A key is refused for the kind `gmail` (`wrong_kind`), and a sign-in is refused for these kinds.
+
+### Rules with patterns
+
+`rules` gets two columns: `match` (jsonb or null) and `note` (text, at most 200 characters, for the owner).
+
+- **`match`** is `{ method?, host?, path?, query?, headers?, body? }`, with at least one. Each is an RE2 pattern of at most 512 characters. A rule with `match` needs a connection of one of these kinds and the tool `request`; its agent may be null.
+- **A rule matches a request** if each pattern it has matches the whole of its value in the normalised request, with `.` matching every character. `query` and `body` are the empty text when the request has none. `headers` is the request's headers as lines of `name: value` and a line feed each, sorted by name.
+- **Resolution** (`src/core/rules.ts`), for a call of a `request` tool:
+  1. The rules without `match` resolve as before. If they say deny, the answer is deny.
+  2. Otherwise, if rules with `match` match the request: deny if one of them denies, else ask if one asks, else allow. Which agent a rule names does not rank them.
+  3. Otherwise the answer of step 1; with no rule at all, ask.
+- **Why this order.** A rule with patterns says more than one without, so it wins over an ask or an allow for the whole tool. A deny for the whole tool is the owner taking it away, and no pattern opens it again. Among patterns there is no "more specific", so the strictest wins; "deny all of these except that one" cannot be written, and the owner narrows the deny instead.
+- **`tools/list`** has no request to match, so it hides `request` only when step 1 says deny.
+- **The claim** resolves again with the stored request, and fails the call (`recheck:rule`) if the answer differs from the one at submit.
+- **Patterns are compiled by `re2js`** (`src/core/patterns.ts`), when a rule is saved (a pattern it refuses is a 400) and, cached, when a call is checked. Node's own regular expressions are never used on a request with an owner's pattern.
+- **Limits.** 200 rules in a profile, 50 with `match` on one connection.
+- **The table.** One rule per combination holds only for rules without `match` (a partial unique index). `PUT /api/rules` with `match: null` sets the rule of a combination, as before; with a `match` it adds a rule. `PUT /api/rules/:id` changes a rule's action, `match` and `note`.
+
+### Rules that ship with a kind
+
+Made with the connection, in the same transaction, for all agents, with the action deny and a note that says what each stops. They are ordinary rows: the owner sees them, and can change or delete them. The lists are in `src/core/catalogue.ts`; they name what is known to create or hand out a credential, and are not complete.
+
+- **`github`:** adding an SSH, GPG or signing key to the account (`POST /user/keys`, `/user/gpg_keys`, `/user/ssh_signing_keys`); a deploy key (`POST /repos/<o>/<r>/keys`); a runner's registration or removal token (`POST .../actions/runners/(registration|remove)-token`, for a repository, an organisation or an enterprise); an installation or scoped token (`POST /app/installations/<id>/access_tokens`, `POST /applications/<id>/token/scoped`).
+- **`vercel`:** creating a token (`POST /v<n>/user/tokens`); reading environment variables, which hold the projects' secrets (`GET /v<n>/projects/<p>/env...`, `GET /v<n>/env...`).
+- **`cloudflare`:** creating or rolling an API token (`POST .../user/tokens`, `POST .../accounts/<a>/tokens`, `PUT .../tokens/<t>/value`); an Access service token (`POST .../access/service_tokens`, and its `rotate`); a tunnel's token (`GET .../cfd_tunnel/<t>/token`).
+- **`aws`:** on `iam`, the actions `CreateAccessKey`, `CreateLoginProfile`, `UpdateLoginProfile`, `CreateServiceSpecificCredential`, `ResetServiceSpecificCredential` and `UploadSSHPublicKey`; on `sts`, `AssumeRole*`, `GetSessionToken` and `GetFederationToken`; on `ec2`, `CreateKeyPair` and `GetPasswordData` (each as one rule for the query and one for the form body); on `secretsmanager`, `GetSecretValue` and `BatchGetSecretValue` (by `x-amz-target`).
+
+### Running a call
+
+`runCall` goes by the connection's kind. For these kinds (`src/execute/api.ts`):
+
+1. The claim, as today. Its rechecks read the stored arguments through `parse()` and resolve the rule with them.
+2. Read the key. It must be of the generation the claim read; else the call is `failed` (`no_key`, `generation_changed`).
+3. Build the request from the normalised arguments. The host is checked against the kind once more. For `aws`, sign it. A failure here is `failed`: nothing was sent.
+4. The dispatch mark, with the connection's generation and the tool's hash, then the check of the run's own clock, as today.
+5. `sendOnce` (`src/execute/http.ts`), once. There is no second request: no retry after a `401`, no redirect, no next page.
+6. Read the answer and finish.
+
+**The answer.** The status line and headers come first; then the body is read until it ends, until 1 MiB, or until 60 s after the request was sent, whichever is first. The result is one text block:
+
+```
+HTTP <status>
+<name>: <value>        for each header of a short list
+
+<body>
+[tool-permit: the answer was cut after <n> bytes: <size | time | broken>]
+```
+
+- **Headers passed on:** `content-type`, `link`, `etag`, `last-modified`, `retry-after`, the rate-limit headers, and the services' request ids. Never `location`, `set-cookie` or `www-authenticate`. So a download that the service answers with a redirect is a `302` without its address: refused for now.
+- **A body that is not UTF-8** is not shown; the result says how many bytes it had.
+- **If the answer holds the stored key** (the token, or the AWS secret), in a header or the body, each occurrence is replaced by `[removed by tool-permit]`.
+- `isError` is set for a status of 400 or more, so that an agent notices.
+
+**Outcomes.**
+
+| Outcome | When |
+|---|---|
+| `succeeded` | The service answered: any status from 200 to 599, whatever it says. The call was sent once and this is its answer. A body that was cut does not change this, because the status came first. |
+| `failed` | Nothing was sent: a check before the request failed, the mark was refused, or the connection was never made (the list of error codes in `fetch.ts`, and only if the connection was not established). |
+| `unknown` | The request was written and no status line came: a broken connection, a timeout, an answer that is not HTTP, a status outside 200 to 599. |
+
+The card and the history show the status of a `succeeded` call, so a `403` does not look like a success. An agent that reads a `500` must judge for itself whether the service did anything; tool-permit says only what it knows, that the request was sent once and this came back.
+
+### The MCP endpoint
+
+- **`tools/list`** shows `<connection>__request` for each granted, connected connection of these kinds, with our schema and a description that names the service and its host, says that tool-permit adds the credentials and that no `Authorization` may be sent, that a redirect is not followed, and that the answer is the status, some headers and up to 1 MiB of body. It says that, by the owner's rules, a call runs at once, is refused, or waits for the owner.
+- **`tools/call`** is unchanged: validate before any lock, create under the locks, resolve the rule with the normalised request, then deny, run or hold.
+- **The answers by status** are the same, with one change of words: for `unknown` on these kinds, "Ask the user to check at the service whether it happened."
+
+### The owner's API and the app
+
+| Route | Does |
+|---|---|
+| `POST /api/connections` `{ kind, name }` | Also the four kinds. Makes the kind's shipped rules. |
+| `PUT /api/connections/:id/key` | Stores the key (see "The key"). Answers with the connection. |
+| `GET /api/rules`, `PUT /api/rules`, `PUT /api/rules/:id`, `DELETE /api/rules/:id` | Rules with `match` and `note`. |
+
+`Connection` gets `auth` (`oauth` or `key`). `CallSummary.card` is `mail` or `request`, and for a `request` call it carries `method`, `host` and `path` (they are in the sealed arguments, so a list reads them only while the arguments are kept) and, once finished, the HTTP status.
+
+**The card** shows the agent, the connection and its account label, then the method, the host, the path, the query (one pair on a line, unescaped for reading, with the sent text beside it when they differ), the headers, and the body (a JSON body indented for reading). Look-alike and invisible characters are marked as on the mail card. After the run it shows the status and the answer.
+
+**Connections** offers the four kinds, a form for the key (a password field; the key is never shown again), and each connection's rules: the shipped ones and the owner's, with a form to add or change one.
+
+**Push** text is unchanged: the agent, the connection and the tool, never the request.
+
+### Configuration and tests
+
+- `TEST_API_BASE_URL`: where requests of these kinds go in tests, with the real host name in the `Host` header, so the fake sees the bytes a service would see. Accepted only on localhost, like `TEST_GOOGLE_BASE_URL`.
+- **Fake API** (`test/fake-api/`): records every request (method, host, target, headers, body). Switches: a status, a slow or endless body, a body over the limit, a connection dropped before or after the status line, a redirect, an answer that echoes the `Authorization` header.
+- **AWS signing** is tested against AWS's published test vector, and at the fake by signing the recorded request again with the test key.
+
+### Guarantees
+
+| # | Guarantee | Where |
 |---|---|---|
-| Catalogue | One kind (`gmail`), one tool with a narrow schema | A kind for each service, with its hosts and one `request` tool |
-| Secrets | `oauth_tokens` | Also a stored key: a token, or for AWS an access key id and its secret |
-| Getting the credential | A sign-in at Google | The owner enters the key in the app |
-| Outbound guard | A few exact URLs, no query string | The service's hosts, with any path and query that passed the check |
-| Rules | Agent, connection, tool | Also patterns on the request |
-| Card | A mail | A request: method, host, path, query, body |
-| Outcome | Read from a verified JSON-RPC answer | Read from the HTTP status |
-| Confirmation form | Google's | None |
+| 31 | A stored key goes only to its kind's hosts, over https, and never to an agent, a log or the owner's API. An answer that holds it is passed on without it. | execute |
+| 32 | One approval sends one request. A redirect, a `401` or a broken answer sends nothing more. | execute, test/flow |
+| 33 | What is sent is the normalised request the card showed: method, host, path, query, headers and body, and nothing an agent sent besides. | execute, test/flow |
+| 34 | A request that cannot be normalised creates no call: another host, a dot or empty segment, `%2F`, a backslash, a header off the list, an `Authorization`, a repeated key in a JSON body, a body over the limit. | core/catalogue, test/mcp |
+| 35 | A rule's patterns match the whole of the normalised values. Among matching rules with patterns the strictest wins; a deny for the whole tool stands; with no match the plain rules decide, then ask. | core/rules |
+| 36 | A pattern that `re2js` refuses is not saved, and a hostile text does not make matching slow. | core/patterns |
+| 37 | Any HTTP answer ends the call as `succeeded` with its status shown; no status line after the request was written is `unknown`; a connection never made is `failed`. A cut body is given as cut. | execute |
+| 38 | A call made under one key does not run under another, and a forgotten key sends nothing. | execute, test/flow |
+| 39 | A new connection has its kind's shipped rules, and they deny what they name. | test/api, core/catalogue |
+| 40 | An AWS request is signed for the service and the region its host names, as AWS's test vector expects; a host of another shape is refused. | execute |
+| 41 | A rule changed between the approval and the run fails the call. | core/calls |
 
-What stays as it is: agent keys and `/mcp/<profile>`, strict parsing, the call's states and the claim, the hold with its receipt and `check_call`, the sealed vault, the client that sends a request once, the limits, push and the login.
+### New dependencies
 
-### Open points for the design
+| Package | For |
+|---|---|
+| `re2js` | Patterns in rules, matched in linear time. |
+| `@smithy/signature-v4`, `@smithy/hash-node` | AWS's request signature. |
 
-- How pattern rules are ordered among themselves and against the rules of today. "The most specific wins" does not carry over to two patterns.
-- The regular-expression library: linear time, no install script.
-- AWS: which hosts are allowed (by service and region under `amazonaws.com`), and how the service and the region for the signature are taken from the host.
-- How an answer's status maps onto the call's states, and what `unknown` means when the service answered with an error of its own.
-- The limits of an answer in size and time, on Vercel and in the database.
-- Downloads that an API answers with a redirect to a signed URL (GitHub's logs and archives). Refused at first.
-- Whether a GraphQL request gets a matcher of its own, or only the body pattern.
-- The list of rules that ships with each service.
-- What group-agent does with a receipt.
+### Not in M2
+
+- An answer's redirect followed, or its address passed on (GitHub's logs and archives).
+- Bodies that are not text, uploads, bodies over 64 KiB.
+- WebSockets and any connection on which the client sends more after the request.
+- AWS hosts with more labels than service and region; other partitions.
+- An order among rules with patterns ("all but this one").
+- A matcher of its own for GraphQL: a rule sees the canonical JSON body.
+- Trying a key at its service when it is entered.
+
+### Open until the proof
+
+- Whether each service accepts the normalised form in every case that matters (an escape rewritten, a JSON body in canonical order).
+- The table of AWS signing names that differ from the host's label.
+- What group-agent's models do with a receipt and with a cut answer.
