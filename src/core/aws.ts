@@ -18,6 +18,7 @@ const GLOBAL_SERVICES = ['iam', 'sts', 'route53', 'cloudfront', 'organizations']
  */
 const SIGNING_NAMES = new Map([
   ['appconfigdata', 'appconfig'],
+  ['aps-workspaces', 'aps'],
   ['appstream2', 'appstream'],
   ['bedrock-agent', 'bedrock'],
   ['bedrock-agent-runtime', 'bedrock'],
@@ -50,5 +51,8 @@ export function awsSigning(host: string): AwsSigning | null {
   const match = REGIONAL.exec(host)
   if (match === null) return null
   const [, label, region] = match as unknown as [string, string, string]
+  // A FIPS endpoint is the same service under another host name. It would be
+  // signed under a wrong name, and the shipped rules name hosts without it.
+  if (label.endsWith('-fips')) return null
   return { service: SIGNING_NAMES.get(label) ?? label, region }
 }

@@ -125,6 +125,8 @@ function normaliseQuery(field: 'query' | 'body', text: string, shape: RequestSha
   } else if (!QUERY.test(text)) {
     throw new Refusal(`${field}: must hold only URL query characters; escape anything else, also an apostrophe, as %XX`)
   }
+  // An empty pair would not show on the card, so `a&&b` and `a&b` would look the same there.
+  if (text !== '' && text.split('&').includes('')) throw new Refusal(`${field}: has an empty pair; remove the extra "&"`)
   return normaliseEscapes(text)
 }
 

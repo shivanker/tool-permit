@@ -10,6 +10,7 @@ describe('awsSigning', () => {
     // A signing name that is not the host's label.
     ['email.eu-west-1.amazonaws.com', 'ses', 'eu-west-1'],
     ['bedrock-runtime.us-west-2.amazonaws.com', 'bedrock', 'us-west-2'],
+    ['aps-workspaces.us-east-1.amazonaws.com', 'aps', 'us-east-1'],
     // One endpoint for all regions.
     ['iam.amazonaws.com', 'iam', 'us-east-1'],
     ['sts.amazonaws.com', 'sts', 'us-east-1'],
@@ -27,6 +28,7 @@ describe('awsSigning', () => {
     ['a service that has no global endpoint', 's3.amazonaws.com'],
     ['no service', 'amazonaws.com'],
     ['another partition', 'ec2.us-gov-west-1.amazonaws.com'],
+    ['a FIPS endpoint', 'sts-fips.us-east-1.amazonaws.com'],
     ['China', 'ec2.cn-north-1.amazonaws.com.cn'],
     ['a host that only ends the same', 'ec2.us-east-1.evilamazonaws.com'],
     ['a host that goes on', 'ec2.us-east-1.amazonaws.com.evil.test'],

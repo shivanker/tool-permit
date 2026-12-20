@@ -169,6 +169,8 @@ const refused: [string, string, Record<string, unknown>, string][] = [
   ['a JSON value nested too deeply to write', 'github', { ...post, json: JSON.parse(`${'['.repeat(100_000)}${']'.repeat(100_000)}`) }, 'body'],
   ['JSON in a form body', 'github', { ...post, headers: form, body: '{"a":1}' }, 'body'],
   ['a plus sign in an AWS form body', 'aws', { ...aws, headers: form, body: 'a=b+c' }, 'body'],
+  ['an empty pair in a query', 'github', { method: 'GET', path: '/x?a=1&&b=2' }, 'query'],
+  ['an empty pair at the end of a form body', 'github', { ...post, headers: form, body: 'a=1&' }, 'body'],
   ['a body over 64 KiB', 'github', { ...post, headers: json, body: `"${'é'.repeat(32 * 1024)}"` }, 'body'],
   ['a body that is neither JSON nor a form', 'github', { ...post, headers: { 'content-type': 'text/plain' }, body: 'Action=Create%41ccessKey' }, 'body'],
   ['a JSON body whose canonical form is over 64 KiB', 'github', { ...post, headers: json, body: `[${Array(9_000).fill('1e15').join(',')}]` }, 'body'],
