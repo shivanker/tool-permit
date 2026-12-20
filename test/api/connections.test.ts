@@ -1,7 +1,7 @@
 // Connections and rules through the API.
 
 import { randomBytes, randomUUID } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { catalogueKind, shippedRules } from '../../src/core/catalogue.ts'
 import { ConnectError } from '../../src/core/types.ts'
 import type { Connection, ConnectionList, Rule, RuleList } from '../../src/decide/api-types.ts'
@@ -15,6 +15,18 @@ const f = useApiFixture()
 
 const alice = () => f.alice.browser
 const catalogueUrl = () => catalogueKind('gmail', f.config.shared)?.url
+
+/** What each ConnectError code answers. */
+const CONNECT_STATUS: Record<ConnectError['code'], number> = {
+  not_configured: 409,
+  no_such_connection: 404,
+  no_such_flow: 400,
+  other_account: 409,
+  provider_refused: 400,
+  wrong_kind: 409,
+  invalid_key: 400,
+  failed: 400,
+}
 
 async function listConnections(browser = alice()): Promise<Connection[]> {
   return (await json<ConnectionList>(await browser.request('GET', '/api/connections'))).connections
@@ -189,17 +201,7 @@ describe('signing in at the tool server', () => {
 
   it('maps each ConnectError code to its answer', async () => {
     const connection = await makeConnection(f.db.pool, f.deps, 'alice', uniqueName('gmail'))
-    const expected: Record<ConnectError['code'], number> = {
-      not_configured: 409,
-      no_such_connection: 404,
-      no_such_flow: 400,
-      other_account: 409,
-      provider_refused: 400,
-      wrong_kind: 409,
-      invalid_key: 400,
-      failed: 400,
-    }
-    for (const [code, status] of Object.entries(expected) as [ConnectError['code'], number][]) {
+    for (const [code, status] of Object.entries(CONNECT_STATUS) as [ConnectError['code'], number][]) {
       for (const [method, path, body] of [
         ['POST', `/api/connections/${connection.id}/connect`, {}],
         ['POST', '/api/oauth/finish', { query: 'state=s&code=c' }],
@@ -232,6 +234,94 @@ describe('signing in at the tool server', () => {
     expect(response.status).toBe(200)
     expect((await json<Connection>(response)).id).toBe(connection.id)
     expect(f.executor.refreshes.at(-1)).toEqual({ profile: 'alice', connectionId: connection.id })
+  })
+})
+
+describe('storing a key', () => {
+  const TOKEN = 'github_pat_11VERYSECRET0aBcDeFgHiJkL'
+  const ACCESS_KEY_ID = 'AKIAVERYSECRETKEYID0'
+  const SECRET = 'wJalrXUtnFEMI/K7MDENG/very+secret+key000'
+  let github: Connection
+  let aws: Connection
+  const putKey = (id: string, body: unknown) => alice().request('PUT', `/api/connections/${id}/key`, { body })
+  // The fixture checks after the last test that no log line holds one of these.
+  beforeAll(async () => {
+    f.secrets.push(TOKEN, ACCESS_KEY_ID, SECRET)
+    const make = async (kind: string) =>
+      json<Connection>(await alice().request('POST', '/api/connections', { body: { kind, name: uniqueName(kind) } }))
+    github = await make('github')
+    aws = await make('aws')
+  })
+  // So that the tests after these have room for connections of their own.
+  afterAll(async () => {
+    for (const { id } of [github, aws]) await alice().request('DELETE', `/api/connections/${id}`, { body: {} })
+  })
+
+  it('hands a token, or an AWS key with its secret, to the executor and answers with the connection and no key', async () => {
+    const cases = [
+      [github, { token: TOKEN }, null],
+      [github, { token: TOKEN }, 'bot, repo o/r only'],
+      [aws, { accessKeyId: ACCESS_KEY_ID, secretAccessKey: SECRET }, null],
+      [aws, { accessKeyId: ACCESS_KEY_ID, secretAccessKey: SECRET }, 'read only'],
+    ] as const
+    for (const [connection, key, account] of cases) {
+      const response = await putKey(connection.id, account === null ? key : { ...key, account })
+      expect(response.status).toBe(200)
+      expect(f.executor.setKeys.at(-1)).toEqual({ profile: 'alice', connectionId: connection.id, key, account })
+      const text = await response.text()
+      expect(JSON.parse(text)).toEqual(connection)
+      for (const secret of [TOKEN, ACCESS_KEY_ID, SECRET]) expect(text).not.toContain(secret)
+    }
+  })
+
+  it('refuses any other body, and the answer does not repeat it', async () => {
+    const { id } = github
+    const calls = f.executor.setKeys.length
+    for (const body of [
+      {},
+      { token: '' },
+      { token: 5 },
+      { token: TOKEN.padEnd(2049, 'x') },
+      { token: TOKEN, account: 'x'.repeat(65) },
+      { token: TOKEN, account: null },
+      { token: TOKEN, kind: 'github' },
+      { token: TOKEN, accessKeyId: ACCESS_KEY_ID, secretAccessKey: SECRET },
+      { accessKeyId: ACCESS_KEY_ID },
+      { secretAccessKey: SECRET },
+    ]) {
+      const response = await putKey(id, body)
+      expect({ fields: Object.keys(body), status: response.status }).toEqual({ fields: Object.keys(body), status: 400 })
+      const answer = await response.text()
+      expect(JSON.parse(answer).code).toBe('invalid_body')
+      expect(answer).not.toMatch(/SECRET|secret\+key/)
+    }
+    expect(f.executor.setKeys.length).toBe(calls)
+  })
+
+  it('maps each ConnectError code to its answer, and another error to a plain 500, with nothing of the key', async () => {
+    const { id } = github
+    for (const [code, status] of Object.entries(CONNECT_STATUS) as [ConnectError['code'], number][]) {
+      f.executor.connectError = new ConnectError(code, `the message of ${code} with ${TOKEN}`)
+      const response = await putKey(id, { token: TOKEN })
+      expect({ code, status: response.status }).toEqual({ code, status })
+      const text = await response.text()
+      expect(JSON.parse(text).code).toBe(code)
+      expect(text).not.toContain(TOKEN)
+    }
+    f.executor.connectError = new TypeError(`broke on ${TOKEN}`) as unknown as ConnectError
+    const broken = await putKey(id, { token: TOKEN })
+    expect(broken.status).toBe(500)
+    expect(await json(broken)).toEqual({ error: 'internal error' })
+  })
+
+  it('says which of the two a connection needs', async () => {
+    const { id } = github
+    f.executor.connectError = new ConnectError('wrong_kind', 'no sign-in')
+    const signIn = await alice().request('POST', `/api/connections/${id}/connect`, { body: {} })
+    expect(signIn.status).toBe(409)
+    expect(await json(signIn)).toEqual({ code: 'wrong_kind', error: 'this connection needs a key, not a sign-in' })
+    f.executor.connectError = new ConnectError('wrong_kind', 'no key')
+    expect(await json(await putKey(id, { token: TOKEN }))).toEqual({ code: 'wrong_kind', error: 'this connection needs a sign-in, not a key' })
   })
 })
 

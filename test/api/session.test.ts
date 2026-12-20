@@ -28,6 +28,7 @@ const SESSION_ROUTES = [
   'GET /api/connections',
   'POST /api/connections',
   'POST /api/connections/:id/connect',
+  'PUT /api/connections/:id/key',
   'POST /api/oauth/finish',
   'POST /api/connections/:id/refresh-tools',
   'POST /api/connections/:id/tool-changes/acknowledge',

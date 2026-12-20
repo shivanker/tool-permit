@@ -34,6 +34,7 @@ function validBodies(): Record<string, { path: string; body: Record<string, unkn
     'PUT /api/agents/:id/grants': { path: `/api/agents/${ids.agent}/grants`, body: { connectionIds: [] } },
     'POST /api/connections': { path: '/api/connections', body: { kind: 'gmail', name: uniqueName('strict') } },
     'POST /api/connections/:id/connect': { path: `/api/connections/${ids.connection}/connect`, body: {} },
+    'PUT /api/connections/:id/key': { path: `/api/connections/${ids.connection}/key`, body: { token: 'a-token', account: 'a label' } },
     'POST /api/oauth/finish': { path: '/api/oauth/finish', body: { query: 'state=a&code=b' } },
     'POST /api/connections/:id/refresh-tools': { path: `/api/connections/${ids.connection}/refresh-tools`, body: {} },
     'POST /api/connections/:id/tool-changes/acknowledge': { path: `/api/connections/${ids.connection}/tool-changes/acknowledge`, body: {} },
@@ -72,6 +73,7 @@ describe('strict bodies', () => {
     expect(nested.status).toBe(400)
     expect(await snapshot(f)).toEqual(before)
     expect(f.executor.runCalls).toEqual([])
+    expect(f.executor.setKeys).toEqual([])
   })
 
   it('a key that repeats in one object is 400, whatever the values', async () => {

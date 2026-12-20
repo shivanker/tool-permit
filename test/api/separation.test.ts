@@ -49,6 +49,7 @@ function bodyFor(method: string, path: string): unknown {
     'POST /api/calls/:id/deny': { reason: 'b says no' },
     'POST /api/calls/:id/confirm': { confirmationId: '00000000-0000-4000-8000-000000000000', choice: 'ALLOW_ONCE' },
     'PUT /api/agents/:id/grants': { connectionIds: [] },
+    'PUT /api/connections/:id/key': { token: 'a-token-of-bobs' },
     'PUT /api/rules/:id': { match: null, action: 'allow', note: null },
   }
   return bodies[`${method} ${path}`] ?? {}
@@ -79,6 +80,7 @@ describe('guarantee 14: profiles are kept apart', () => {
     expect(await snapshot(f)).toEqual(before)
     expect(f.executor.runCalls).toEqual([])
     expect(f.executor.startConnects).toEqual([])
+    expect(f.executor.setKeys).toEqual([])
     expect(f.executor.refreshes).toEqual([])
     expect(f.executor.forgets).toEqual([])
     // Alice's tool change is still waiting for her.

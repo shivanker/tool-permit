@@ -162,6 +162,12 @@ export interface CreateConnectionBody {
   kind: ConnectionKind
   name: string
 }
+/**
+ * PUT /api/connections/:id/key: stores the key and answers with the
+ * connection, never with the key. The second form is for `aws`. `account` is
+ * the owner's label for the key, shown on the card.
+ */
+export type KeyBody = { token: string; account?: string } | { accessKeyId: string; secretAccessKey: string; account?: string }
 /** POST /api/connections/:id/connect → the browser goes to this address. */
 export interface ConnectStarted {
   authorizationUrl: string
@@ -296,7 +302,7 @@ export interface DailyJobAnswer {
  */
 export type CommonErrorCode = 'signed_out' | 'bad_origin' | 'not_json' | 'body_too_large' | 'invalid_json' | 'invalid_body' | 'not_found'
 
-/** The codes that a sign-in at the tool server's OAuth server can end with. */
+/** The codes that a sign-in at the tool server's OAuth server, or storing a key, can end with. */
 export type ConnectErrorCode =
   /** 409: the deployment has no OAuth client for this kind. */
   | 'not_configured'
@@ -340,6 +346,7 @@ export interface RouteErrorCodes {
   /** `unknown_kind` 400; the others 409. `too_many_rules`: there is no room for the rules that ship with the kind. */
   'POST /api/connections': 'unknown_kind' | 'duplicate_name' | 'too_many_connections' | 'too_many_rules'
   'POST /api/connections/:id/connect': ConnectErrorCode
+  'PUT /api/connections/:id/key': ConnectErrorCode
   'POST /api/oauth/finish': ConnectErrorCode
   'POST /api/connections/:id/refresh-tools': ConnectErrorCode
   'POST /api/connections/:id/tool-changes/acknowledge': never

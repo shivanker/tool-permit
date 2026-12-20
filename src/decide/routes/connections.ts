@@ -33,10 +33,14 @@ const createBody = z.strictObject({
   // No underscore, so `<connection>__<tool>` splits one way only.
   name: z.string().regex(NAME_PATTERN, 'must be 1 to 32 of a-z, 0-9 and "-", starting with a letter or digit'),
 })
+// Loose limits only: the executor knows the shape of each kind's keys.
+const keyText = z.string().min(1).max(2048)
+const account = z.string().min(1).max(64).optional()
+const keyBody = z.union([z.strictObject({ token: keyText, account }), z.strictObject({ accessKeyId: keyText, secretAccessKey: keyText, account })])
 const finishBody = z.strictObject({ query: z.string().max(8192) })
 const emptyBody = z.strictObject({})
 
-/** How a failed sign-in answers. The code is safe to show; ConnectError never holds a token. */
+/** How a failed sign-in, or a key that was not stored, answers. The code is safe to show; ConnectError never holds a token. */
 const CONNECT_STATUS: Record<ConnectError['code'], ContentfulStatusCode> = {
   not_configured: 409,
   no_such_connection: 404,
@@ -49,12 +53,16 @@ const CONNECT_STATUS: Record<ConnectError['code'], ContentfulStatusCode> = {
 }
 
 /** Runs an executor call and turns a ConnectError into its answer. Any other error is a 500. */
-async function connecting<T>(work: () => Promise<T>): Promise<T> {
+async function connecting<T>(work: () => Promise<T>, what: 'sign-in' | 'key' = 'sign-in'): Promise<T> {
   try {
     return await work()
   } catch (error) {
-    if (error instanceof ConnectError) throw refuse(CONNECT_STATUS[error.code], error.code, `sign-in: ${error.code.replaceAll('_', ' ')}`)
-    throw error
+    if (!(error instanceof ConnectError)) throw error
+    const { code } = error
+    let message = `${what}: ${code.replaceAll('_', ' ')}`
+    if (code === 'wrong_kind') message = what === 'key' ? 'this connection needs a sign-in, not a key' : 'this connection needs a key, not a sign-in'
+    if (code === 'invalid_key') message = 'this does not look like a key of this kind of connection'
+    throw refuse(CONNECT_STATUS[code], code, message)
   }
 }
 
@@ -216,6 +224,16 @@ export function connectionRoutes(deps: Deps, executor: Executor): Hono<OwnerEnv>
     const started = await connecting(() => executor.startConnect(profile, id, sessionId))
     const answer: ConnectStarted = { authorizationUrl: started.authorizationUrl }
     return c.json(answer)
+  })
+
+  routes.put('/connections/:id/key', async (c) => {
+    const { profile } = sessionOf(c)
+    const id = c.req.param('id')
+    const { account, ...key } = await readBody(c, keyBody)
+    await requireConnection(deps.pool, profile, id)
+    // The key goes to the executor and nowhere else: not to a log, not into the answer.
+    await connecting(() => executor.setKey(profile, id, key, account ?? null), 'key')
+    return c.json(await loadConnection(deps, deps.pool, profile, id))
   })
 
   routes.post('/oauth/finish', async (c) => {
