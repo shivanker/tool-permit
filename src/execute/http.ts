@@ -1,5 +1,6 @@
-// One HTTP request, sent once. The guarded fetch (fetch.ts) sends every
-// request of the execute module through this, instead of Node's global fetch.
+// One HTTP request, sent once. Every request of the execute module goes out
+// through this, instead of Node's global fetch: those of the guarded fetch
+// (fetch.ts) and those of API connections (api.ts).
 //
 // Why not fetch: Node's fetch follows the Fetch standard, which sends a
 // request with a replayable body again, on a new connection, when the server
@@ -38,6 +39,8 @@ export interface OnceRequest {
    * request, or the body still being read, fails with DeadlineError.
    */
   deadlineMs: number
+  /** false: a silent connection is given up only at the deadline. */
+  idleTimeout?: false
 }
 
 /** An answer's body was longer than the request allowed. */
@@ -123,12 +126,21 @@ export function sendOnce(url: URL, request: OnceRequest, progress: OnceProgress)
         progress.connected = true
       })
     })
-    outgoing.setTimeout(IDLE_TIMEOUT_MS, () => {
-      outgoing.destroy(Object.assign(new Error('the connection was idle too long'), { code: 'ETIMEDOUT' }))
-    })
+    if (request.idleTimeout !== false) {
+      outgoing.setTimeout(IDLE_TIMEOUT_MS, () => {
+        outgoing.destroy(Object.assign(new Error('the connection was idle too long'), { code: 'ETIMEDOUT' }))
+      })
+    }
     outgoing.on('error', (error) => {
       done()
       reject(error)
+    })
+    // Node closes a request answered with a 101 that nobody asked for without
+    // an error and without a response: that must not leave the caller waiting.
+    outgoing.on('close', () => {
+      if (incomingMessage !== null) return
+      done()
+      reject(new Error('the connection was closed without an answer'))
     })
     outgoing.on('response', (incoming: IncomingMessage) => {
       incomingMessage = incoming
