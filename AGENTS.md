@@ -15,14 +15,14 @@ tool-permit v2 is a TypeScript server that holds the owner's credentials, shows 
   - `core/`: code that the three modules share. It holds no vault key.
   - `submit/`: the agents' MCP endpoint, `/mcp/<profile>`.
   - `decide/`: the owner's API (`/api/*`), login and setup links.
-  - `execute/`: the vault, the sign-in at Google, and the calls to tool servers. The only module that reads the vault key.
+  - `execute/`: the vault, the sign-in at Google, the calls to tool servers, and the requests to the APIs whose keys it holds. The only module that reads the vault key.
 - `migrations/`: plain SQL, numbered. `0001_init.sql` has the tables.
-- `test/`: tests that need Postgres, HTTP or the fake Google; `test/helpers/`; `test/fake-google/`, a fake of Google's OAuth and Gmail MCP servers.
+- `test/`: tests that need Postgres, HTTP or the fake Google; `test/helpers/`; `test/fake-google/`, a fake of Google's OAuth and Gmail MCP servers; `test/fake-api/`, a fake of the services behind API connections.
 - `web/`: the approval app (React, TypeScript, Vite). It has its own `package.json`. It is built into `public/` (`npm run build:web`), which the server serves.
 - `deploy/`: the Dockerfile, `compose.yaml` (the app and Postgres), `compose.test.yaml` (adds the fake Google, for `scripts/e2e.sh`), `.env.example`, and `healthcheck.js`.
 - `vercel.json`, `.vercelignore`: the Vercel project. `.dockerignore`: what the image build may see.
 - `scripts/`: `test-db.sh` starts the Postgres that the tests use. `e2e.sh` builds the image and tests the Compose stack. `deploy-vercel.sh` deploys to the linked Vercel project.
-- `docs/plan-v2.md`: the agreed plan. `docs/design.md`: the design. `docs/deploy.md`: the guide for setting up a deployment (Vercel and Neon, Docker, Google, agents). Keep the design current when a change affects a table, a state, a route, a guarantee or the configuration.
+- `docs/plan-v2.md`: the agreed plan. `docs/design.md`: the design. `docs/deploy.md`: the guide for setting up a deployment (Vercel and Neon, Docker, Google, agents). `docs/keys.md`: the guide to scoping the API keys that an owner stores. Keep the design current when a change affects a table, a state, a route, a guarantee or the configuration.
 
 ## Setup
 
@@ -64,11 +64,11 @@ scripts/deploy-vercel.sh --prod   # deploy to the linked Vercel project (see doc
 
 tool-permit defends against these:
 
-- An agent, even a prompt-injected one with a valid key, getting a tool server to do anything the rules and the owner did not allow.
+- An agent, even a prompt-injected one with a valid key, getting a tool server or an API to do anything the rules and the owner did not allow. (What an allowed request then does at the service, such as creating a credential there, is limited by the stored key's scope, not by tool-permit: see `docs/keys.md`.)
 - Credentials (tokens of the owner's accounts, the vault key, session cookies, agent keys of other agents) reaching an agent or a third party.
 - An approval being used for something other than what the owner saw, or twice.
 
-It trusts the host (Vercel and Neon, or the Docker machine), Google's servers with the Google token only, the owner's phone and passkey, the pinned npm packages, and the other people in the same deployment. Profiles are kept apart, but that is separation, not a guarantee: people who do not trust each other use separate deployments.
+It trusts the host (Vercel and Neon, or the Docker machine), Google's servers with the Google token only, each API's own servers (GitHub, Vercel, Cloudflare, AWS) with that API's key only, the owner's phone and passkey, the pinned npm packages, and the other people in the same deployment. Profiles are kept apart, but that is separation, not a guarantee: people who do not trust each other use separate deployments.
 
 ## Rules
 

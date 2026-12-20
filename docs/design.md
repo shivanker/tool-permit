@@ -99,7 +99,7 @@ Both use AES-256-GCM from `node:crypto` through one helper, `src/core/seal.ts`: 
 | `agents` | `id`, `profile`, `name`, `key_hash` (SHA-256 of the key), `disabled`, rate bucket (`tokens`, `tokens_at`). Never deleted, so history keeps its names. |
 | `profiles` (more) | `policy_version`: every change to an agent, a grant, a rule or a connection of the profile adds one, in the same transaction. |
 | `connections` | `id`, `profile`, `name`, `kind` (`gmail`), `url`, `status` (`new`, `connected`, `needs_reauth`), `account_sub` (Google's permanent id of the account; once set it never changes), `account` (the address, for display), `generation` (adds one at each sign-in), `tools` (cached tool list with a hash per definition), `tools_fetched_at` (the database time at which the fetch that produced `tools` began; a fetch stores its list only if it began later). |
-| `secrets` | `connection_id`, `kind` (`oauth_tokens`), `generation`, `revision` (adds one at every write: a sign-in or a saved refresh; `migrations/0004_secret_revision.sql`), `sealed`. Deleted with the connection. |
+| `secrets` | `connection_id`, `kind` (`oauth_tokens`, or `api_key` for an API connection), `generation`, `revision` (adds one at every write: a sign-in or a saved refresh; `migrations/0004_secret_revision.sql`), `sealed`. Deleted with the connection. |
 | `oauth_flows` | `state_hash`, `profile`, `connection_id`, `session_hash` (the session that started it), `sealed` (PKCE verifier and discovery state, vault key), `expires_at` (10 minutes). |
 | `grants` | `agent_id`, `connection_id`. |
 | `rules` | `agent_id` or null, `connection_id` or null, `tool` or null, `action`. A tool needs a connection. One rule per combination. |
@@ -543,9 +543,9 @@ Checked on 2026-12-20.
 | `cloudflare` | `api.cloudflare.com` | `Authorization: Bearer <token>` | `accept`, `content-type` |
 | `aws` | `<service>.<region>.amazonaws.com`, and `<service>.amazonaws.com` for the services of a fixed list (`iam`, `sts`, `route53`, `cloudfront`, `organizations`), which sign for `us-east-1` | SigV4 with an access key id and its secret | `accept`, `content-type`, `x-amz-target` |
 
-- **AWS hosts.** `<service>` is one label of `a-z`, `0-9` and `-`. `<region>` matches `(us|eu|ap|sa|ca|me|af|il|mx)-[a-z]+-[0-9]`. A host with more labels (a bucket's own host name, an API Gateway address, an instance's address) is refused, so a signature goes only to a service's own endpoint. The signing name is the service label, except for a short table of services whose names differ (`email` signs as `ses`). S3 is reached by path (`s3.<region>.amazonaws.com/<bucket>/<key>`), and its paths are signed without the second escaping.
+- **AWS hosts.** `<service>` is one label of `a-z`, `0-9` and `-`. `<region>` matches `(us|eu|ap|sa|ca|me|af|il|mx)-[a-z]+-[0-9]`. A host with more labels (a bucket's own host name, an API Gateway address, an instance's address) is refused, so a signature goes only to a service's own endpoint. The signing name is the service label, except for a short table of services whose names differ (`email` signs as `ses`). S3 is reached by path (`s3.<region>.amazonaws.com/<bucket>/<key>`). Its paths are signed escaped once, not twice as for the other services; the path on the wire is the normalised one. (Written from AWS's documentation and checked only against our own fake: open until the proof.)
 - **`connections.url`** is the kind's origin (`https://api.github.com`); for `aws` it is `https://amazonaws.com`, a label only. The host a call goes to is in its arguments.
-- **No tool server defines the tool,** so there is no tool list to fetch. When a key is stored, `connections.tools` is set to our own definition of `request` with its hash, and everything that reads the cached hash works as it does today. `refreshTools` on these kinds writes the same again.
+- **No tool server defines the tool,** so there is no tool list to fetch. When a key is stored, `connections.tools` is set to our own definition of `request` with its hash, and everything that reads the cached hash works as it does today. `refreshTools` on these kinds writes the same again (and records a tool change if a deployment changed our definition).
 - **tool-permit sets** `authorization`, `user-agent: tool-permit`, `accept-encoding: identity`, `content-length`, and for AWS `x-amz-date` and `x-amz-content-sha256`. Node sets `Host` from the URL.
 
 ### The `request` tool
@@ -600,7 +600,7 @@ The owner enters it in the app. `PUT /api/connections/:id/key` with `{ token, ac
 - **The claim** resolves again with the stored request, and fails the call (`recheck:rule`) if the answer differs from the one at submit. It needs the request for this, so the claim checks the rule after the arguments, not fourth as the list above has it.
 - **Patterns are compiled by `re2js`** (`src/core/patterns.ts`), when a rule is saved (a pattern it refuses is a 400) and, cached, when a call is checked. Node's own regular expressions are never used on a request with an owner's pattern.
 - **Limits.** 200 rules in a profile, 50 with `match` on one connection.
-- **The table.** One rule per combination holds only for rules without `match` (a partial unique index). `PUT /api/rules` with `match: null` sets the rule of a combination, as before; with a `match` it adds a rule. `PUT /api/rules/:id` changes a rule's action, `match` and `note`.
+- **The table.** One rule per combination holds only for rules without `match` (a partial unique index). `PUT /api/rules` with `match: null` sets the rule of a combination, as before; with a `match` it adds a rule. Its body names every field, `match` and `note` too (null for none), so a body that left `match` out cannot turn a narrow rule into one for every request. `PUT /api/rules/:id` changes a rule's action, `match` and `note`, but a rule cannot gain or lose its patterns this way (`match_added_or_removed`): an allow rule for a few requests would become one for all of them. Making a connection fails (`too_many_rules`) if its shipped rules would take the profile over the limit. The other new codes are `invalid_match` and `match_needs_request`.
 
 ### Rules that ship with a kind
 
@@ -622,7 +622,7 @@ Made with the connection, in the same transaction, for all agents, with the acti
 5. `sendOnce` (`src/execute/http.ts`), once. There is no second request: no retry after a `401`, no redirect, no next page.
 6. Read the answer and finish.
 
-**The answer.** The status line and headers come first; then the body is read until it ends, until 1 MiB, or until 60 s after the request was sent, whichever is first. The result is one text block:
+**The answer.** The status line and headers come first; then the body is read until it ends, until 1 MiB, until 60 s after the request was sent, or until the run ends (110 s after its claim, inside the lease), whichever is first. A connection that is silent is not given up before that: `sendOnce`'s 30 s idle limit is off for these requests. The result is one text block:
 
 ```
 HTTP <status>
@@ -632,9 +632,9 @@ HTTP <status>
 [tool-permit: the answer was cut after <n> bytes: <size | time | broken>]
 ```
 
-- **Headers passed on:** `content-type`, `link`, `etag`, `last-modified`, `retry-after`, the rate-limit headers, and the services' request ids. Never `location`, `set-cookie` or `www-authenticate`. So a download that the service answers with a redirect is a `302` without its address: refused for now.
-- **A body that is not UTF-8** is not shown; the result says how many bytes it had.
-- **If the answer holds the stored key** (the token, or the AWS secret), in a header or the body, each occurrence is replaced by `[removed by tool-permit]`.
+- **Headers passed on:** `content-type`, `link`, `etag`, `last-modified`, `retry-after`, the rate-limit headers, and the services' request ids (`PASSED_HEADERS` in `src/execute/api.ts`). Never `location`, `set-cookie` or `www-authenticate`. So a download that the service answers with a redirect is a `302` without its address: refused for now.
+- **A body that is not UTF-8** is not shown; in its place is `[tool-permit: the body is not UTF-8 text and is not shown; it has <n> bytes]`. A body cut in the middle of a character is still text.
+- **If the answer holds the stored key** (the token, or the AWS secret), in a header or the body, each occurrence is replaced by `[removed by tool-permit]`. If the body was cut, a beginning of the key at its end is removed too.
 - `isError` is set for a status of 400 or more, so that an agent notices.
 
 **Outcomes.**
@@ -643,9 +643,11 @@ HTTP <status>
 |---|---|
 | `succeeded` | The service answered: any status from 200 to 599, whatever it says. The call was sent once and this is its answer. A body that was cut does not change this, because the status came first. |
 | `failed` | Nothing was sent: a check before the request failed, the mark was refused, or the connection was never made (the list of error codes in `fetch.ts`, and only if the connection was not established). |
-| `unknown` | The request was written and no status line came: a broken connection, a timeout, an answer that is not HTTP, a status outside 200 to 599. |
+| `unknown` | The request was written and no status line came: a broken connection, a timeout, an answer that is not HTTP, a status outside 200 to 599, a `101` nobody asked for, or headers that Node refuses to read. |
 
-The card and the history show the status of a `succeeded` call, so a `403` does not look like a success. An agent that reads a `500` must judge for itself whether the service did anything; tool-permit says only what it knows, that the request was sent once and this came back.
+The errors are `no_key`, `generation_changed`, `host_not_allowed`, `not_signed`, `not_dispatched` and `connect_failed` for `failed`, and `timeout`, `bad_response` and `connection_lost` for `unknown`.
+
+The status is stored in `calls.http_status` (`migrations/0007_http_status.sql`), so the lists show it without opening a result, and after the result is no longer kept. The card and the history show the status of a `succeeded` call, so a `403` does not look like a success. An agent that reads a `500` must judge for itself whether the service did anything; tool-permit says only what it knows, that the request was sent once and this came back.
 
 ### The MCP endpoint
 
@@ -662,7 +664,7 @@ The card and the history show the status of a `succeeded` call, so a `403` does 
 | `PUT /api/connections/:id/key` | Stores the key (see "The key"). Answers with the connection. |
 | `GET /api/rules`, `PUT /api/rules`, `PUT /api/rules/:id`, `DELETE /api/rules/:id` | Rules with `match` and `note`. |
 
-`Connection` gets `auth` (`oauth` or `key`). `CallSummary.card` is `mail` or `request`, and for a `request` call it carries `method`, `host` and `path` (they are in the sealed arguments, so a list reads them only while the arguments are kept) and, once finished, the HTTP status.
+`Connection` gets `auth` (`oauth` or `key`). `CallSummary.card` is `mail` or `request`, and for a `request` call it carries `request` (`method`, `host` and `path`: they are in the sealed arguments, so a list reads them only while the arguments are kept) and, once finished, `httpStatus`.
 
 **The card** shows the agent, the connection and its account label, then the method, the host, the path, the query (one pair on a line, unescaped for reading, with the sent text beside it when they differ), the headers, and the body (a JSON body indented for reading). Look-alike and invisible characters are marked as on the mail card. After the run it shows the status and the answer.
 
