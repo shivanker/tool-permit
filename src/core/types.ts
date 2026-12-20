@@ -130,7 +130,8 @@ export interface Confirmation {
  * results or tokens.
  */
 export type Outcome =
-  | { kind: 'succeeded'; result: ToolResult }
+  /** `httpStatus`: for a request of an API connection, the status the service answered with. */
+  | { kind: 'succeeded'; result: ToolResult; httpStatus?: number }
   | { kind: 'failed'; error: string; needsReauth?: boolean }
   /** `result` is the tool server's own error result, if it gave one. */
   | { kind: 'unknown'; error: string; result?: ToolResult }

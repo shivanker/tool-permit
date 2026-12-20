@@ -119,6 +119,9 @@ describe('a request that a rule with patterns decides', () => {
     expect(answer.body?.result?.isError).toBe(true)
     expect(callMeta(answer)).toMatchObject({ status: 'succeeded' })
     expect(fake.requests).toHaveLength(1)
+    // The owner's history shows the status, from its own column.
+    const { calls } = await json<CallList>(await alice.request('GET', '/api/calls', { query: { view: 'history' } }))
+    expect(calls[0]).toMatchObject({ status: 'succeeded', httpStatus: 500 })
   })
 
   it('answered with a redirect: a 302 without its address, and nothing follows it', async () => {

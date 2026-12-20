@@ -23,7 +23,7 @@ import {
 import { parseHexHash } from '../../core/hash.ts'
 import { errorName } from '../../core/log.ts'
 import { REQUEST_TOOL } from '../../core/request.ts'
-import type { Deps, Executor, ToolResult } from '../../core/types.ts'
+import type { Deps, Executor } from '../../core/types.ts'
 import type { CallDetail, CallList, CallSummary, RequestArguments } from '../api-types.ts'
 import { type OwnerEnv, notFound, readBody, refuse, sessionOf } from './http.ts'
 
@@ -136,13 +136,12 @@ function opened<T>(deps: Deps, call: Call, column: string, open: (key: Buffer, c
   }
 }
 
-/** A call in a list. Only a request's arguments and result are opened for it. */
+/** A call in a list. Only a request's arguments are opened for it. */
 function toListed(deps: Deps, call: Call): CallSummary {
-  if (call.tool !== REQUEST_TOOL) return toSummary(call, null, null)
-  return toSummary(call, opened(deps, call, 'args_sealed', openCallArguments), opened(deps, call, 'result_sealed', openCallResult))
+  return toSummary(call, call.tool === REQUEST_TOOL ? opened(deps, call, 'args_sealed', openCallArguments) : null)
 }
 
-function toSummary(call: Call, args: Record<string, unknown> | null, result: ToolResult | null): CallSummary {
+function toSummary(call: Call, args: Record<string, unknown> | null): CallSummary {
   // Only the kinds that use a key have this tool.
   const isRequest = call.tool === REQUEST_TOOL
   let request: CallSummary['request'] = null
@@ -158,7 +157,7 @@ function toSummary(call: Call, args: Record<string, unknown> | null, result: Too
     tool: call.tool,
     card: isRequest ? 'request' : 'mail',
     request,
-    httpStatus: isRequest && result !== null ? httpStatusOf(result) : null,
+    httpStatus: call.httpStatus,
     status: call.status,
     decidedBy: call.decidedBy,
     decidedAt: iso(call.decidedAt),
@@ -169,14 +168,6 @@ function toSummary(call: Call, args: Record<string, unknown> | null, result: Too
     finishedAt: iso(call.finishedAt),
     agentWaiting: call.agentWaiting,
   }
-}
-
-/** The status in the result of a request: one text block whose first line is `HTTP <status>`. */
-function httpStatusOf(result: ToolResult): number | null {
-  const [block, ...more] = result.content as { type?: unknown; text?: unknown }[]
-  if (more.length > 0 || block?.type !== 'text' || typeof block.text !== 'string') return null
-  const status = /^HTTP ([0-9]{3})(?:\n|$)/.exec(block.text)?.[1]
-  return status === undefined ? null : Number(status)
 }
 
 /**
@@ -204,7 +195,7 @@ function toDetail(deps: Deps, call: Call): CallDetail {
   }
 
   return {
-    ...toSummary(call, args, result),
+    ...toSummary(call, args),
     bindingHash: call.bindingHash.toString('hex'),
     arguments: args,
     confirmation,

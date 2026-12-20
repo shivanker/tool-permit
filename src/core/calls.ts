@@ -86,6 +86,8 @@ export interface Call {
   confirmationId: string | null
   /** A short code for `failed` and `unknown`. Never arguments or results. */
   error: string | null
+  /** The HTTP status that a request of an API connection got. Null for other calls and until it finished. */
+  httpStatus: number | null
   finishedAt: Date | null
   resultExpiresAt: Date | null
   /** True while an agent's request is being held for this call. */
@@ -138,6 +140,7 @@ interface CallRow {
   result_sealed: Buffer | null
   result_expires_at: Date | null
   error: string | null
+  http_status: number | null
   finished_at: Date | null
   agent_waiting: boolean
   approved_idle: boolean
@@ -148,18 +151,21 @@ interface CallRow {
 // The columns of a Call. Used after SELECT and after RETURNING, so every read
 // computes the clock-based flags the same way. `run_token` is not here: only
 // the runner that claimed a call knows it.
-const CALL_COLUMNS = `
+const callColumns = (result: string): string => `
   id, profile, agent_id, connection_id, agent_name, connection_name, connection_url,
   account_sub, account, tool, tool_hash, args_sealed, args_hash, args_bytes, binding_hash,
   rule_action, status, decision, decided_by, decided_at, deny_reason, approved_hash,
   created_at, expires_at, waiting_until, lease_until, dispatched_at, rounds,
   confirmation_id, confirmation_sealed,
-  CASE WHEN result_expires_at > clock_timestamp() THEN result_sealed END AS result_sealed,
-  result_expires_at, error, finished_at,
+  ${result} AS result_sealed,
+  result_expires_at, error, http_status, finished_at,
   COALESCE(waiting_until > clock_timestamp(), false) AS agent_waiting,
   (status = 'approved' AND COALESCE(decided_at, created_at) <= clock_timestamp() - make_interval(secs => ${IDLE_APPROVAL_SECONDS})) AS approved_idle,
   (expires_at <= clock_timestamp()) AS past_expiry,
   COALESCE(result_expires_at <= clock_timestamp(), false) AS result_expired`
+const CALL_COLUMNS = callColumns('CASE WHEN result_expires_at > clock_timestamp() THEN result_sealed END')
+/** For the lists, which show no result: a result can be 1 MiB, and a page has 50 calls. */
+const LIST_COLUMNS = callColumns('NULL::bytea')
 
 const OPEN_SQL = `('pending', 'approved', 'running', 'needs_confirmation')`
 const FINAL_SQL = `('succeeded', 'failed', 'denied', 'expired', 'unknown')`
@@ -195,6 +201,7 @@ function toCall(row: CallRow): Call {
     rounds: row.rounds,
     confirmationId: row.confirmation_id,
     error: row.error,
+    httpStatus: row.http_status,
     finishedAt: row.finished_at,
     resultExpiresAt: row.result_expires_at,
     agentWaiting: row.agent_waiting,
@@ -518,7 +525,7 @@ export async function pollAgentCall(deps: Deps, profile: string, agentId: string
 export async function listOpenCalls(deps: Deps, profile: string): Promise<Call[]> {
   await sweep(deps.pool, profile)
   const result = await deps.pool.query<CallRow>(
-    `SELECT ${CALL_COLUMNS} FROM calls WHERE profile = $1 AND status IN ${OPEN_SQL} ORDER BY created_at, id LIMIT 500`,
+    `SELECT ${LIST_COLUMNS} FROM calls WHERE profile = $1 AND status IN ${OPEN_SQL} ORDER BY created_at, id LIMIT 500`,
     [profile],
   )
   return result.rows.map(toCall)
@@ -541,7 +548,7 @@ export async function listHistory(
   // The cursor is (created_at, id) of the last call shown, looked up in the
   // same profile. The id breaks ties between calls made in the same microsecond.
   const result = await deps.pool.query<CallRow>(
-    `SELECT ${CALL_COLUMNS} FROM calls
+    `SELECT ${LIST_COLUMNS} FROM calls
       WHERE profile = $1 AND status IN ${FINAL_SQL}
         AND ($2::uuid IS NULL OR (created_at, id) < (SELECT created_at, id FROM calls WHERE id = $2 AND profile = $1))
       ORDER BY created_at DESC, id DESC
@@ -1154,12 +1161,19 @@ export async function finishCall(deps: Deps, profile: string, id: string, runTok
       const sealed = result === undefined ? null : seal(key, JSON.stringify(result), associatedData.call(id, 'result'))
       updated = await client.query<CallRow>(
         `UPDATE calls
-            SET status = $5::text, error = $6, result_sealed = $7,
+            SET status = $5::text, error = $6, result_sealed = $7, http_status = $9,
                 result_expires_at = CASE WHEN $7::bytea IS NULL THEN NULL ELSE clock_timestamp() + make_interval(hours => $8) END,
                 finished_at = clock_timestamp()
           WHERE ${guard}
           RETURNING ${CALL_COLUMNS}`,
-        [...base, outcome.kind, outcome.kind === 'unknown' ? outcome.error : null, sealed, RESULT_KEEP_HOURS],
+        [
+          ...base,
+          outcome.kind,
+          outcome.kind === 'unknown' ? outcome.error : null,
+          sealed,
+          RESULT_KEEP_HOURS,
+          outcome.kind === 'succeeded' ? (outcome.httpStatus ?? null) : null,
+        ],
       )
     }
     const row = updated.rows[0]

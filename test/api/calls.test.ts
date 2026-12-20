@@ -126,7 +126,11 @@ describe('a call of the tool request', () => {
   })
   const listed = async (view: string, id: string) =>
     (await json<CallList>(await f.alice.browser.request('GET', '/api/calls', { query: { view } }))).calls.find((item) => item.id === id)
-  const answer = (...texts: string[]): Outcome => ({ kind: 'succeeded', result: { content: texts.map((text) => ({ type: 'text', text })) } })
+  const answer = (text: string, httpStatus?: number): Outcome => ({
+    kind: 'succeeded',
+    result: { content: [{ type: 'text', text }] },
+    ...(httpStatus === undefined ? {} : { httpStatus }),
+  })
   const approve = async (call: Call) =>
     json<CallDetail>(await post(`/api/calls/${call.id}/approve`, { bindingHash: call.bindingHash.toString('hex') }))
 
@@ -148,7 +152,7 @@ describe('a call of the tool request', () => {
   it.each([200, 403, 503])('guarantee 37: once it ran, the list and the card show the status %i', async (status) => {
     const { call } = await makeHeldRequest(f, 'alice', ISSUE)
     const text = `HTTP ${status}\ncontent-type: text/plain\n\na private answer`
-    f.executor.outcomes.push(answer(text))
+    f.executor.outcomes.push(answer(text, status))
     const detail = await approve(call)
     expect(detail).toMatchObject({ status: 'succeeded', httpStatus: status, result: { content: [{ type: 'text', text }] } })
     const summary = await listed('history', call.id)
@@ -156,22 +160,20 @@ describe('a call of the tool request', () => {
     expect(JSON.stringify(summary)).not.toContain('private')
   })
 
-  it('a result of another form has no status: nothing is made up', async () => {
-    for (const outcome of [answer('200'), answer('HTTP 2000\n'), answer(' HTTP 200\n'), answer('HTTP 200\n', 'more'), answer()]) {
-      const { call } = await makeHeldRequest(f, 'alice', ISSUE)
-      f.executor.outcomes.push(outcome)
-      expect(await approve(call)).toMatchObject({ status: 'succeeded', httpStatus: null })
-    }
-  })
-
-  it('once the result and then the arguments are no longer kept, they are null', async () => {
+  it('the status is the one stored with the outcome, never read from the answer text', async () => {
     const { call } = await makeHeldRequest(f, 'alice', ISSUE)
     f.executor.outcomes.push(answer('HTTP 200\n\nok'))
+    expect(await approve(call)).toMatchObject({ status: 'succeeded', httpStatus: null })
+  })
+
+  it('the status stays when the result is no longer kept, and the request is null once the arguments are not', async () => {
+    const { call } = await makeHeldRequest(f, 'alice', ISSUE)
+    f.executor.outcomes.push(answer('HTTP 403\n\nno', 403))
     await approve(call)
     await f.db.pool.query(`UPDATE calls SET result_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, [call.id])
-    expect(await listed('history', call.id)).toMatchObject({ request: WHERE, httpStatus: null })
+    expect(await listed('history', call.id)).toMatchObject({ request: WHERE, httpStatus: 403 })
     await f.db.pool.query('UPDATE calls SET args_sealed = NULL WHERE id = $1', [call.id])
-    expect(await listed('history', call.id)).toMatchObject({ card: 'request', request: null, httpStatus: null })
+    expect(await listed('history', call.id)).toMatchObject({ card: 'request', request: null, httpStatus: 403 })
   })
 
   it('a call that a rule denied shows no request', async () => {

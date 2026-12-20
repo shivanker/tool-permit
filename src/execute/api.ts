@@ -119,7 +119,7 @@ export async function callApi(
   }
   const body = await readBody(response)
   ctx.log.info('execute.api_answered', { profile, connection: connectionId, http: response.status, bytes: body.bytes.byteLength, cut: body.cut })
-  return { kind: 'succeeded', result: toResult(response, body, 'token' in key ? key.token : key.secretAccessKey) }
+  return { kind: 'succeeded', result: toResult(response, body, 'token' in key ? key.token : key.secretAccessKey), httpStatus: response.status }
 }
 
 /** The request's headers with the credentials: the token, or AWS's signature. */
