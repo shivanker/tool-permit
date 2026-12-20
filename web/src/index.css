@@ -603,6 +603,13 @@ input {
   color: var(--muted);
 }
 
+/* A value must not look like the label or like a placeholder. */
+.stack-form input,
+.stack-form select {
+  font-size: 15px;
+  color: var(--fg);
+}
+
 .stack-form p {
   margin: 0;
 }
@@ -675,6 +682,30 @@ select {
   border: 1px solid var(--line);
   background: var(--card);
   color: inherit;
+}
+
+.rules {
+  margin-top: 14px;
+}
+
+.rules h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.rules .actions {
+  margin-top: 4px;
+}
+
+/* A pattern below its part's name: patterns are long, and a phone is narrow. */
+.card .patterns {
+  grid-template-columns: minmax(0, 1fr);
+  margin: 4px 0 0;
+}
+
+.patterns dd {
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
 .card .details {

@@ -35,6 +35,7 @@ test('the queue lists the open calls newest first, each opening its card', async
   expect(container.querySelector('.count')?.textContent).toBe('2')
 })
 
+const noRules = { 'GET /api/rules': { body: { rules: [] } }, 'GET /api/agents': { body: { agents: [] } } }
 const gmail = (more = {}) => ({
   id: 'c1',
   name: 'work',
@@ -51,6 +52,7 @@ const gmail = (more = {}) => ({
 
 test('a connection’s tool rule for all agents is set with PUT /api/rules', async () => {
   const log = fakeApi({
+    ...noRules,
     'GET /api/connections': { body: { connections: [gmail()] } },
     'PUT /api/rules': { body: {} },
   })
@@ -72,6 +74,7 @@ test('a connection’s tool rule for all agents is set with PUT /api/rules', asy
 
 test('tool changes are acknowledged, a lapsed sign-in offers "Connect again", and delete asks first', async () => {
   const log = fakeApi({
+    ...noRules,
     'GET /api/connections': {
       body: {
         connections: [

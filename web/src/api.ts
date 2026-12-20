@@ -247,7 +247,11 @@ export const api = {
   deleteConnection: (id: string) => call<unknown>('DELETE', `/api/connections/${seg(id)}`),
   finishOAuth: (query: string) => call<unknown>('POST', '/api/oauth/finish', { query }),
 
+  rules: () => call<{ rules: Rule[] }>('GET', '/api/rules'),
+  /** Without patterns, sets the rule of the combination. With patterns, adds a rule. */
   setRule: (rule: RuleBody) => call<unknown>('PUT', '/api/rules', rule),
+  changeRule: (id: string, change: RuleChangeBody) => call<unknown>('PUT', `/api/rules/${seg(id)}`, change),
+  deleteRule: (id: string) => call<unknown>('DELETE', `/api/rules/${seg(id)}`),
 
   subscribe: (subscription: PushSubscriptionBody) =>
     call<unknown>('POST', '/api/push/subscriptions', subscription),

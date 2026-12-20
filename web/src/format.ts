@@ -2,6 +2,15 @@
 // could not otherwise tell apart, times, and the shape of a mail card.
 // The marking (`reveal`) is the same as in rust-v1, and its tests carry over.
 
+import type { RuleAction } from './api'
+
+/** What a rule can say, in the app's words. */
+export const ACTIONS: { value: RuleAction; label: string }[] = [
+  { value: 'ask', label: 'Ask me' },
+  { value: 'allow', label: 'Allow' },
+  { value: 'deny', label: 'Deny' },
+]
+
 // Characters that show as nothing or that reorder the text around them:
 // control and format characters (zero-width, bidirectional, tag characters),
 // line separators, and characters that look like blank space or change the

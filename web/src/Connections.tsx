@@ -3,9 +3,10 @@
 // kinds have a key that the owner stores.
 
 import { useCallback, useEffect, useState } from 'react'
-import { api, type Connection, type ConnectionKind, type RuleAction } from './api'
-import { dateTime, reveal } from './format'
+import { type Agent, api, type Connection, type ConnectionKind, type Rule, type RuleAction } from './api'
+import { ACTIONS, dateTime, reveal } from './format'
 import { KeyForm } from './KeyForm'
+import { ConnectionRules } from './Rules'
 import { useFailure } from './session'
 
 const STATUS: Record<Connection['status'], [string, string]> = {
@@ -16,12 +17,6 @@ const STATUS: Record<Connection['status'], [string, string]> = {
 
 const KINDS: Record<ConnectionKind, string> = { gmail: 'Gmail', github: 'GitHub', vercel: 'Vercel', cloudflare: 'Cloudflare', aws: 'AWS' }
 
-const ACTIONS: { value: RuleAction; label: string }[] = [
-  { value: 'ask', label: 'Ask me' },
-  { value: 'allow', label: 'Allow' },
-  { value: 'deny', label: 'Deny' },
-]
-
 /** Starts the sign-in at Google: the server gives the address, the browser goes there. */
 function startConnect(id: string): Promise<void> {
   return api.connect(id).then(({ authorizationUrl }) => {
@@ -29,7 +24,17 @@ function startConnect(id: string): Promise<void> {
   })
 }
 
-function ConnectionCard({ connection, onChange }: { connection: Connection; onChange: () => void }) {
+function ConnectionCard({
+  connection,
+  rules,
+  agents,
+  onChange,
+}: {
+  connection: Connection
+  rules: Rule[]
+  agents: Agent[]
+  onChange: () => void
+}) {
   const failure = useFailure()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -152,7 +157,15 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
                           tool: tool.name,
                           match: null,
                           action: event.target.value as RuleAction,
-                          note: null,
+                          // The rule may have a note already; setting the action keeps it.
+                          note:
+                            rules.find(
+                              (rule) =>
+                                rule.agentId === null &&
+                                rule.connectionId === connection.id &&
+                                rule.tool === tool.name &&
+                                rule.match === null,
+                            )?.note ?? null,
                         }),
                       )
                     }
@@ -171,6 +184,8 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
       ) : (
         <p className="note">No tools yet. They appear after {usesKey ? 'the key is stored' : 'the sign-in'}.</p>
       )}
+
+      {usesKey ? <ConnectionRules connection={connection} rules={rules} agents={agents} onChange={onChange} /> : null}
 
       <div className="actions">
         {hasKey && !replacing ? (
@@ -240,7 +255,7 @@ function CreateConnection({ onCreated }: { onCreated: () => void }) {
           id="connection-name"
           value={name}
           onChange={(event) => setName(event.target.value)}
-          placeholder={`a name, for example ${kind}`}
+          placeholder="name"
           autoComplete="off"
           required
         />
@@ -256,13 +271,16 @@ function CreateConnection({ onCreated }: { onCreated: () => void }) {
 export function Connections() {
   const failure = useFailure()
   const [connections, setConnections] = useState<Connection[] | null>(null)
+  const [rules, setRules] = useState<Rule[]>([])
+  const [agents, setAgents] = useState<Agent[]>([])
   const [error, setError] = useState<string | null>(null)
 
   const load = useCallback(() => {
-    api
-      .connections()
-      .then(({ connections }) => {
-        setConnections(connections)
+    Promise.all([api.connections(), api.rules(), api.agents()])
+      .then(([c, r, a]) => {
+        setConnections(c.connections)
+        setRules(r.rules)
+        setAgents(a.agents)
         setError(null)
       })
       .catch((e: unknown) => setError(failure(e)))
@@ -282,7 +300,9 @@ export function Connections() {
       ) : connections.length === 0 ? (
         <p className="empty">No connections yet.</p>
       ) : (
-        connections.map((connection) => <ConnectionCard key={connection.id} connection={connection} onChange={load} />)
+        connections.map((connection) => (
+          <ConnectionCard key={connection.id} connection={connection} rules={rules} agents={agents} onChange={load} />
+        ))
       )}
     </>
   )
