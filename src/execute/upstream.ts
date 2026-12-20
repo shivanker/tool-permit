@@ -70,7 +70,7 @@ async function attempt(ctx: ExecuteContext, request: CallToolRequest): Promise<O
   const connection = await loadConnection(ctx.pool, profile, connectionId)
   if (connection === null) return failed('no_such_connection')
   const kind = catalogueKind(connection.kind, ctx.shared)
-  if (kind === null || connection.url !== kind.url) return failed('connection_url')
+  if (kind?.auth !== 'oauth' || connection.url !== kind.url) return failed('connection_url')
   if (connection.status !== 'connected') return failed('not_connected')
   if (connection.generation !== generation) return failed('generation_changed')
   const tool = catalogueTool(kind, request.tool)

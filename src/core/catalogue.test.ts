@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { catalogueKind, catalogueTool, exposedToolName, splitToolName } from './catalogue.ts'
+import { type KeyKind, type OAuthKind, apiOrigin, catalogueKind, catalogueTool, exposedToolName, keyKindTools, splitToolName } from './catalogue.ts'
+import { cachedToolHash } from './hash.ts'
 
-const gmail = catalogueKind('gmail', { testGoogleBaseUrl: null })!
+const gmail = catalogueKind('gmail', { testGoogleBaseUrl: null }) as OAuthKind
+const keyKind = (kind: string) => catalogueKind(kind, { testGoogleBaseUrl: null }) as KeyKind
 const send = catalogueTool(gmail, 'send_message')!
 const good = { to: ['a@example.com'], subject: 'Hi', body: 'Hello' }
 
@@ -117,6 +119,52 @@ describe('send_message', () => {
     expect(send.inputSchema.additionalProperties).toBe(false)
     expect(Object.keys(send.inputSchema.properties as object).sort()).toEqual(['bcc', 'body', 'cc', 'subject', 'to'])
     expect(send.inputSchema.required).toEqual(['to', 'subject', 'body'])
+  })
+})
+
+describe('the kinds that use a stored key', () => {
+  it.each([
+    ['github', 'https://api.github.com', 'bearer'],
+    ['vercel', 'https://api.vercel.com', 'bearer'],
+    ['cloudflare', 'https://api.cloudflare.com', 'bearer'],
+    ['aws', 'https://amazonaws.com', 'sigv4'],
+  ])('%s has the url %s, the scheme %s and one tool, request', (name, url, scheme) => {
+    const kind = keyKind(name)
+    expect(kind).toMatchObject({ auth: 'key', kind: name, url, scheme })
+    expect(kind.tools.map((item) => [item.name, item.card])).toEqual([['request', 'request']])
+    expect(kind.tools[0]!.inputSchema).toMatchObject({ type: 'object', additionalProperties: false })
+  })
+
+  it('a test Google does not move them', () => {
+    expect(catalogueKind('github', { testGoogleBaseUrl: 'http://127.0.0.1:9' })!.url).toBe('https://api.github.com')
+  })
+
+  it('the description names the host and the headers, and says that no credentials may be sent', () => {
+    const text = keyKind('github').tools[0]!.description
+    for (const part of ['api.github.com', 'accept, content-type, x-github-api-version', 'do not send an Authorization header', 'redirect is not followed', '1 MiB']) {
+      expect(text).toContain(part)
+    }
+    expect(keyKind('aws').tools[0]!.description).toContain('<service>.<region>.amazonaws.com')
+  })
+
+  it('what is stored in connections.tools reads back with its hash, after a trip through JSON', () => {
+    for (const name of ['github', 'vercel', 'cloudflare', 'aws']) {
+      const stored = JSON.parse(JSON.stringify(keyKindTools(keyKind(name)))) as unknown
+      expect(cachedToolHash(stored, 'request')?.length).toBe(32)
+      expect(cachedToolHash(stored, 'send_message')).toBeNull()
+    }
+  })
+
+  it('a request goes to the host it names, to the fake API in tests, and nowhere for a host of another kind', () => {
+    const real = { testApiBaseUrl: null }
+    const fake = { testApiBaseUrl: 'http://127.0.0.1:9' }
+    expect(apiOrigin(keyKind('github'), 'api.github.com', real)).toBe('https://api.github.com')
+    expect(apiOrigin(keyKind('aws'), 'sts.eu-west-1.amazonaws.com', real)).toBe('https://sts.eu-west-1.amazonaws.com')
+    expect(apiOrigin(keyKind('github'), 'api.github.com', fake)).toBe('http://127.0.0.1:9')
+    for (const config of [real, fake]) {
+      expect(apiOrigin(keyKind('github'), 'api.vercel.com', config)).toBeNull()
+      expect(apiOrigin(keyKind('aws'), 'amazonaws.com', config)).toBeNull()
+    }
   })
 })
 

@@ -75,6 +75,7 @@ export async function refreshTools(
   const connection = await loadConnection(ctx.pool, profile, connectionId)
   const kind = connection === null ? null : catalogueKind(connection.kind, ctx.shared)
   if (connection === null || kind === null) throw new ConnectError('no_such_connection', 'no such connection')
+  if (kind.auth !== 'oauth') throw new ConnectError('wrong_kind', 'this kind has no tool server')
   if (connection.url !== kind.url) throw new ConnectError('failed', 'the connection does not point at its tool server')
 
   // When this fetch began, by the database clock. As text: a JS Date would

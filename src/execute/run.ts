@@ -10,6 +10,7 @@
 // `unknown`. See docs/design.md, "The call state machine".
 
 import { claimCall, finishCall, getCall, markDispatched } from '../core/calls.ts'
+import { catalogueKind } from '../core/catalogue.ts'
 import { cachedToolHash } from '../core/hash.ts'
 import { errorName } from '../core/log.ts'
 import type { Deps, Outcome } from '../core/types.ts'
@@ -60,6 +61,12 @@ export async function runCall(
   }
 
   try {
+    // A placeholder: src/execute/api.ts replaces it. No tool server has these kinds' tool.
+    if (catalogueKind(run.connectionKind, ctx.shared)?.auth !== 'oauth') {
+      await finish({ kind: 'failed', error: 'kind_not_supported' })
+      return
+    }
+
     // What does the tool server say the tool is, now? A definition that
     // changed since the owner saw the card ends the call before anything is
     // sent. Compared with what this run's own fetch saw, not with the cache,

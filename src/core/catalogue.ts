@@ -6,9 +6,16 @@
 // server's. The schema is strict: a field that it does not name is refused.
 // So `send_message` here is sending by value only. A draft id, a reply id, an
 // HTML body or an attachment is an unknown field. See docs/design.md.
+//
+// Two sorts of kind, told apart by `auth`. An `oauth` kind is a tool server
+// where the owner signs in. A `key` kind is a service's HTTP API, used with a
+// key that the owner stores; it has one tool of our own, `request`
+// (src/core/request.ts).
 
 import * as z from 'zod'
 import type { SharedConfig } from '../config.ts'
+import { type CachedTool, toolDefinitionHash } from './hash.ts'
+import { type NormalisedRequest, REQUEST_TOOL, type RequestShape, isHostOf, parseRequest, requestSchema } from './request.ts'
 
 /**
  * A plain address such as user@example.com: one `@`, a non-empty local part,
@@ -63,22 +70,36 @@ export interface CatalogueTool {
   /** Our input schema, as JSON Schema, for tools/list. */
   inputSchema: Record<string, unknown>
   /** Which card the approval app shows for a call of this tool. */
-  card: 'mail'
+  card: 'mail' | 'request'
   /** Checks arguments against our schema. `error` is safe to show to the agent: it names fields, not values. */
   parse(args: unknown): { ok: true; value: Record<string, unknown> } | { ok: false; error: string }
 }
 
-export type ConnectionKind = 'gmail'
+export type KeyConnectionKind = 'github' | 'vercel' | 'cloudflare' | 'aws'
+export type ConnectionKind = 'gmail' | KeyConnectionKind
 
-export interface CatalogueKind {
-  kind: ConnectionKind
+interface AnyKind {
   label: string
-  /** The tool server's MCP endpoint. */
+  /** What `connections.url` holds: the tool server's MCP endpoint, or for a key kind the origin of its API. */
   url: string
-  /** The OAuth scopes that a sign-in asks for. Exactly these, whatever the tool server suggests. */
-  scopes: string[]
   tools: CatalogueTool[]
 }
+
+/** A tool server where the owner signs in. */
+export interface OAuthKind extends AnyKind {
+  auth: 'oauth'
+  kind: 'gmail'
+  /** The OAuth scopes that a sign-in asks for. Exactly these, whatever the tool server suggests. */
+  scopes: string[]
+}
+
+/** A service's HTTP API, used with a stored key. For `aws`, `url` is only a label: each request names its host. */
+export interface KeyKind extends AnyKind, RequestShape {
+  auth: 'key'
+  kind: KeyConnectionKind
+}
+
+export type CatalogueKind = OAuthKind | KeyKind
 
 function tool(name: string, description: string, schema: z.ZodType<Record<string, unknown>>): CatalogueTool {
   return {
@@ -108,19 +129,104 @@ const gmailTools: CatalogueTool[] = [
 const GMAIL_URL = 'https://gmailmcp.googleapis.com/mcp/v1'
 const GMAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.send', 'openid', 'email']
 
+/** A key kind with its one tool. `service` and `hosts` are for the tool's description. */
+function keyKind(entry: Omit<KeyKind, 'auth' | 'tools'>, service: string, hosts: string): KeyKind {
+  const schema = requestSchema(entry)
+  const credentials =
+    entry.scheme === 'sigv4' ? 'tool-permit signs the request with the owner\'s key' : 'tool-permit adds the owner\'s credentials'
+  const request: CatalogueTool = {
+    name: REQUEST_TOOL,
+    description:
+      `Sends one HTTPS request to ${service}, at ${hosts}. ${credentials}: do not send an Authorization header or a key. ` +
+      `The only headers you may set are ${entry.headers.join(', ')}. A redirect is not followed. ` +
+      'The answer is the HTTP status, some of the headers, and at most 1 MiB of the body as text.',
+    inputSchema: z.toJSONSchema(schema) as Record<string, unknown>,
+    card: 'request',
+    parse: (args) => parseRequest(entry, schema, args),
+  }
+  return { ...entry, auth: 'key', tools: [request] }
+}
+
+const KEY_KINDS: readonly KeyKind[] = [
+  keyKind(
+    {
+      kind: 'github',
+      label: 'GitHub',
+      url: 'https://api.github.com',
+      scheme: 'bearer',
+      host: 'api.github.com',
+      headers: ['accept', 'content-type', 'x-github-api-version'],
+    },
+    'the GitHub API',
+    'api.github.com',
+  ),
+  keyKind(
+    { kind: 'vercel', label: 'Vercel', url: 'https://api.vercel.com', scheme: 'bearer', host: 'api.vercel.com', headers: ['accept', 'content-type'] },
+    'the Vercel API',
+    'api.vercel.com',
+  ),
+  keyKind(
+    {
+      kind: 'cloudflare',
+      label: 'Cloudflare',
+      url: 'https://api.cloudflare.com',
+      scheme: 'bearer',
+      host: 'api.cloudflare.com',
+      headers: ['accept', 'content-type'],
+    },
+    'the Cloudflare API',
+    'api.cloudflare.com (its paths start with /client/v4/)',
+  ),
+  keyKind(
+    { kind: 'aws', label: 'AWS', url: 'https://amazonaws.com', scheme: 'sigv4', host: null, headers: ['accept', 'content-type', 'x-amz-target'] },
+    'the API of one AWS service',
+    '<service>.<region>.amazonaws.com (iam, sts, route53, cloudfront and organizations also at <service>.amazonaws.com)',
+  ),
+]
+
 /**
- * The catalogue entry of a kind. In tests the URL points at test/fake-google;
- * the configuration accepts testGoogleBaseUrl only on localhost.
+ * The catalogue entry of a kind. In tests the URL of `gmail` points at
+ * test/fake-google; the configuration accepts testGoogleBaseUrl only on
+ * localhost.
  */
 export function catalogueKind(kind: string, config: Pick<SharedConfig, 'testGoogleBaseUrl'>): CatalogueKind | null {
-  if (kind !== 'gmail') return null
-  return {
-    kind: 'gmail',
-    label: 'Gmail',
-    url: config.testGoogleBaseUrl === null ? GMAIL_URL : `${config.testGoogleBaseUrl}/mcp/v1`,
-    scopes: GMAIL_SCOPES,
-    tools: gmailTools,
+  if (kind === 'gmail') {
+    return {
+      auth: 'oauth',
+      kind: 'gmail',
+      label: 'Gmail',
+      url: config.testGoogleBaseUrl === null ? GMAIL_URL : `${config.testGoogleBaseUrl}/mcp/v1`,
+      scopes: GMAIL_SCOPES,
+      tools: gmailTools,
+    }
   }
+  return KEY_KINDS.find((item) => item.kind === kind) ?? null
+}
+
+/**
+ * The origin that a request of a key kind to `host` goes to, or null if this
+ * kind does not send to that host: then nothing may be sent. In tests it is
+ * the fake API's, and the real host name goes into the Host header.
+ */
+export function apiOrigin(kind: KeyKind, host: string, config: Pick<SharedConfig, 'testApiBaseUrl'>): string | null {
+  if (!isHostOf(kind, host)) return null
+  return config.testApiBaseUrl ?? `https://${host}`
+}
+
+/**
+ * What `connections.tools` holds for a key kind. No tool server defines its
+ * tool, so this is our own definition, with its hash.
+ */
+export function keyKindTools(kind: KeyKind): CachedTool[] {
+  return kind.tools.map(({ name, description, inputSchema }) => {
+    const definition = { name, description, inputSchema }
+    return { name, hash: toolDefinitionHash(definition).toString('hex'), definition }
+  })
+}
+
+/** The request in the arguments that `tool.parse` returned, or undefined if the tool is not `request`. */
+export function requestOf(tool: CatalogueTool, value: Record<string, unknown>): NormalisedRequest | undefined {
+  return tool.card === 'request' ? (value as NormalisedRequest) : undefined
 }
 
 export function catalogueTool(kind: CatalogueKind, name: string): CatalogueTool | null {
