@@ -181,11 +181,11 @@ export async function startConnect(
   connectionId: string,
   sessionId: string,
 ): Promise<{ authorizationUrl: string }> {
-  if (ctx.config.google === null) throw new ConnectError('not_configured', 'no Google OAuth client is configured')
   const connection = await loadConnection(ctx.pool, profile, connectionId)
   const kind = connection === null ? null : catalogueKind(connection.kind, ctx.shared)
   if (connection === null || kind === null) throw new ConnectError('no_such_connection', 'no such connection')
   if (kind.auth !== 'oauth') throw new ConnectError('wrong_kind', 'this kind does not sign in')
+  if (ctx.config.google === null) throw new ConnectError('not_configured', 'no Google OAuth client is configured')
   // The row must point at the catalogue's URL, so a sign-in never goes to another server.
   if (connection.url !== kind.url) throw new ConnectError('failed', 'the connection does not point at its tool server')
 

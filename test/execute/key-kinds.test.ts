@@ -17,12 +17,6 @@ afterAll(async () => {
   await h.stop()
 })
 
-test('a sign-in and a fetch of the tool list are refused', async () => {
-  const connection = await makeApiConnection(h.db.pool, 'alice', 'github', 'github')
-  await expect(h.executor.startConnect('alice', connection.id, 'session-1')).rejects.toMatchObject({ code: 'wrong_kind' })
-  await expect(h.executor.refreshTools('alice', connection.id)).rejects.toMatchObject({ code: 'wrong_kind' })
-})
-
 test('a call fails before anything is sent', async () => {
   const deps = { config: h.config.shared, pool: h.db.pool, log: createLogger(() => {}) }
   const connection = await makeApiConnection(h.db.pool, 'alice', 'vercel', 'vercel')

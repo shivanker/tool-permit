@@ -8,6 +8,7 @@
 //   fetch.ts     the only fetch: where tokens may go, no redirects, the dispatch fence
 //   http.ts      sends each request once, with node:http / node:https
 //   oauth.ts     the sign-in (startConnect, finishConnect) and the token store for the SDK
+//   key.ts       setKey: the stored key of an API connection
 //   tools.ts     refreshTools: the tool list and its hashes
 //   upstream.ts  callTool: one call to the tool server
 //   run.ts       a call's run: claim, check the tool, callTool, finish
@@ -15,9 +16,10 @@
 
 import type { ExecuteConfig } from '../config.ts'
 import { errorName } from '../core/log.ts'
-import { ConnectError, type Deps, type Executor } from '../core/types.ts'
+import type { Deps, Executor } from '../core/types.ts'
 import type { ExecuteContext } from './context.ts'
 import { googleEndpoints } from './google.ts'
+import { setKey } from './key.ts'
 import { finishConnect, startConnect } from './oauth.ts'
 import { runCall } from './run.ts'
 import { refreshTools } from './tools.ts'
@@ -60,10 +62,7 @@ export function createExecutor(deps: Deps, config: ExecuteConfig): Executor {
       })
       return result
     },
-    // A placeholder: src/execute/key.ts replaces it.
-    setKey: async () => {
-      throw new ConnectError('failed', 'storing a key is not built yet')
-    },
+    setKey: (profile, connectionId, key, account) => setKey(ctx, profile, connectionId, key, account),
     refreshTools: async (profile, connectionId) => {
       await refreshTools(ctx, profile, connectionId)
     },

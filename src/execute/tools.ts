@@ -1,4 +1,6 @@
-// Fetches a tool server's tool list and records what changed.
+// Fetches a tool server's tool list and records what changed. A kind that uses
+// a stored key has no tool server: its list is our own definition, and
+// nothing is fetched.
 //
 // Google answers tools/list without a token, so no token is sent. Each tool is
 // stored in `connections.tools` as { name, hash, definition }, with the hash
@@ -16,13 +18,13 @@
 // hash with that, not with the cache, which another fetch may have written
 // in between.
 
-import { catalogueKind } from '../core/catalogue.ts'
+import { catalogueKind, keyKindTools } from '../core/catalogue.ts'
 import { bumpPolicyVersion } from '../core/policy.ts'
 import { ConnectError } from '../core/types.ts'
 import { tx } from '../db.ts'
 import { connectClient, type ExecuteContext, loadConnection } from './context.ts'
 import { createGuardedFetch } from './fetch.ts'
-import { toolDefinitionHash } from '../core/hash.ts'
+import { type CachedTool, type ToolDefinition, toolDefinitionHash } from '../core/hash.ts'
 
 /**
  * Limits for one fetch of the tool list, over all its pages together: the
@@ -41,13 +43,6 @@ export interface ListLimits {
 
 export const LIST_LIMITS: ListLimits = { deadlineMs: 20_000, maxBytes: 1024 * 1024, maxPages: 8 }
 
-export interface StoredTool {
-  name: string
-  /** toolDefinitionHash of the definition, in hex. */
-  hash: string
-  definition: { name: string; description?: string; inputSchema?: unknown; annotations?: unknown }
-}
-
 /** What refreshTools changed. */
 export interface ToolsDiff {
   added: string[]
@@ -58,48 +53,32 @@ export interface ToolsDiff {
 /** What one refreshTools saw and did. */
 export interface ToolsRefresh {
   /** The tool list this fetch received, whether or not it was stored. */
-  tools: StoredTool[]
+  tools: CachedTool[]
   /** False if a fetch that began later had already stored its list; then nothing was stored or recorded. */
   stored: boolean
   /** What changed in the stored list. Empty if not stored. */
   diff: ToolsDiff
 }
 
-export async function refreshTools(
-  ctx: ExecuteContext,
-  profile: string,
-  connectionId: string,
-  /** Tests pass shorter limits. */
-  limits: ListLimits = LIST_LIMITS,
-): Promise<ToolsRefresh> {
-  const connection = await loadConnection(ctx.pool, profile, connectionId)
-  const kind = connection === null ? null : catalogueKind(connection.kind, ctx.shared)
-  if (connection === null || kind === null) throw new ConnectError('no_such_connection', 'no such connection')
-  if (kind.auth !== 'oauth') throw new ConnectError('wrong_kind', 'this kind has no tool server')
-  if (connection.url !== kind.url) throw new ConnectError('failed', 'the connection does not point at its tool server')
-
-  // When this fetch began, by the database clock. As text: a JS Date would
-  // drop the microseconds, and two fetches can begin within a millisecond.
-  const began = await ctx.pool.query<{ now: string }>('SELECT clock_timestamp()::text AS now')
-  const startedAt = began.rows[0]!.now
-
+/** The tool server's whole list, as it says it now. */
+async function fetchList(ctx: ExecuteContext, url: string, limits: ListLimits): Promise<CachedTool[]> {
   // The guard keeps the deadline and the byte budget for all pages together,
   // and shows the SDK only complete answers, each exactly one response with
   // the id of its request (fetch.ts): a list is never taken from a stream
   // that breaks off, runs over, or answers twice.
   const guard = createGuardedFetch({
-    connectionUrl: connection.url,
+    connectionUrl: url,
     endpoints: ctx.endpoints,
     budget: { maxBytes: limits.maxBytes, deadlineMs: limits.deadlineMs },
   })
-  let fetched: StoredTool[]
+  let fetched: CachedTool[]
   try {
-    const client = await connectClient(connection.url, guard.fetch, undefined, limits.maxPages)
+    const client = await connectClient(url, guard.fetch, undefined, limits.maxPages)
     try {
       // The SDK's timeout applies to each page; the guard's deadline, to all of them.
       const { tools } = await client.listTools(undefined, { timeout: limits.deadlineMs, cacheMode: 'bypass' })
       fetched = tools.map((tool) => {
-        const definition: StoredTool['definition'] = { name: tool.name }
+        const definition: ToolDefinition = { name: tool.name }
         if (tool.description !== undefined) definition.description = tool.description
         if (tool.inputSchema !== undefined) definition.inputSchema = tool.inputSchema
         if (tool.annotations !== undefined) definition.annotations = tool.annotations
@@ -115,12 +94,33 @@ export async function refreshTools(
     // Two tools with one name: which one would a call reach? Refuse the list.
     throw new Error('the tool server lists a tool name twice')
   }
+  return fetched
+}
+
+export async function refreshTools(
+  ctx: ExecuteContext,
+  profile: string,
+  connectionId: string,
+  /** Tests pass shorter limits. */
+  limits: ListLimits = LIST_LIMITS,
+): Promise<ToolsRefresh> {
+  const connection = await loadConnection(ctx.pool, profile, connectionId)
+  const kind = connection === null ? null : catalogueKind(connection.kind, ctx.shared)
+  if (connection === null || kind === null) throw new ConnectError('no_such_connection', 'no such connection')
+  if (connection.url !== kind.url) throw new ConnectError('failed', 'the connection does not point at its tool server')
+
+  // When this fetch began, by the database clock. As text: a JS Date would
+  // drop the microseconds, and two fetches can begin within a millisecond.
+  const began = await ctx.pool.query<{ now: string }>('SELECT clock_timestamp()::text AS now')
+  const startedAt = began.rows[0]!.now
+
+  const fetched = kind.auth === 'key' ? keyKindTools(kind) : await fetchList(ctx, connection.url, limits)
 
   const outcome = await tx(ctx.pool, async (client): Promise<{ stored: boolean; diff: ToolsDiff }> => {
     // The profile's lock first, as src/core/policy.ts asks (the same lock its
     // bump takes), then the connection's row.
     await client.query('SELECT 1 FROM profiles WHERE name = $1 FOR NO KEY UPDATE', [profile])
-    const locked = await client.query<{ tools: StoredTool[]; first: boolean; older: boolean }>(
+    const locked = await client.query<{ tools: CachedTool[]; first: boolean; older: boolean }>(
       `SELECT tools, tools_fetched_at IS NULL AS first,
               (tools_fetched_at IS NULL OR tools_fetched_at < $3::timestamptz) AS older
          FROM connections WHERE id = $1 AND profile = $2 FOR UPDATE`,
