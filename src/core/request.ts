@@ -73,7 +73,7 @@ export function requestSchema(shape: RequestShape) {
       .string()
       .nullable()
       .optional()
-      .describe('The body as text, at most 64 KiB. Needs a content-type header. Not with GET or HEAD. For a JSON body, use json instead.'),
+      .describe('The body as text, at most 64 KiB. Needs a content-type header, of JSON or application/x-www-form-urlencoded. Not with GET or HEAD. For a JSON body, use json instead.'),
     json: z.unknown().optional().describe('The body as a JSON value, in place of body. Sets content-type to application/json unless you give another JSON type.'),
   })
 }
@@ -153,7 +153,9 @@ function normaliseBody(text: string, contentType: string, shape: RequestShape): 
   checkSize(text)
   const type = essence(contentType)
   if (type === 'application/x-www-form-urlencoded') return normaliseQuery('body', text, shape)
-  if (!isJsonType(type)) return text
+  // A body of another type would be stored as given, and a rule's pattern
+  // could then be dodged with a spelling that the service still reads.
+  if (!isJsonType(type)) throw new Refusal('body: its content-type must be JSON or application/x-www-form-urlencoded')
 
   const read = strictParse(text, { safeNumbers: true })
   if (!read.ok) {

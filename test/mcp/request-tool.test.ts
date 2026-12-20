@@ -109,7 +109,7 @@ describe('guarantee 34: a request that cannot be normalised creates no call', ()
     ['a header off the list', { ...ISSUES, headers: { 'x-secret': 'hunter2' } }],
     ['an Authorization header', { ...ISSUES, headers: { authorization: 'Bearer hunter2' } }],
     ['a repeated key in a JSON body', { method: 'POST', path: '/x', headers: { 'content-type': 'application/json' }, body: '{"hunter2":1,"hunter2":2}' }],
-    ['a body over the limit', { method: 'POST', path: '/x', headers: { 'content-type': 'text/plain' }, body: 'x'.repeat(64 * 1024 + 1) }],
+    ['a body over the limit', { method: 'POST', path: '/x', headers: { 'content-type': 'application/json' }, body: `"${'x'.repeat(64 * 1024)}"` }],
     ['an unknown field', { ...ISSUES, follow: true }],
   ])('%s', async (_name, args) => {
     const w = await world('github')

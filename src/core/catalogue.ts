@@ -260,9 +260,9 @@ const SHIPPED_RULES: Record<KeyConnectionKind, readonly ShippedRule[]> = {
     deny('Adds an SSH, GPG or signing key to the account.', { method: 'POST', path: anyCase('/user/(keys|gpg_keys|ssh_signing_keys)') }),
     // A repository also answers under its number.
     deny('Adds a deploy key to a repository.', { method: 'POST', path: anyCase('/(repos/[^/]+/[^/]+|repositories/[^/]+)/keys') }),
-    deny('Creates a token that registers or removes a runner.', {
+    deny('Creates a token or a configuration that registers or removes a runner.', {
       method: 'POST',
-      path: anyCase('/.+/actions/runners/(registration|remove)-token'),
+      path: anyCase('/.+/actions/runners/(registration-token|remove-token|generate-jitconfig)'),
     }),
     deny('Creates an installation token or a scoped token of an app.', {
       method: 'POST',

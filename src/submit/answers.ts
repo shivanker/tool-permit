@@ -143,12 +143,14 @@ export const FAILED_BEFORE_CALL = errorResult(
  * (see NO_SUCH_CALL).
  */
 export function notCertainIfStored(id: string): ToolResult {
-  return errorResult(
+  const answer = errorResult(
     `tool-permit lost the database's answer while it stored this call, so it is not certain whether the call was stored. ` +
       `Do not send it again yet. Call id: ${id}. Call ${CHECK_CALL} with {"id": "${id}"}, with the same agent key as this request: ` +
       'if it answers that there is no such call, the call was not stored and you may send it again; otherwise it gives the outcome. ' +
       `If you cannot call ${CHECK_CALL} with the same agent key (for example because your connection to tool-permit now uses another key), ask the user before you send the call again.`,
   )
+  // No status is known. `uncertain` tells a program to ask check_call, as the text tells a model.
+  return { ...answer, _meta: { [CALL_META]: { id, status: 'uncertain' } } }
 }
 
 /** An error after a call was created: it may be anywhere in its life, so the agent must not repeat it. `call` is as last read. */

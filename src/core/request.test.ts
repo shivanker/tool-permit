@@ -46,13 +46,7 @@ const accepted: [string, string, Record<string, unknown>, Partial<NormalisedRequ
     { method: 'POST', headers: { 'content-type': 'Application/JSON' }, body: '{"a":"b","b":1,"n":1000}' },
   ],
   ['a form body', 'github', { method: 'POST', path: '/x', headers: form, body: 'q=%61+b%2f' }, { method: 'POST', headers: form, body: 'q=a+b%2F' }],
-  [
-    'a body of another type, as given',
-    'github',
-    { method: 'POST', path: '/x', headers: { 'content-type': 'text/plain' }, body: '{"a": 1, "a": 2}\n%61' },
-    { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{"a": 1, "a": 2}\n%61' },
-  ],
-  ['an empty body', 'github', { method: 'DELETE', path: '/x', headers: { 'content-type': 'text/plain' }, body: '' }, { method: 'DELETE', headers: { 'content-type': 'text/plain' }, body: '' }],
+  ['an empty body', 'github', { method: 'DELETE', path: '/x', headers: form, body: '' }, { method: 'DELETE', headers: form, body: '' }],
   ['a content type without a body', 'github', { method: 'GET', path: '/x', headers: json }, { headers: json }],
   [
     'an AWS form body',
@@ -96,7 +90,7 @@ describe('a request that is accepted', () => {
 
   it('takes every part up to its limit', () => {
     expect(parse('github', { method: 'GET', path: `/${'a'.repeat(2047)}`, query: 'q'.repeat(4096), headers: { accept: 'x'.repeat(256) } }).ok).toBe(true)
-    expect(parse('github', { method: 'POST', path: '/', headers: { 'content-type': 'text/plain' }, body: 'é'.repeat(32 * 1024) }).ok).toBe(true)
+    expect(parse('github', { method: 'POST', path: '/', headers: json, body: `"${'é'.repeat(32 * 1024 - 1)}"` }).ok).toBe(true)
   })
 })
 
@@ -175,7 +169,8 @@ const refused: [string, string, Record<string, unknown>, string][] = [
   ['a JSON value nested too deeply to write', 'github', { ...post, json: JSON.parse(`${'['.repeat(100_000)}${']'.repeat(100_000)}`) }, 'body'],
   ['JSON in a form body', 'github', { ...post, headers: form, body: '{"a":1}' }, 'body'],
   ['a plus sign in an AWS form body', 'aws', { ...aws, headers: form, body: 'a=b+c' }, 'body'],
-  ['a body over 64 KiB', 'github', { ...post, headers: { 'content-type': 'text/plain' }, body: `${'é'.repeat(32 * 1024)}x` }, 'body'],
+  ['a body over 64 KiB', 'github', { ...post, headers: json, body: `"${'é'.repeat(32 * 1024)}"` }, 'body'],
+  ['a body that is neither JSON nor a form', 'github', { ...post, headers: { 'content-type': 'text/plain' }, body: 'Action=Create%41ccessKey' }, 'body'],
   ['a JSON body whose canonical form is over 64 KiB', 'github', { ...post, headers: json, body: `[${Array(9_000).fill('1e15').join(',')}]` }, 'body'],
 ]
 
