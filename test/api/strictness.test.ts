@@ -15,7 +15,7 @@ beforeAll(async () => {
   const created = await json<CreatedAgent>(await f.alice.browser.request('POST', '/api/agents', { body: { name: uniqueName('agent') } }))
   f.secrets.push(created.key)
   const rule = await json<Rule>(
-    await f.alice.browser.request('PUT', '/api/rules', { body: { agentId: null, connectionId: held.connectionId, tool: null, action: 'ask' } }),
+    await f.alice.browser.request('PUT', '/api/rules', { body: { agentId: null, connectionId: held.connectionId, tool: null, match: null, action: 'ask', note: null } }),
   )
   ids = { call: held.call.id, agent: created.agent.id, connection: held.connectionId, rule: rule.id, bindingHash: held.call.bindingHash.toString('hex') }
 })
@@ -38,7 +38,8 @@ function validBodies(): Record<string, { path: string; body: Record<string, unkn
     'POST /api/connections/:id/refresh-tools': { path: `/api/connections/${ids.connection}/refresh-tools`, body: {} },
     'POST /api/connections/:id/tool-changes/acknowledge': { path: `/api/connections/${ids.connection}/tool-changes/acknowledge`, body: {} },
     'DELETE /api/connections/:id': { path: `/api/connections/${ids.connection}`, body: {} },
-    'PUT /api/rules': { path: '/api/rules', body: { agentId: null, connectionId: null, tool: null, action: 'deny' } },
+    'PUT /api/rules': { path: '/api/rules', body: { agentId: null, connectionId: null, tool: null, match: null, action: 'deny', note: null } },
+    'PUT /api/rules/:id': { path: `/api/rules/${ids.rule}`, body: { match: null, action: 'deny', note: null } },
     'DELETE /api/rules/:id': { path: `/api/rules/${ids.rule}`, body: {} },
     'POST /api/push/subscriptions': { path: '/api/push/subscriptions', body: subscription },
     'DELETE /api/push/subscriptions': { path: '/api/push/subscriptions', body: { endpoint: subscription.endpoint } },

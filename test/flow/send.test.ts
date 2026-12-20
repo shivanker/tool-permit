@@ -303,7 +303,7 @@ describe('a send', () => {
     fake.reset()
     fake.switches.confirmationRounds = 0
     pushes.length = 0
-    const rule = await alice.request('PUT', '/api/rules', { body: { agentId: null, connectionId, tool: 'send_message', action: 'allow' } })
+    const rule = await alice.request('PUT', '/api/rules', { body: { agentId: null, connectionId, tool: 'send_message', match: null, action: 'allow', note: null } })
     expect(rule.status).toBe(200)
     try {
       const args = mail('five')

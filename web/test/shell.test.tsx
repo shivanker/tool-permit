@@ -66,7 +66,9 @@ test('a connection’s tool rule for all agents is set with PUT /api/rules', asy
     agentId: null,
     connectionId: 'c1',
     tool: 'send_message',
+    match: null,
     action: 'allow',
+    note: null,
   })
 })
 

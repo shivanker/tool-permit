@@ -116,14 +116,21 @@ export interface Connection {
   createdAt: string
 }
 
+/** The parts of a request that a rule can have a pattern for. */
+export const MATCH_FIELDS = ['method', 'host', 'path', 'query', 'headers', 'body'] as const
+export type Match = Partial<Record<(typeof MATCH_FIELDS)[number], string>>
+
 export interface Rule {
   id: string
   agentId: string | null
   connectionId: string | null
   tool: string | null
+  match: Match | null
   action: RuleAction
+  note: string | null
 }
 export type RuleBody = Omit<Rule, 'id'>
+export type RuleChangeBody = Pick<Rule, 'match' | 'action' | 'note'>
 
 export interface PushSubscriptionBody {
   endpoint: string

@@ -121,7 +121,9 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
                           agentId: null,
                           connectionId: connection.id,
                           tool: tool.name,
+                          match: null,
                           action: event.target.value as RuleAction,
+                          note: null,
                         }),
                       )
                     }

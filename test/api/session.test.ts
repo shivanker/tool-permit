@@ -34,6 +34,7 @@ const SESSION_ROUTES = [
   'DELETE /api/connections/:id',
   'GET /api/rules',
   'PUT /api/rules',
+  'PUT /api/rules/:id',
   'DELETE /api/rules/:id',
   'POST /api/push/subscriptions',
   'DELETE /api/push/subscriptions',

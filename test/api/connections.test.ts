@@ -81,9 +81,9 @@ describe('the list', () => {
     expect(shown.tools).toEqual([{ name: 'send_message', exposedAs: `${shown.name}__send_message`, action: 'ask' }])
 
     // A rule for one agent does not change what "all agents" shows; one for all agents does.
-    await alice().request('PUT', '/api/rules', { body: { agentId, connectionId: connection.id, tool: 'send_message', action: 'allow' } })
+    await alice().request('PUT', '/api/rules', { body: { agentId, connectionId: connection.id, tool: 'send_message', match: null, action: 'allow', note: null } })
     expect((await find()).tools[0]?.action).toBe('ask')
-    await alice().request('PUT', '/api/rules', { body: { agentId: null, connectionId: connection.id, tool: null, action: 'deny' } })
+    await alice().request('PUT', '/api/rules', { body: { agentId: null, connectionId: connection.id, tool: null, match: null, action: 'deny', note: null } })
     expect((await find()).tools[0]?.action).toBe('deny')
 
     // A tool the tool server lists that is not in the catalogue is not shown.
@@ -186,7 +186,7 @@ describe('signing in at the tool server', () => {
 describe('deleting a connection', () => {
   it('calls forget, removes the row, its grants and its rules, and its calls keep their snapshots', async () => {
     const { call, agentId, connectionId } = await makeHeldCall(f, 'alice')
-    await alice().request('PUT', '/api/rules', { body: { agentId: null, connectionId, tool: 'send_message', action: 'allow' } })
+    await alice().request('PUT', '/api/rules', { body: { agentId: null, connectionId, tool: 'send_message', match: null, action: 'allow', note: null } })
     await f.db.pool.query(`INSERT INTO tool_changes (profile, connection_id, tool, old_hash, new_hash) VALUES ('alice', $1, 't', NULL, $2)`, [
       connectionId,
       randomBytes(32),
@@ -227,14 +227,14 @@ describe('deleting a connection', () => {
 })
 
 describe('rules', () => {
-  const put = (body: unknown) => alice().request('PUT', '/api/rules', { body })
+  const put = (body: object) => alice().request('PUT', '/api/rules', { body: { match: null, note: null, ...body } })
 
   it('PUT makes a rule, a second PUT for the same combination changes its action, and DELETE removes it', async () => {
     const connection = await makeConnection(f.db.pool, f.deps, 'alice', uniqueName('gmail'))
     const agentId = await makeAgent(f.db.pool, 'alice', uniqueName('agent'))
     const body = { agentId, connectionId: connection.id, tool: 'send_message', action: 'allow' }
     const first = await json<Rule>(await put(body))
-    expect(first).toEqual({ id: expect.any(String), ...body })
+    expect(first).toEqual({ id: expect.any(String), match: null, note: null, ...body })
     const second = await json<Rule>(await put({ ...body, action: 'deny' }))
     expect(second).toEqual({ ...first, action: 'deny' })
 
@@ -255,7 +255,7 @@ describe('rules', () => {
     const connection = await makeConnection(f.db.pool, f.deps, 'alice', uniqueName('gmail'))
     const before = await snapshot(f)
     const version = await policyVersion(f, 'alice')
-    const cases: [unknown, string][] = [
+    const cases: [object, string][] = [
       [{ agentId: null, connectionId: null, tool: 'send_message', action: 'allow' }, 'tool_needs_connection'],
       [{ agentId: null, connectionId: connection.id, tool: 'reply_message', action: 'allow' }, 'unknown_tool'],
       [{ agentId: randomUUID(), connectionId: null, tool: null, action: 'allow' }, 'unknown_agent'],

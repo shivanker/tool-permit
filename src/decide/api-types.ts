@@ -7,6 +7,7 @@
 // 409 means the thing was not in a state that allows the request (already
 // decided, expired, changed): the app should load it again.
 
+import type { Match } from '../core/patterns.ts'
 import type { CallStatus, RuleAction } from '../core/types.ts'
 
 export interface ApiError {
@@ -173,10 +174,24 @@ export interface Rule {
   agentId: string | null
   connectionId: string | null
   tool: string | null
+  /**
+   * RE2 patterns for the request that a call makes, each for the whole of its
+   * part: `{ method?, host?, path?, query?, headers?, body? }`, at least one.
+   * Null for a rule that says nothing about the request.
+   */
+  match: Match | null
   action: RuleAction
+  /** For the owner: what the rule is for. At most 200 characters. */
+  note: string | null
 }
-/** PUT /api/rules: makes the rule for this combination, or changes its action. */
+/**
+ * PUT /api/rules. With `match: null`, makes the rule for this combination or
+ * changes its action and note. With patterns, adds a rule: the connection is
+ * of a kind that uses a key, and the tool is `request`.
+ */
 export type RuleBody = Omit<Rule, 'id'>
+/** PUT /api/rules/:id. `match` is null exactly if the rule has no patterns. */
+export type RuleChangeBody = Pick<Rule, 'match' | 'action' | 'note'>
 
 /** POST /api/push/subscriptions: what PushSubscription.toJSON() gives. */
 export interface PushSubscriptionBody {
@@ -327,8 +342,17 @@ export interface RouteErrorCodes {
   'POST /api/connections/:id/tool-changes/acknowledge': never
   'DELETE /api/connections/:id': never
   'GET /api/rules': never
-  /** 400 for each. */
-  'PUT /api/rules': 'unknown_agent' | 'unknown_connection' | 'unknown_tool' | 'tool_needs_connection'
+  /** `too_many_rules` 409; the others 400. `invalid_match`: `error` names the part whose pattern is refused. */
+  'PUT /api/rules':
+    | 'unknown_agent'
+    | 'unknown_connection'
+    | 'unknown_tool'
+    | 'tool_needs_connection'
+    | 'match_needs_request'
+    | 'invalid_match'
+    | 'too_many_rules'
+  /** 400 for each. `match_added_or_removed`: a rule with patterns keeps some, and one without gets none. */
+  'PUT /api/rules/:id': 'invalid_match' | 'match_added_or_removed'
   'DELETE /api/rules/:id': never
   /** 409 for each. `endpoint_taken`: the endpoint is another profile's. */
   'POST /api/push/subscriptions': 'endpoint_taken' | 'too_many_subscriptions'

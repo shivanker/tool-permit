@@ -28,7 +28,7 @@ beforeAll(async () => {
   f.secrets.push(created.key)
   const rule = await json<Rule>(
     await f.alice.browser.request('PUT', '/api/rules', {
-      body: { agentId: held.agentId, connectionId: held.connectionId, tool: 'send_message', action: 'ask' },
+      body: { agentId: held.agentId, connectionId: held.connectionId, tool: 'send_message', match: null, action: 'ask', note: null },
     }),
   )
   const change = await f.db.pool.query<{ id: string }>(
@@ -49,6 +49,7 @@ function bodyFor(method: string, path: string): unknown {
     'POST /api/calls/:id/deny': { reason: 'b says no' },
     'POST /api/calls/:id/confirm': { confirmationId: '00000000-0000-4000-8000-000000000000', choice: 'ALLOW_ONCE' },
     'PUT /api/agents/:id/grants': { connectionIds: [] },
+    'PUT /api/rules/:id': { match: null, action: 'allow', note: null },
   }
   return bodies[`${method} ${path}`] ?? {}
 }
@@ -118,11 +119,11 @@ describe('guarantee 14: profiles are kept apart', () => {
 
   it('bob cannot make a rule for alice\'s agent or alice\'s connection', async () => {
     const before = await snapshot(f)
-    const forAgent = await f.bob.browser.request('PUT', '/api/rules', { body: { agentId: a.agentId, connectionId: null, tool: null, action: 'allow' } })
+    const forAgent = await f.bob.browser.request('PUT', '/api/rules', { body: { agentId: a.agentId, connectionId: null, tool: null, match: null, action: 'allow', note: null } })
     expect(forAgent.status).toBe(400)
     expect((await json(forAgent)).code).toBe('unknown_agent')
     const forConnection = await f.bob.browser.request('PUT', '/api/rules', {
-      body: { agentId: null, connectionId: a.held.connectionId, tool: 'send_message', action: 'allow' },
+      body: { agentId: null, connectionId: a.held.connectionId, tool: 'send_message', match: null, action: 'allow', note: null },
     })
     expect(forConnection.status).toBe(400)
     expect((await json(forConnection)).code).toBe('unknown_connection')
