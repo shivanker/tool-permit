@@ -2,6 +2,8 @@
 
 Agreed on 2026-11-29, after a two-round review by three models (Claude Fable, GPT Astra, Gemini Neon). The previous version, a Rust service behind agentgateway, is tagged `rust-v1`; its design is in `docs/architecture.md` and its guarantees in `docs/trust.md` at that tag.
 
+The direction changed on 2026-12-20: the first real use is an assistant in a group chat that calls APIs with stored keys, not a mail from a coding agent. "Second release" says what was decided, and the milestones are in the new order. The rest of this document stands.
+
 ## Goal
 
 The owner runs coding agents (Claude Code, Codex, others) on an isolated machine with no permission prompts. He wants those agents to use his personal accounts (Gmail, Calendar, later WhatsApp and similar), including sending. Every such action must be reviewable by him, on his phone, before it runs. The agents must never hold the credentials.
@@ -29,6 +31,23 @@ The first release does one job: an agent asks to send an email from the owner's 
 - Only Google's hosted Workspace MCP endpoints are allowed as tool servers.
 - Only sending by value: `send_message` with explicit To, Cc, Bcc, subject and plain-text body. Calls that use a `draftId`, `replyToMessageId` or `replyThreadId`, and the `reply` and `forward` tools, are refused until cards can show their real content.
 - The Google connection asks for the send-only scope.
+
+## Second release: API keys for group-agent
+
+Agreed on 2026-12-20. The first real user of tool-permit is [group-agent](https://github.com/shivanker/group-agent), an assistant in a WhatsApp group. It is to call the APIs of GitHub, Vercel, AWS and Cloudflare without holding their keys. The first release is built and tested against a fake Google; its proof against real Google waits until someone needs the Gmail send.
+
+- **A new kind of connection: an API with a stored key.** tool-permit holds the key and adds it to each request: a bearer token for GitHub, Vercel and Cloudflare, a signature for AWS. The signing comes from AWS's own library.
+- **One tool per connection, `request`:** a method, a path, a query, headers from a short list, and a body. The service fixes the hosts. The agent never names a host, and cannot send an `Authorization` header of its own.
+- **Raw API calls, not the vendors' MCP servers.** All four vendors run an MCP server, and those cover most of each API. But a call to the AWS or the Cloudflare server is a script: a rule cannot tell what it will do, and one approval covers every request the script makes. With a raw call, a rule or an approval covers exactly one request. The vendors' servers come later, with "any remote MCP server" (M4).
+- **One request, fixed before it is sent.** The whole request is stored, and shown if it is held, before anything leaves. After that tool-permit only reads: it sends nothing more, follows no redirect and fetches no next page. Each further request is a new call. The answer may be long or streamed. It is read up to a limit in time and size, and the agent is told when it was cut.
+- **Rules by pattern.** A rule can match a request's method, path and body with a regular expression, and allow, ask or deny it. This is how the owner approves a class of calls ahead of time. The default stays ask.
+- **Calls that hand out credentials are denied by rules that ship with each service:** creating a token, an access key or a deploy key, for example. They are ordinary rules, so the owner can change or delete them.
+- **The owner scopes each key.** How far a stored key reaches is decided where the key is made, as for a key given to any other platform. A public guide in `docs/` says how to scope a key for each service, and which keys not to store: one that can deploy to the tool-permit deployment, or change the DNS of its host names.
+- **Hosting stays on Vercel and Neon.** The Vercel key that is stored belongs to another account than the one that hosts tool-permit.
+- **Namecheap waits.** Its API accepts calls only from listed IPv4 addresses, and Vercel has fixed outbound addresses only on paid plans. It will be reached through Namecheap's own MCP server (M4).
+- **Not in this release:** WebSockets and other two-way connections, uploads and other bodies over the request limit, and Git itself (clone and push; commits can still be made through GitHub's API).
+
+**In group-agent.** Its gate gets one operation that calls tool-permit, and holds an agent key in place of the GitHub token. Its answer loop gets one tool. A held call can outlast the 90 seconds that group-agent has for an answer, so it replies that the call waits for approval and posts the outcome later.
 
 ## Architecture
 
@@ -104,6 +123,14 @@ Every table below except `profiles` carries a profile column, and every query fi
 - Other routes on the agent machine (for example a Google connector on the agent's own account) bypass the gateway.
 - WhatsApp needs an always-on bridge on another host, and unofficial clients risk a ban.
 
+**For API connections** (second release)
+
+- The agent is now anyone who can write in the group, and any text that group-agent reads there. An allow rule is given to all of them. A held call is still approved by the owner alone.
+- The stored key does not reach the agent. An agent can still get a credential of its own if a call creates one, and a rule allows that call or the owner approves it. The rules that ship with each service deny the known ones. The limit that holds is the scope of the stored key, which the owner sets.
+- What an allowed read returns goes to the group and to group-agent's model provider. Reading a secret from AWS, or the code of a private repository, is a read.
+- tool-permit trusts each API's servers with that API's key only. A key goes to its service's hosts and nowhere else, never across a redirect.
+- A stored key that can deploy to the tool-permit deployment, read its database address or change the DNS of its host names can take tool-permit over. So can a login on an agent's machine that can deploy to it. No rule prevents this: the owner keeps such keys and logins away from agents.
+
 ## Reads
 
 Every read of personal data asks by default. The owner can set an allow rule for a specific tool. There are no time-limited grants in the first release, for reads or sends: a short grant lets an agent run a different query once the owner looks away.
@@ -127,8 +154,11 @@ Every read of personal data asks by default. The owner can set an allow rule for
 
 - **M0, proof.** On Vercel Hobby and Neon, with one profile, one send from a throwaway Gmail account through real Claude Code and real Codex. Exercise approve, deny, agent disconnect, late approval, Google's confirmation form, and collecting the result with `check_call`. Measure cold start and polling cost.
 - **M1, safe Gmail sending.** The encrypted vault and token refresh, send by value only, the locked-down passkey login, readable mail cards, push, the claim and recovery logic, expiry, limits, strict parsing, Docker Compose, the Vercel and Google setup guides, and a test for each guarantee carried over from `docs/trust.md`. Profiles are in the schema from the first migration; M1 adds the setup link for a second profile and tests that calls, pushes and history stay with their profile. After M1 the owners connect their real accounts for sending.
-- **M2, reads and Calendar.** Gmail reads and Calendar tools with purpose-built cards, history encryption and pruning, the new trust document.
-- **M3, expansion.** Any remote MCP server by URL (with a guard against private addresses), the custom-tool template, previews for replies, forwards and drafts, the optional deployment split, MCP Tasks.
+- **M2, API keys for group-agent.** API connections for GitHub, Vercel, AWS and Cloudflare with stored keys; the `request` tool with fixed hosts; rules by pattern, and the rules that ship with each service; a card that shows a request; long answers up to a limit; the guide to scoping keys; and group-agent's side (the gate's operation, the tool, the reply for a call that waits). GitHub comes first, because group-agent already reads GitHub through its own gate. Proof: in a test group, group-agent makes an allowed read and an approved write on each service, on Vercel and Neon, and holds no key. The new trust document is written after that proof.
+- **M3, reads and Calendar.** Gmail reads and Calendar tools with purpose-built cards, history encryption and pruning.
+- **M4, expansion.** Any remote MCP server by URL (with a guard against private addresses), which also brings Namecheap and the vendors' own servers; the custom-tool template; previews for replies, forwards and drafts; the optional deployment split; MCP Tasks.
+
+M0 and M1 are built and tested against a fake Google (2026-11-29). Their checks against a real Google account are open, and wait until the Gmail send is needed. Until 2026-12-20, M3 and M4 were named M2 and M3.
 
 **Later:** tools from an OpenAPI file, a passkey confirmation on each approval, vault keys that the server does not keep (each profile's tokens encrypted under a key derived from that person's passkey and supplied at approval time), result redaction, a 1Password store, a WhatsApp bridge.
 
@@ -139,8 +169,17 @@ Every read of personal data asks by default. The owner can set an allow rule for
 - That the SDK's OAuth client works with a pre-registered Google client and offline access.
 - How one Vercel project routes static files next to the server, and two host names to one deployment.
 
+## To verify in M2
+
+- That a regular-expression library exists that matches in time linear in the input and has no install script. Node's own can be made slow by a crafted request.
+- That AWS's signing library signs a request built from the `request` tool's inputs alone, with the service and the region taken from the host.
+- That each service's key can be scoped as the guide will say: a fine-grained token on GitHub, a team or project token on Vercel, a policy on an IAM user on AWS, an API token on Cloudflare.
+- How long and how large an answer may be on Vercel (a request may run for 300 seconds) and in Neon (a result is kept for 24 hours).
+- What group-agent's models do with a receipt, and with an answer that was cut.
+
 ## What only the owner can do
 
+- Create the scoped keys for GitHub, Vercel, AWS and Cloudflare. They are entered through a private input, never in chat.
 - Create the Google Cloud project and OAuth client, and provide a throwaway Google account for M0.
 - Enrol his passkey and allow notifications on his phone. The second person does the same for their profile.
 - Confirm before anything holds his real credentials.
@@ -173,3 +212,9 @@ Every read of personal data asks by default. The owner can set an allow rule for
 - Claude Code and MCP (timeouts, Tasks): https://code.claude.com/docs/en/mcp
 - Codex and MCP (timeouts): https://developers.openai.com/codex/mcp
 - A paper on binding approvals to effects: https://arxiv.org/abs/2610.21063
+- GitHub, what each permission of a fine-grained token opens: https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens
+- Vercel access tokens and their scopes: https://vercel.com/docs/accounts/access-tokens
+- Vercel fixed outbound addresses: https://vercel.com/docs/networking/static-ips
+- Cloudflare API tokens and their permissions: https://developers.cloudflare.com/fundamentals/api/get-started/create-token/ and https://developers.cloudflare.com/fundamentals/api/reference/permissions/
+- AWS request signing: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html
+- The vendors' MCP servers: https://github.com/github/github-mcp-server, https://vercel.com/docs/agent-resources/vercel-mcp/tools, https://docs.aws.amazon.com/agent-toolkit/latest/userguide/understanding-mcp-server-tools.html, https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/ and https://www.namecheap.com/support/knowledgebase/article.aspx/10824/34/namecheap-mcp

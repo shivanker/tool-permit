@@ -2,7 +2,7 @@
 
 This turns [plan-v2.md](plan-v2.md) into something to build from. The plan's decisions are settled; this document adds the detail. Where the two disagree, the plan wins and this document has a bug.
 
-Scope: milestones M0 and M1 (one job: an agent asks to send an email from the owner's Gmail, and the owner approves it on a phone).
+Scope: milestones M0 and M1 (one job: an agent asks to send an email from the owner's Gmail, and the owner approves it on a phone). The last section, "Next: API connections", sets the scope of M2; its design is not written yet.
 
 ## Facts the design rests on
 
@@ -502,3 +502,65 @@ Exact versions in `package.json`, a committed lock file, `npm ci` everywhere. No
 - That the SDK's OAuth client works with Google's pre-registered client, sends our scope, and returns an `id_token`. Open until then too.
 - ~~That Vercel serves `public/` next to the function and two domains reach one deployment.~~ Settled: two domains reach one deployment; the function serves `public/` itself (see "Hosting").
 - Cold start, and what a 45 s hold costs on Neon.
+
+## Next: API connections (M2)
+
+The scope was agreed on 2026-12-20; see "Second release" in the plan. Nothing in this section is built, and the design in detail (the tables, the tool's schema, the card) is still to be written. This section says what that design must hold to.
+
+### Who the agent is
+
+Until now an agent was a coding agent on the owner's machine, working for the owner. group-agent answers a WhatsApp group. Whoever can write in the group can steer what it asks for, and so can any text it reads there: a forwarded message, a file, a page. Its own security notes say that only the prompt stops this. So:
+
+- an allow rule is given to everyone in the group, not to the owner's own agent;
+- what an allowed read returns goes to the group and to group-agent's model provider;
+- a held call is still approved by the owner alone, on what the card shows.
+
+### What is promised about credentials
+
+- **The stored key reaches the service's own hosts and nothing else:** not the agent, not a log, not another host, not across a redirect. This is guarantee 16, with a key in place of a token.
+- **An agent can still come to hold a credential of its own, if a call creates one:** a new token, an access key, a deploy key, an SSH key added to an account, a signed URL. tool-permit does not promise that this cannot happen. Each service ships with rules that deny the calls known to do it, and the owner can change them. The limit that holds is the scope of the stored key, which the owner sets where the key is made.
+- **Some keys can take tool-permit over:** one that can deploy to the tool-permit deployment, read its database address or change the DNS of its host names. So can a login on an agent's machine that can deploy to it. tool-permit cannot see this. The guide to scoping keys says so, and the owner keeps such keys and logins away from agents.
+
+### What a call is
+
+One HTTP request, complete before anything is sent.
+
+- **The agent gives** a method, a path, a query, headers from a short list, and a body. The connection's service fixes the scheme, the hosts and the port, and tool-permit adds the key. An `Authorization`, `Cookie`, `Host` or proxy header from the agent is refused.
+- **The request is checked, stored and bound as arguments are today.** The binding hash covers the method, the host, the path, the query, the headers and the body, so an approval is for that request and no other.
+- **After the request is written, tool-permit only reads.** It sends no second request, follows no redirect, fetches no next page, and accepts no upgrade to another protocol and no `Expect: 100-continue`. Whatever the answer says, a further request is a new call, with its own rule and its own approval.
+- **The answer may be long or streamed.** It is read up to a limit in time and in size. An answer that was cut is given to the agent as cut, with what arrived. The limits are there for the host and the database, not for safety: a long answer changes nothing about what was approved.
+- **The status line comes before the body,** so an answer that is cut does not by itself make the outcome uncertain, as a cut JSON-RPC answer does today.
+
+### Rules
+
+- **A rule may carry patterns** for the method, the path and the body: regular expressions. With them the owner approves or refuses a class of requests ahead of time. With no rule that matches, the answer is ask.
+- **A pattern is matched against the request as tool-permit will send it** (the path after it was checked and normalised), never against the agent's text, and it must match the whole value.
+- **Matching must take time linear in the input.** A request is the agent's text, and a pattern that backtracks can be made to run for a long time on the one thread that serves everyone (the address check in the catalogue has the same concern). Node's own regular expressions backtrack.
+- **The rules that ship with a service are ordinary rules,** added when the connection is made. The owner sees them, and can change or delete them.
+
+### What changes in what is built
+
+| Part | Today | For API connections |
+|---|---|---|
+| Catalogue | One kind (`gmail`), one tool with a narrow schema | A kind for each service, with its hosts and one `request` tool |
+| Secrets | `oauth_tokens` | Also a stored key: a token, or for AWS an access key id and its secret |
+| Getting the credential | A sign-in at Google | The owner enters the key in the app |
+| Outbound guard | A few exact URLs, no query string | The service's hosts, with any path and query that passed the check |
+| Rules | Agent, connection, tool | Also patterns on the request |
+| Card | A mail | A request: method, host, path, query, body |
+| Outcome | Read from a verified JSON-RPC answer | Read from the HTTP status |
+| Confirmation form | Google's | None |
+
+What stays as it is: agent keys and `/mcp/<profile>`, strict parsing, the call's states and the claim, the hold with its receipt and `check_call`, the sealed vault, the client that sends a request once, the limits, push and the login.
+
+### Open points for the design
+
+- How pattern rules are ordered among themselves and against the rules of today. "The most specific wins" does not carry over to two patterns.
+- The regular-expression library: linear time, no install script.
+- AWS: which hosts are allowed (by service and region under `amazonaws.com`), and how the service and the region for the signature are taken from the host.
+- How an answer's status maps onto the call's states, and what `unknown` means when the service answered with an error of its own.
+- The limits of an answer in size and time, on Vercel and in the database.
+- Downloads that an API answers with a redirect to a signed URL (GitHub's logs and archives). Refused at first.
+- Whether a GraphQL request gets a matcher of its own, or only the body pattern.
+- The list of rules that ships with each service.
+- What group-agent does with a receipt.
