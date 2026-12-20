@@ -1,9 +1,11 @@
-// Connections: a Gmail account that tool-permit holds the tokens of, its
-// tools and the rule for each tool, and the sign-in at Google.
+// Connections: an account that tool-permit holds the credentials of, its
+// tools and the rule for each tool. Gmail has a sign-in at Google; the other
+// kinds have a key that the owner stores.
 
 import { useCallback, useEffect, useState } from 'react'
-import { api, type Connection, type RuleAction } from './api'
+import { api, type Connection, type ConnectionKind, type RuleAction } from './api'
 import { dateTime, reveal } from './format'
+import { KeyForm } from './KeyForm'
 import { useFailure } from './session'
 
 const STATUS: Record<Connection['status'], [string, string]> = {
@@ -11,6 +13,8 @@ const STATUS: Record<Connection['status'], [string, string]> = {
   connected: ['connected', 'b-green'],
   needs_reauth: ['needs sign-in', 'b-red'],
 }
+
+const KINDS: Record<ConnectionKind, string> = { gmail: 'Gmail', github: 'GitHub', vercel: 'Vercel', cloudflare: 'Cloudflare', aws: 'AWS' }
 
 const ACTIONS: { value: RuleAction; label: string }[] = [
   { value: 'ask', label: 'Ask me' },
@@ -30,6 +34,7 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [replacing, setReplacing] = useState(false)
 
   function run(request: () => Promise<unknown>, reload = true) {
     setBusy(true)
@@ -45,12 +50,18 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
       .finally(() => setBusy(false))
   }
 
-  const [statusLabel, statusColor] = STATUS[connection.status] ?? [connection.status, 'b-grey']
+  const usesKey = connection.auth === 'key'
+  const hasKey = usesKey && connection.status === 'connected'
+  const [statusLabel, statusColor] = usesKey
+    ? hasKey
+      ? ['key stored', 'b-green']
+      : ['needs a key', 'b-red']
+    : (STATUS[connection.status] ?? [connection.status, 'b-grey'])
   return (
     <article className="card">
       <header className="head">
         <b>{reveal(connection.name)}</b>
-        <span className="badge b-grey">{connection.kind}</span>
+        <span className="badge b-grey">{KINDS[connection.kind] ?? connection.kind}</span>
         <span className={`badge ${statusColor}`}>{statusLabel}</span>
       </header>
       <dl className="details">
@@ -62,13 +73,31 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
         </dd>
       </dl>
 
-      {connection.status === 'needs_reauth' ? (
+      {usesKey && !hasKey ? <KeyForm connection={connection} onSaved={onChange} /> : null}
+      {hasKey && replacing ? (
+        <>
+          <p className="notice">
+            Calls that were approved under the old key will fail, and so will the ones that are waiting for you. The agent has to
+            ask again.
+          </p>
+          <KeyForm
+            connection={connection}
+            onSaved={() => {
+              setReplacing(false)
+              onChange()
+            }}
+            onCancel={() => setReplacing(false)}
+          />
+        </>
+      ) : null}
+
+      {!usesKey && connection.status === 'needs_reauth' ? (
         <p className="notice">
           Google no longer accepts this connection's sign-in. Nothing can be sent until you connect
           again, with the same account.
         </p>
       ) : null}
-      {connection.status !== 'connected' ? (
+      {!usesKey && connection.status !== 'connected' ? (
         <div className="actions">
           <button className="btn approve" type="button" disabled={busy} onClick={() => run(() => startConnect(connection.id), false)}>
             {connection.status === 'new' ? 'Connect' : 'Connect again'}
@@ -140,10 +169,15 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
           </tbody>
         </table>
       ) : (
-        <p className="note">No tools yet. They appear after the sign-in.</p>
+        <p className="note">No tools yet. They appear after {usesKey ? 'the key is stored' : 'the sign-in'}.</p>
       )}
 
       <div className="actions">
+        {hasKey && !replacing ? (
+          <button className="btn quiet" type="button" disabled={busy} onClick={() => setReplacing(true)}>
+            Replace the key…
+          </button>
+        ) : null}
         {connection.status !== 'new' ? (
           <button className="btn quiet" type="button" disabled={busy} onClick={() => run(() => api.refreshTools(connection.id))}>
             Check tools now
@@ -151,7 +185,7 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
         ) : null}
         {deleting ? (
           <>
-            <span className="note">Delete {reveal(connection.name)} and its stored sign-in?</span>
+            <span className="note">Delete {reveal(connection.name)} and its stored {usesKey ? 'key' : 'sign-in'}?</span>
             <button className="btn deny" type="button" disabled={busy} onClick={() => run(() => api.deleteConnection(connection.id))}>
               Delete
             </button>
@@ -172,6 +206,7 @@ function ConnectionCard({ connection, onChange }: { connection: Connection; onCh
 
 function CreateConnection({ onCreated }: { onCreated: () => void }) {
   const failure = useFailure()
+  const [kind, setKind] = useState<ConnectionKind>('gmail')
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -183,7 +218,7 @@ function CreateConnection({ onCreated }: { onCreated: () => void }) {
         setBusy(true)
         setError(null)
         api
-          .createConnection(name.trim())
+          .createConnection(kind, name.trim())
           .then(() => {
             setName('')
             onCreated()
@@ -192,13 +227,20 @@ function CreateConnection({ onCreated }: { onCreated: () => void }) {
           .finally(() => setBusy(false))
       }}
     >
-      <label htmlFor="connection-name">New Gmail connection</label>
+      <label htmlFor="connection-name">New connection</label>
       <div className="row">
+        <select aria-label="Kind" value={kind} onChange={(event) => setKind(event.target.value as ConnectionKind)}>
+          {Object.entries(KINDS).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
         <input
           id="connection-name"
           value={name}
           onChange={(event) => setName(event.target.value)}
-          placeholder="for example gmail"
+          placeholder={`a name, for example ${kind}`}
           autoComplete="off"
           required
         />

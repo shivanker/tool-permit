@@ -3,7 +3,7 @@
 import { act, type ReactElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, vi } from 'vitest'
-import type { CallDetail, Me } from '../src/api.ts'
+import type { CallDetail, Connection, Me } from '../src/api.ts'
 import { type Session, SessionContext } from '../src/session.ts'
 
 // Tells React that the tests wrap their updates in `act`.
@@ -57,6 +57,16 @@ export async function type(element: Element | null, text: string) {
   await act(async () => {
     setter.call(input, text)
     input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+/** Chooses an option of a select the way React notices. */
+export async function choose(element: Element | null, value: string) {
+  if (!element) throw new Error('nothing to choose from')
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!
+  await act(async () => {
+    setter.call(element, value)
+    element.dispatchEvent(new Event('change', { bubbles: true }))
   })
 }
 
@@ -179,4 +189,21 @@ export function sampleRequest(more: Partial<CallDetail> = {}, request: Record<st
     arguments: sent,
     ...more,
   })
+}
+
+/** A connection of the kind `github` with a stored key. */
+export function githubConnection(more: Partial<Connection> = {}): Connection {
+  return {
+    id: 'k1',
+    name: 'code',
+    kind: 'github',
+    auth: 'key',
+    url: 'https://api.github.com',
+    status: 'connected',
+    account: 'bot, o/r only',
+    tools: [{ name: 'request', exposedAs: 'code__request', action: 'ask' }],
+    toolChanges: [],
+    createdAt: new Date().toISOString(),
+    ...more,
+  }
 }

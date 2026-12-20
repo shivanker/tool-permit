@@ -108,6 +108,8 @@ export interface ToolChange {
 
 export type ConnectionKind = 'gmail' | 'github' | 'vercel' | 'cloudflare' | 'aws'
 
+export type KeyBody = { token: string; account?: string } | { accessKeyId: string; secretAccessKey: string; account?: string }
+
 export interface Connection {
   id: string
   name: string
@@ -234,8 +236,9 @@ export const api = {
     call<unknown>('PUT', `/api/agents/${seg(id)}/grants`, { connectionIds }),
 
   connections: () => call<{ connections: Connection[] }>('GET', '/api/connections'),
-  createConnection: (name: string) =>
-    call<unknown>('POST', '/api/connections', { kind: 'gmail', name }),
+  createConnection: (kind: ConnectionKind, name: string) => call<unknown>('POST', '/api/connections', { kind, name }),
+  /** The answer is the connection: the server never sends a key back. */
+  setKey: (id: string, body: KeyBody) => call<unknown>('PUT', `/api/connections/${seg(id)}/key`, body),
   connect: (id: string) =>
     call<{ authorizationUrl: string }>('POST', `/api/connections/${seg(id)}/connect`),
   acknowledgeToolChanges: (id: string) =>

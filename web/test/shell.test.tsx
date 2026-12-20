@@ -2,7 +2,7 @@
 import { expect, test } from 'vitest'
 import App from '../src/App.tsx'
 import { Connections } from '../src/Connections.tsx'
-import { button, buttons, click, fakeApi, flush, me, render, sampleCall, signedIn } from './helpers.tsx'
+import { button, buttons, choose, click, fakeApi, flush, me, render, sampleCall, signedIn } from './helpers.tsx'
 
 test('signed out (401 from /api/me), the app offers only the passkey sign-in', async () => {
   fakeApi({ 'GET /api/me': { status: 401, body: { error: 'signed out' } } })
@@ -39,6 +39,7 @@ const gmail = (more = {}) => ({
   id: 'c1',
   name: 'work',
   kind: 'gmail',
+  auth: 'oauth',
   url: 'https://gmailmcp.googleapis.com/mcp/v1',
   status: 'connected',
   account: 'sam@example.com',
@@ -57,10 +58,7 @@ test('a connection’s tool rule for all agents is set with PUT /api/rules', asy
   await flush()
   expect(container.textContent).toContain('sam@example.com')
   expect(container.textContent).toContain('https://gmailmcp.googleapis.com/mcp/v1')
-  const select = container.querySelector('select')!
-  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!
-  setter.call(select, 'allow')
-  select.dispatchEvent(new Event('change', { bubbles: true }))
+  await choose(container.querySelector('select[aria-label="Rule for send_message"]'), 'allow')
   await flush()
   expect(log.find((r) => r.method === 'PUT')?.body).toEqual({
     agentId: null,

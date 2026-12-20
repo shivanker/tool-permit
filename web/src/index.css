@@ -589,6 +589,24 @@ input {
   flex-wrap: nowrap;
 }
 
+/* One field below the other, each label above its field. */
+.stack-form {
+  margin-top: 12px;
+  display: grid;
+  gap: 10px;
+}
+
+.stack-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.stack-form p {
+  margin: 0;
+}
+
 .once {
   margin-bottom: 14px;
   padding: 12px;

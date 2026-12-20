@@ -19,10 +19,10 @@ npm run build -- --outDir ../public --emptyOutDir   # what the server's build do
 | Path | Page |
 |---|---|
 | `/` | Open calls, newest first |
-| `/calls/<id>` | One call: the mail card, Approve or Deny, Google's form, the outcome |
+| `/calls/<id>` | One call: the mail card or the request card, Approve or Deny, Google's form, the outcome |
 | `/history` | Calls that have ended |
 | `/agents` | Agents, their keys (shown once) and their connections |
-| `/connections` | Gmail connections, their tools and rules, the sign-in at Google |
+| `/connections` | Connections, their tools and rules, the sign-in at Google, the keys of the other kinds |
 | `/settings` | Passkeys, notifications on this device, sign-out |
 | `/setup#<token>` | First passkey from a setup link, then a backup passkey |
 | `/oauth/callback` | Where Google sends the browser back after the sign-in |
