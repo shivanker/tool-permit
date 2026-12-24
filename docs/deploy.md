@@ -178,6 +178,25 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://agents.permit.example.com/   #
 
 and open `APP_ORIGIN` in a browser: you should see the sign-in page.
 
+### 5b. Or: deploy from Git, from a branch only you can update
+
+Use this instead of the script when other people or coding agents can push to the repository. Whoever can update the branch that Vercel deploys can run code that reads the vault key and the database. So Vercel must deploy a branch that only you can update, not the branch they push to.
+
+1. **Protect a `release` branch on GitHub.** In the repository, open **Settings → Rules → Rulesets → New ruleset → New branch ruleset**:
+   - **Enforcement status:** Active.
+   - **Bypass list:** add **Repository admin**, "Always allow".
+   - **Target branches:** include by pattern `release`.
+   - **Branch rules:** **Restrict creations**, **Restrict updates**, **Restrict deletions** and **Block force pushes**.
+
+   Save it, then create the branch as the admin: `git push origin main:release`. From an account that has only write access, check that a push to `release` is refused.
+2. **Connect the repository to the Vercel project** (the project → **Settings → Git**) and make `release` the production branch (**Settings → Environments → Production → Branch Tracking**).
+3. **Give every variable and the database to Production only.** A push to any other branch builds a preview, and a preview must find no keys and no database. Its build then fails at the migrations, which does no harm.
+4. **To release,** read the changes, then move `release` yourself: `git push origin main:release`, or a pull request from `main` into `release` that you merge. Vercel builds and deploys it. On the Hobby plan the commits must be authored by the GitHub account that is connected to the Vercel account.
+
+Do not store a token for this repository in tool-permit so that a release can be approved there: a call that got through without your approval could then replace the server ([keys.md](keys.md), "Keys that can take over tool-permit").
+
+Step 1 was checked on this repository on 2026-12-24. Steps 2 to 4 follow Vercel's documentation and were not yet tried.
+
 ### 6. Make a setup link and enrol your passkey
 
 The setup link is made by the command line, against the database, from a machine you trust (your laptop). It needs the database's URL, the app origin and the profiles; the other keys it does not use, so throwaway values fill them in.
